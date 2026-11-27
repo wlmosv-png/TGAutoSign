@@ -215,23 +215,27 @@ public final class Keys {
             // ⚠️ 必须**按长度降序**排列（门禁 tools/check-orphan-prefix.py 强制）。
             //
             // 为什么（2026-11-12 P0 事故）：清理孤儿键用的是「首个前缀命中即 break」，
-            //   for (String h : HEADS) if (body.startsWith(h)) { hitId = body.substring(h.length()); break; }
             //   短前缀若排在长前缀之前，复合键就会被短前缀吃掉、算出假 id 后被当孤儿删除。
             //   旧顺序里 "pendcfm_" 排在 "pendcfm_day_" 之前，于是每次启动都会删掉
             //   pendcfm_day_（"哪天标的"）——跨天判据当场失效，6 个目标永久卡在「判不出」。
             //   同族受害者：panelstale_day_ / silent_day_ / fails_day_ /
             //   pendcfm_note_ / pendcfm_result_。
             //
+            // 2026-11-28 补齐：原表漏了 retry_ / retry_at_ / retry_day_ / round_ /
+            //   round_day_ / result_round_ / ev_grade_ / ev_round_ / nr_ok_ /
+            //   sign_at_ / learned_ / kind_ / did_ / data_ / hash_ / msg_id_ /
+            //   pre_ / loc_ / peerkind_。
+            //   漏 retry_ 的后果最直接：删掉目标再重新添加同一个 bot 会继承 retry_（可能已是上限 3）
+            //   → 新目标一创建就被闸判「今日重试已用尽」，当天怎么点都不发。
+            //
             // 新增键时：**按长度插入到正确位置**，并跑 check-orphan-prefix.py。
-            "pendcfm_result_", "fail_laststamp_", "panelstale_day_",
-            "pendcfm_note_",
-            "pendcfm_day_", "fail_streak_", "fails_today_",
-            "fail_alert_", "panelstale_", "silent_day_",
-            "fail_date_", "fails_day_", "signed_at_",
-            "permfail_", "answered_",
-            "pendcfm_", "sent_at_", "miss_at_",
-            "frozen_", "snooze_", "send_n_", "silent_",
-            "title_",
-            "opt_"
+            "fail_laststamp_", "panelstale_day_", "pendcfm_result_", "pendcfm_note_",
+            "result_round_", "fail_streak_", "fails_today_", "pendcfm_day_", "fail_alert_",
+            "panelstale_", "silent_day_", "fail_date_", "fails_day_", "retry_day_", "round_day_",
+            "signed_at_", "answered_", "ev_grade_", "ev_round_", "peerkind_", "permfail_",
+            "retry_at_", "learned_", "miss_at_", "pendcfm_", "sent_at_", "sign_at_", "frozen_",
+            "msg_id_", "send_n_", "silent_", "snooze_", "nr_ok_", "retry_", "round_", "title_",
+            "data_", "hash_", "kind_", "did_", "loc_", "opt_", "pre_"
+
     };
 }

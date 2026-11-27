@@ -1659,7 +1659,15 @@ public final class SignLogic {
         String[][] okChains = { okTarget, okBot, okGlobal };
         for (String[] words : okChains) {
             if (words == null || words.length == 0) continue;
-            String m = matched(lower, words);
+            // 2026-11-28 修（生产链与另两处不一致）：
+            //   这里原来是 matched()，即**按词表顺序返回首个命中**。
+            //   而 verdictDetail（1953）与阶段表 decideByStage（S6）都已改用 matchedStrongest()。
+            //   后果：用户词表里「成功」排在「签到成功」之前时，scoped 链先命中泛词「成功」，
+            //   泛词必须过 hasSuccessShape()，回复尾部带一句「📝 使用说明」就 false →
+            //   整条判不出。而**生产路径正是 scoped**（本方法 1604 行注释自证），
+            //   于是同一段回复在单测里判 SIGNED、在线上判 UNKNOWN。
+            //   改成 matchedStrongest：强词（含结果形态）优先，泛词垫底，与另两处对齐。
+            String m = matchedStrongest(lower, words);
             if (m == null) continue;
             if (negated(lower, m)) continue;                       // 否定守卫
             // ── 2026-11-01 P0-2：疑问/假设子句不作证据 ──
@@ -1923,8 +1931,24 @@ public final class SignLogic {
         // 2026-11-01 阶段 2：本条分支在"把 EXHAUSTED 前移"的补丁里曾被误删
         //（替换注释时连带删掉了 if 代码体），导致「签到冷却中,请于 8 小时后再试,
         //  已签到 5 次」被 DUP 词「已签到」判成成功 —— 回归测试抓到后补回。
-        if (matched(lower, NON_CONCLUSION_EFFECTIVE) != null) {
-            return new Object[]{Integer.valueOf(V_UNKNOWN), ""};
+        // 2026-11-28 修（与阶段表对齐，真机实测的不一致）：
+        //   原实现「整条命中 NON_CONCLUSION_EFFECTIVE 即判 UNKNOWN」，
+        //   于是「签到成功，抽奖冷却中」被判 UNKNOWN —— 明明前半句是结果。
+        //   而 decideByStage 的 S4 早已改成对象感知（nonConclusionObject），
+        //   同一句话在阶段表判 SIGNED、在 verdictDetail 判 UNKNOWN。
+        //   生产链 scoped 未命中时回落到的正是 verdictDetail（本文件 1691 行），
+        //   所以线上吃亏的是它。
+        //   现在：先做对象识别 —— 只有「当前签到冷却」才判 UNKNOWN；
+        //   其他业务冷却 / 下一次提醒 / 历史统计一律放行，让后面的成功侧有机会命中。
+        //   识别不出（NCOBJ_UNKNOWN）仍保守判 UNKNOWN：宁可判不出，也不误签。
+        {
+            Match _nc = matchAt(lower, NON_CONCLUSION_EFFECTIVE);
+            if (_nc != null) {
+                int _obj = nonConclusionObject(reply, _nc.word);
+                if (_obj != NCOBJ_OTHER && _obj != NCOBJ_SIGN_FUTURE && _obj != NCOBJ_HISTORY) {
+                    return new Object[]{Integer.valueOf(V_UNKNOWN), ""};
+                }
+            }
         }
         // 2026-10-24：成功侧也要过「公告/广告」守卫 ——
         // 实测「😇暗影社工库 | 2026最新数据 👑政务接口…」因自定义词 👑 被判成功。

@@ -239,8 +239,17 @@ public final class SignStateStore {
     public void markReason(String prefix, String id, int result) {
         try {
             if (isSignedToday(prefix, id)) return;
+            // 2026-11-28 修（归类原因在重试后永久不可见）：
+            //   markResult 会写 result_round_，而这里原来不写 ——
+            //   一旦该目标当天重试过一次（round 1 → 2），resultOf 的轮次隔离
+            //   （rr != 0 && rr != cur → return -1）就把 markReason 写下的归类判成"旧轮"丢掉。
+            //   而 markReason 的既定用途恰恰是「还没发出请求就失败」这类必然要重试的场景，
+            //   于是它写的原因几乎永远读不到，与注释承诺的"让界面如实显示原因"相反。
+            //   现在与 markResult 保持一致，同时写本轮轮次。
+            final int curRound = roundOf(prefix, id);
             store.tx(ed -> ed.putString("result_" + id, SignLogic.resultCode(result))
-                             .putString("result_day_" + id, today()));
+                             .putString("result_day_" + id, today())
+                             .putInt(Keys.resultRound(prefix, id), curRound));
         } catch (Throwable t) { swallow("markReason", t); }
     }
 
@@ -369,7 +378,15 @@ public final class SignStateStore {
      */
     public void markFailed(String prefix, String id, int retryLimit, long backoffMs) {
         try {
-            int cur = store.i(Keys.retry(prefix, id), 0);
+            // 2026-11-28 修（跨天重试计数不归零 → 第二天永久"重试已用尽"）：
+            //   原实现直接读累计 retry_ 再加一，只做 Math.min 封顶，从不判断 retryDay_。
+            //   而 retryDay_ 虽然被写入，本文件里**没有任何读取方**（写了没人读）。
+            //   后果：某天涨到上限 3 后当天没成功（例如判不出转待确认、用户没处置），
+            //   第二天 cur 仍是 3，Math.min(4,3) 恒为 3 —— 计数再也涨不动也永不回落，
+            //   配合 SignGate.retryExhausted 就是「第二天怎么都不再重试」。
+            //   现在按天归零：日戳不是今天 → 视为新的一天，从 0 重新计。
+            int curRaw = store.i(Keys.retry(prefix, id), 0);
+            final int cur = today().equals(store.s(Keys.retryDay(prefix, id), "")) ? curRaw : 0;
             store.tx(ed -> {
                 ed.remove(Keys.last(prefix, id))
                   .remove(Keys.opt(prefix, id))
