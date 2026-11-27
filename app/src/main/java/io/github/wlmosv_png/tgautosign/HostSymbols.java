@@ -62,6 +62,12 @@ public final class HostSymbols {
      * <b>只有类名在这里；方法与字段一律结构解析</b>，所以 Telegram 后续小版本重排成员名时无需改表。
      */
     private static final Map<Long, String[][]> CLASS_MAPS = new LinkedHashMap<>();
+
+    /**
+     * 按「包名|档位」精确匹配（2026-11-28）。
+     * 同一 versionCode 档内不同渠道的混淆名可以完全不同，只能靠包名区分。
+     */
+    private static final Map<String, String[][]> CLASS_MAPS_BY_PKG = new LinkedHashMap<>();
     static {
         // Telegram 13.2.0（versionCode 72800+）：R8 不再保留 org.telegram.messenger.* 类名。
         // 证据：官方 proguard-rules.pro 在提交 55356b2a("update to 13.2.0") 删除
@@ -77,12 +83,34 @@ public final class HostSymbols {
         // 本档由 tools/hostmap-gen.py --tier 73000 用结构指纹重新定位，9/9 唯一定位成功。
         // 注意 d1(BaseController) 与 i5(DialogObject) 与 13.2.1 同名 —— 印证「逐版本重排」是
         // 大概率而非必然，不能靠旧档蒙。
-        // Telegram 13.3.1（Play 渠道实测 versionCode 73469 / 官网版 73469，13.3.x 统一 73100 档）
-        // 13.3 的混淆名与 13.2.2 整表不同（MC pp / NC ss / BC e1 / UC a20 / SC rz / MS as …），
-        // 缺这一档时 73000 表里 wp/zs/d20 等仍是"存在的类"→ 契约弱校验偶发通过 → 拿到错类
-        // → getInstance 解析不到 → 真机日志「MessagesController 为空(account=0)」→ 签到全灭。
-        // 由 tools/hostmap-gen.py --tier 73100 结构指纹重新定位，9/9 唯一定位成功。
-        CLASS_MAPS.put(73100L, new String[][]{
+        // ────────────────────────────────────────────────────────────────
+        // Telegram 13.3.x：**同一 versionCode 档内，两个渠道的混淆名完全不同**。
+        //
+        // 实测（2026-11-28，真机 Play 版 + 官方包）：
+        //   Play 版     versionCode 73461  package org.telegram.messenger
+        //               MC tp / NC vs / BC c1 / UC y10 / SC pz / MS es / DO h5 / SMH nz / UNR b20
+        //   官网 web 版 versionCode 73469  package org.telegram.messenger.web
+        //               MC pp / NC ss / BC e1 / UC a20 / SC rz / MS as / DO g5 / SMH pz / UNR c20
+        // 两者 versionCode 只差 8，落在同一个百位档，而 9 个名字**没有一个相同**。
+        // 更糟：官网版那 9 个名字在 Play 版包里**全都存在**，只是每个都是别的类
+        //   （实测 9/9「存在」）→ 弱契约放行 → 拿到错类
+        //   → getCurrentUser 解析不到 → 账号数回退 prefs → 2 个账号显示 4 个
+        //   → MessagesController.getInstance 拿到 null →「MessagesController 为空」→ 签到全灭。
+        //
+        // 所以档位键必须是「包名 + 档位」。只按 versionCode 分档在原理上不可能跨渠道可靠。
+        // ────────────────────────────────────────────────────────────────
+        CLASS_MAPS_BY_PKG.put("org.telegram.messenger|73400", new String[][]{
+                {"org.telegram.messenger.MessagesController", "org.telegram.messenger.tp"},
+                {"org.telegram.messenger.NotificationCenter", "org.telegram.messenger.vs"},
+                {"org.telegram.messenger.BaseController", "org.telegram.messenger.c1"},
+                {"org.telegram.messenger.UserConfig", "org.telegram.messenger.y10"},
+                {"org.telegram.messenger.SharedConfig", "org.telegram.messenger.pz"},
+                {"org.telegram.messenger.MessagesStorage", "org.telegram.messenger.es"},
+                {"org.telegram.messenger.DialogObject", "org.telegram.messenger.h5"},
+                {"org.telegram.messenger.SendMessagesHelper", "org.telegram.messenger.nz"},
+                {"org.telegram.messenger.UserNameResolver", "org.telegram.messenger.b20"},
+        });
+        CLASS_MAPS_BY_PKG.put("org.telegram.messenger.web|73400", new String[][]{
                 {"org.telegram.messenger.MessagesController", "org.telegram.messenger.pp"},
                 {"org.telegram.messenger.NotificationCenter", "org.telegram.messenger.ss"},
                 {"org.telegram.messenger.BaseController", "org.telegram.messenger.e1"},
@@ -308,6 +336,12 @@ public final class HostSymbols {
     private static final long TIER_SPAN = 999L;
 
     private static String[][] pickMap(long versionCode) {
+        // ① 包名 + 档位精确命中（最可靠；不做上界判断 —— 包名已锁定构建来源）
+        if (sPkg != null) {
+            String[][] exact = CLASS_MAPS_BY_PKG.get(sPkg + "|" + (versionCode / 100L * 100L));
+            if (exact != null) return exact;
+        }
+        // ② 退回按 versionCode 取档（旧版与未分渠道的 fork）
         String[][] best = null;
         long bestTier = -1L;
         for (Map.Entry<Long, String[][]> e : CLASS_MAPS.entrySet()) {
@@ -397,6 +431,28 @@ public final class HostSymbols {
     private static volatile long sAutoMs = 0L;
     private static volatile int sAutoClasses = 0;
 
+    /**
+     * 当前线程是否为主线程。
+     *
+     * 用反射取 Looper：本类会被纯 JVM 单测编译，测试 classpath 里只有
+     * android.util.Log 的桩，直接引用 android.os.Looper 会让单测编译失败。
+     * 判不出来时保守返回 true —— 宁可不扫描，也不能卡 UI。
+     */
+    private static boolean isMainThread() {
+        try {
+            Class<?> looper = Class.forName("android.os.Looper");
+            Object main = looper.getMethod("getMainLooper").invoke(null);
+            if (main == null) return true;
+            Object cur = looper.getMethod("myLooper").invoke(null);
+            return cur == main;
+        } catch (Throwable ignored) {}
+        try {
+            return "main".equals(Thread.currentThread().getName());
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
     /** 宿主 APK 路径（base + split；自愈解析 dex 用）。缺失则自愈不可用。 */
     public static void provideApkPaths(String... paths) {
         if (paths == null || paths.length == 0) return;
@@ -419,6 +475,13 @@ public final class HostSymbols {
     private static String autoLocate(String legacy) {
         if (sApkPaths == null) return null;
         if (!legacy.startsWith("org.telegram.messenger.")) return null;
+        // 2026-11-28（ANR 根因）：**主线程绝不扫 dex**。
+        //   扫描是纯 IO+解析，真机 22k 类耗时数百毫秒到数秒。
+        //   它会被 getMessagesController 的失败重试触发，而那条路径可能在主线程上
+        //   （Application.attach / BOOT_COMPLETED 广播 / 面板渲染），
+        //   实测直接把 TG 卡到 ANR、应用打不开。
+        //   主线程拿不到就返回 null，让调用方走映射表；扫描只在后台线程进行。
+        if (isMainThread()) return null;
         if (!sAutoTried) {
             synchronized (HostSymbols.class) {
                 if (!sAutoTried) {
