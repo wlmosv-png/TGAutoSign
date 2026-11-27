@@ -77,6 +77,22 @@ public final class HostSymbols {
         // 本档由 tools/hostmap-gen.py --tier 73000 用结构指纹重新定位，9/9 唯一定位成功。
         // 注意 d1(BaseController) 与 i5(DialogObject) 与 13.2.1 同名 —— 印证「逐版本重排」是
         // 大概率而非必然，不能靠旧档蒙。
+        // Telegram 13.3.1（Play 渠道实测 versionCode 73469 / 官网版 73469，13.3.x 统一 73100 档）
+        // 13.3 的混淆名与 13.2.2 整表不同（MC pp / NC ss / BC e1 / UC a20 / SC rz / MS as …），
+        // 缺这一档时 73000 表里 wp/zs/d20 等仍是"存在的类"→ 契约弱校验偶发通过 → 拿到错类
+        // → getInstance 解析不到 → 真机日志「MessagesController 为空(account=0)」→ 签到全灭。
+        // 由 tools/hostmap-gen.py --tier 73100 结构指纹重新定位，9/9 唯一定位成功。
+        CLASS_MAPS.put(73100L, new String[][]{
+                {"org.telegram.messenger.MessagesController", "org.telegram.messenger.pp"},
+                {"org.telegram.messenger.NotificationCenter", "org.telegram.messenger.ss"},
+                {"org.telegram.messenger.BaseController", "org.telegram.messenger.e1"},
+                {"org.telegram.messenger.UserConfig", "org.telegram.messenger.a20"},
+                {"org.telegram.messenger.SharedConfig", "org.telegram.messenger.rz"},
+                {"org.telegram.messenger.MessagesStorage", "org.telegram.messenger.as"},
+                {"org.telegram.messenger.DialogObject", "org.telegram.messenger.g5"},
+                {"org.telegram.messenger.SendMessagesHelper", "org.telegram.messenger.pz"},
+                {"org.telegram.messenger.UserNameResolver", "org.telegram.messenger.c20"},
+        });
         CLASS_MAPS.put(73000L, new String[][]{
                 {"org.telegram.messenger.MessagesController", "org.telegram.messenger.wp"},
                 {"org.telegram.messenger.NotificationCenter", "org.telegram.messenger.zs"},
@@ -147,6 +163,12 @@ public final class HostSymbols {
         h("org.telegram.messenger.MessagesStorage", "getChat", "(long)", "org.telegram.tgnet.TLRPC$Chat");
         h("org.telegram.messenger.UserConfig", "getInstance", "(int)", "@self");
         h("org.telegram.messenger.UserConfig", "isValidAccount", "(int)", "boolean");
+        // 2026-11-27：账号数改为「逐槽位 getCurrentUser() != null」计数（见 AccountManager）。
+        //   13.3 的 UserConfig 上「static 无参返回 int」有两个候选（c/l），
+        //   旧的结构解析要求唯一 → 恒 null → 回退 prefs 最大 acc 索引 +1 → 账号数虚高
+        //   （真机 2 个账号显示 4 个 / 27 个）。getCurrentUser 是唯一「实例无参返回 TLRPC$User」，
+        //   结构可唯一判定，因此这里必须给它返回类型提示。
+        h("org.telegram.messenger.UserConfig", "getCurrentUser", "()", "org.telegram.tgnet.TLRPC$User");
         h("org.telegram.messenger.NotificationCenter", "postNotificationName", "(int,java.lang.Object[])", "void");
         h("org.telegram.messenger.DialogObject", "getPeerDialogId", "(org.telegram.tgnet.TLRPC$Peer)", "long");
         h("org.telegram.messenger.SendMessagesHelper", "getInstance", "(int)", "@self");
@@ -246,14 +268,19 @@ public final class HostSymbols {
             addLog("宿主符号：按原名直查可用，不启用混淆映射");
             return;
         }
+        // 2026-11-27：原名不可用 = 这就是混淆宿主，符号层**必须**启用 ——
+        //   旧实现在「映射表里没有这个 versionCode 档」时把 sMapped 置 false，
+        //   于是 resolveMappedClassName 直接 return null、methodFast 直接 return null，
+        //   **运行时自愈永远不会被执行**：新版本一发布就整模块失明，
+        //   只能等人工跑 hostmap-gen.py 补档（用户侧表现就是「签到不了了」）。
+        //   现在无论有没有映射档都置 true，符号层内部按需自愈兜底。
+        sMapped = true;
         String[][] map = (mapOverride != null) ? mapOverride : pickMap(versionCode);
         if (map == null) {
-            sMapped = false;
-            sMapLabel = "无可用映射（versionCode=" + versionCode + "）";
-            addLog("宿主符号：未知混淆版本 versionCode=" + versionCode + "，TG 相关业务将降级");
+            sMapLabel = "运行时自愈（映射表无 versionCode=" + versionCode + " 档）";
+            addLog("宿主符号：映射表无 versionCode=" + versionCode + " 档 → 交给运行时结构自愈");
             return;
         }
-        sMapped = true;
         sMapLabel = "版本映射（versionCode>=72800，Telegram 13.2.0+）";
         addLog("宿主符号：原名不可用，启用 13.2.0 映射表");
 
@@ -265,6 +292,21 @@ public final class HostSymbols {
         }
     }
 
+    /**
+     * 档位有效跨度（2026-11-27 新增）。
+     *
+     * 事故模型：映射表里最新的档是 73100（13.3.x）。13.4 发布后 versionCode 进入 74xxx，
+     * 旧逻辑「取 ≤ versionCode 的最大档」仍会返回 73100 表 —— 而那批混淆名（pp/ss/a20…）
+     * 在 13.4 里很可能**仍然是别的类**，契约弱校验（父类 Object、存在某字段）会偶发放行，
+     * 于是 classEx 拿到错类 → getInstance 解析不到 → 「MessagesController 为空」→ 签到全灭。
+     * 表现和「不兼容新版本」一样，且比直接失配更难查（日志显示映射"命中"）。
+     *
+     * 现在给每一档一个上界：档位 + TIER_SPAN。超出上界视为「映射表没覆盖到这个版本」，
+     * pickMap 返回 null → 符号层直接交给运行时结构自愈（HostLocator 按 dex 指纹定位，
+     * 不依赖任何版本号），新版本发布后模块能自己活下来，不必等人工补档。
+     */
+    private static final long TIER_SPAN = 999L;
+
     private static String[][] pickMap(long versionCode) {
         String[][] best = null;
         long bestTier = -1L;
@@ -273,6 +315,11 @@ public final class HostSymbols {
                 bestTier = e.getKey();
                 best = e.getValue();
             }
+        }
+        if (best != null && versionCode > bestTier + TIER_SPAN) {
+            addDiag("映射档越界：versionCode=" + versionCode + " 超出 " + bestTier
+                    + " 档上界 " + (bestTier + TIER_SPAN) + "，改用运行时自愈");
+            return null;
         }
         return best;
     }
@@ -317,10 +364,9 @@ public final class HostSymbols {
     public static String resolveMappedClassName(String legacy) {
         if (legacy == null) return null;
         if (canLoad(legacy)) return legacy;                        // ① 原名直查
-        if (!sMapped) return null;
         String[][] map = (sMapOverride != null) ? sMapOverride : pickMap(sVersionCode);
         String actual = null;
-        if (map != null) {
+        if (sMapped && map != null) {
             for (String[] pair : map) {
                 if (pair[0].equals(legacy)) { actual = pair[1]; break; }
             }
@@ -415,6 +461,26 @@ public final class HostSymbols {
     public static java.util.List<String> autoHealNotes() {
         java.util.List<String> n = sAutoNotes;
         return n == null ? new java.util.ArrayList<String>() : new java.util.ArrayList<String>(n);
+    }
+
+    /**
+     * 强制重跑运行时自愈并清空符号缓存（2026-11-27）。
+     *
+     * 什么时候用：按 versionCode 取到的映射档跨了一个大版本后可能"类存在但已不是它"
+     * （13.2.2 的 wp 在 13.3 里仍是个类，契约弱校验会偶发放行），此时 mapClass 拿到的是
+     * 错类 → getInstance 解析不到 → 真机日志「MessagesController 为空(account=0)」，签到全灭。
+     * 拿到 null 的调用方可以调一次本方法再重试，让自愈按结构指纹重新定位。
+     *
+     * 代价：一次 dex 结构扫描（约 350ms），只应在失败路径上、且去抖后调用。
+     */
+    public static synchronized void forceAutoHeal() {
+        if (!sInstalled) return;
+        CLASS_CACHE.clear();
+        MEMBER_CACHE.clear();
+        sAutoTried = false;
+        sAutoFound = null;
+        sAutoNotes = null;
+        addLog("强制重跑宿主符号自愈（映射档可能跨大版本失配）");
     }
 
     /**

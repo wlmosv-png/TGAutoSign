@@ -218,12 +218,16 @@ public final class HostSymbolsTest {
         Method ambiguous = HostSymbols.method(ambCls, "whateverName", new Class<?>[]{int.class}, null);
         check("ambiguity: 两个同参数同返回的方法 → 拒绝", ambiguous == null);
 
-        // ── 6) 未知 / 过旧版本降级 ──
+        // ── 6) 未知 / 过旧版本：符号层仍须启用，交给运行时自愈 ──
+        // 2026-11-27 语义变更：原名不可用 = 混淆宿主，符号层必须启用。
+        //   旧实现在「映射表没有该 versionCode 档」时把 sMapped 置 false，
+        //   于是自愈永不执行 —— 新版本一发布整模块失明（用户侧就是「签到不了了」）。
         HostSymbols.install(blocked, "org.telegram.messenger", 70000L);
-        check("unknown: 低于映射起效版本 → 不启用映射", !HostSymbols.isMapped());
-        check("unknown: hostAdapted=false（明确降级）", !HostSymbols.hostAdapted());
-        check("unknown: 状态行含「未适配」", HostSymbols.summaryLine().contains("未适配")
-                || HostSymbols.summaryLine().contains("原名直查"));
+        check("unknown: 符号层仍启用（自愈通道不关闭）", HostSymbols.isMapped());
+        check("unknown: hostAdapted=false（无自愈数据时明确降级）", !HostSymbols.hostAdapted());
+        check("unknown: 状态行写明走自愈且 MC 未命中",
+                HostSymbols.summaryLine().contains("自愈")
+                        && HostSymbols.summaryLine().contains("MC=✗"));
 
         // ── 7) 关键符号缺失 ──
         HostSymbols.__testInstall(blocked, "org.telegram.messenger", 72809L, new String[][]{

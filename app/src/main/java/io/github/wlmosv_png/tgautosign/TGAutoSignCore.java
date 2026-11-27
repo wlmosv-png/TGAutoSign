@@ -441,8 +441,8 @@ public final class TGAutoSignCore {
         private int accountsWithoutTargets() {
             int n = 0;
             try {
-                int total = activatedAccounts();
-                for (int i = 0; i < total; i++) if (acctTargetCount(i) == 0) n++;
+                // 2026-11-27：按真实槽位遍历（槽位可能不连续，如 [0,3]）
+                for (int i : accountSlots()) if (acctTargetCount(i) == 0) n++;
             } catch (Throwable ignored) {}
             return n;
         }
@@ -451,7 +451,9 @@ public final class TGAutoSignCore {
             List<Map<String, Object>> l = new ArrayList<Map<String, Object>>();
             loadTargetsInto(accountPrefix(account), l);
             // 2026-10-07 数字核对
-            logd("[条数核对] 主页账号" + (account + 1) + "：prefix=" + accountPrefix(account)
+            // 2026-11-27：日志里的账号号必须用**界面序号**（displayIndexOf），
+            //   不能用 slot+1 —— 槽位不连续时（[0,3]）会打出"账号4"，看着像多出账号。
+            logd("[条数核对] 主页" + accountLabel(account) + "：prefix=" + accountPrefix(account)
                  + " 目标数=" + l.size());
             return l.size();
         } catch (Throwable t) { return 0; }
@@ -2699,6 +2701,26 @@ public final class TGAutoSignCore {
      *         ③ 0 .. max(1, activatedAccounts)-1 兜底
      */
     private int[] scanAccountSlots() {
+        // ⓪ 2026-11-27：先问 AccountManager 的「逐槽位 getCurrentUser() != null」判定。
+        //   这是唯一不依赖混淆名的判据（getInstance(int) 与 getCurrentUser() 都能按结构唯一解析），
+        //   13.2 / 13.3 上都能落地。真机事故：13.3 上 activeAccounts 与 isValidAccount
+        //   两条老路同时塌掉，槽位列表退化成 prefs 里 acc 前缀最大索引 + 1 →
+        //   2 个账号显示 4 个、27 个（用户原话「越弄账号越多」），签到直接跑不动。
+        try {
+            int[] real = accountManager.activatedSlots();
+            if (real != null && real.length > 0) {
+                // 降噪（2026-11-27）：这段每 2 秒被 accountSlots 缓存刷新调用一次，
+                //   无条件 jlog 会把日志刷满（真机实测每 2 秒一条）。只在**槽位变化**时记。
+                String sig = java.util.Arrays.toString(real);
+                if (!sig.equals(lastSlotSig)) {
+                    lastSlotSig = sig;
+                    jlog("[槽位] 真实槽位（getCurrentUser 判定）=" + sig);
+                }
+                return real;
+            }
+        } catch (Throwable t) {
+            noteSwallowed("scanAccountSlots-accountManager", t);
+        }
         try {
             // 2026-11-12 P0：类名与字段都必须走 HostSymbols。
             //   事故：SharedConfig 在 Telegram 13.2.x 被 R8 改名（→ tz），
@@ -2970,6 +2992,8 @@ public final class TGAutoSignCore {
 
     /** 账号槽位缓存（毫秒时间戳）。真实槽位读取要反射 SharedConfig，故做 2 秒缓存。 */
     private volatile long accountSlotsAt = 0L;
+    /** 最近一次打印过的槽位签名（降噪：只在变化时记日志）。 */
+    private volatile String lastSlotSig = "";
     /** 账号槽位缓存：[真实索引]，升序。见 accountSlots()。 */
     private volatile int[] accountSlotsCache = null;
     private void warnAccountOutOfRange(int raw, int total) {
@@ -11195,8 +11219,9 @@ public final class TGAutoSignCore {
     private int countOtherAccounts() {
         int n = 0; int cur = currentAccount();
         try {
-            int total = Math.max(1, activatedAccounts());
-            for (int acc = 0; acc < total; acc++) {
+            // 2026-11-27：按**真实槽位**遍历，不用 0..账号数-1。
+            //   槽位可能不连续（Nagram 实测 7/9），按数量遍历会漏号 + 撞空槽。
+            for (int acc : accountSlots()) {
                 if (acc == cur) continue;
                 for (String k : prefs.getAll().keySet()) if (k.startsWith("acc" + acc + "_learned_")) n++;
             }
@@ -12556,9 +12581,12 @@ public final class TGAutoSignCore {
 
         if (DEBUG_OVERFLOW_SIM) {
             int parsed = currentAccount();
+            // 2026-11-27：期望值是「最后一个真实槽位」，不是「账号数 - 1」
+            //   （槽位不连续时后者可能根本不是合法槽位）。
+            final int[] _slotsForSim = accountSlots();
             addDiagRow(box, act, Lang.tf("模拟生效：{0} 个账号 → 解析 {1}（acc{2}_，目标 {3} 个）",
-                    activatedAccounts(), accountLabel(parsed), parsed, acctTargetCount(parsed)),
-                    parsed == activatedAccounts() - 1);
+                    _slotsForSim.length, accountLabel(parsed), parsed, acctTargetCount(parsed)),
+                    _slotsForSim.length > 0 && parsed == _slotsForSim[_slotsForSim.length - 1]);
         }
 
         // ════════════════════════════════════════════════════════════════
@@ -21874,8 +21902,10 @@ public final class TGAutoSignCore {
             sb.append("账号字段: selectedAccount=").append(lastRawAccount)
               .append("  已登录=").append(activatedAccounts());
             if (lastRawAccount < 0) sb.append("  ← 值为负，非法，本轮跳过账号操作");
-            else if (lastRawAccount >= activatedAccounts())
-                sb.append("  ← 越界，已按最后一个账号处理（索引 " + (activatedAccounts() - 1) + "）");
+            // 2026-11-27：越界判据改为「不在真实槽位里」。
+            //   旧判据 raw >= 账号数 会把合法槽位判成越界（真机槽位 [0,3]，raw=3 被误报）。
+            else if (!slotIsValid(lastRawAccount))
+                sb.append("  ← 越界（不在真实槽位内），已按最后一个账号处理");
             sb.append("\n");
             try {
                 String unk = todayUnknownReply();
@@ -26565,8 +26595,8 @@ public final class TGAutoSignCore {
                 try { remoteSelf = a.optLong("self_id", 0L); } catch (Throwable ignored) {}
                 if (remoteSelf > 0L) {
                     int mapped = -1;
-                    int nAcc = Math.max(1, activatedAccounts());
-                    for (int k = 0; k < nAcc; k++) {
+                    // 2026-11-27：按真实槽位遍历（同 countOtherAccounts 的理由）
+                    for (int k : accountSlots()) {
                         long sid = accountSelfId(k);
                         if (sid > 0L && sid == remoteSelf) { mapped = k; break; }
                     }
@@ -26706,9 +26736,41 @@ public final class TGAutoSignCore {
 
     private Object getMessagesController(int account) {
         try {
-            return staticInvoke(classEx("org.telegram.messenger.MessagesController"), "getInstance", new Class<?>[]{int.class}, new Object[]{account});
+            Object mc = staticInvoke(classEx("org.telegram.messenger.MessagesController"), "getInstance", new Class<?>[]{int.class}, new Object[]{account});
+            if (mc != null) return mc;
         } catch (Throwable t) {
-            return null;
+            // 落到下面的自愈重试
+        }
+        // 2026-11-27：映射档跨大版本时可能"类存在但已不是它"——
+        //   13.2.2 的 wp 在 13.3 里仍然是个类，弱契约会偶发放行，于是 classEx 拿到错类，
+        //   getInstance 解析不到 → 真机日志「MessagesController 为空(account=0)」→ 签到全灭。
+        //   这里强制重跑一次结构自愈（约 350ms，全进程只跑一次）再重试，仍失败才返回 null。
+        if (healOnceForMessagesController()) {
+            try {
+                return staticInvoke(classEx("org.telegram.messenger.MessagesController"), "getInstance", new Class<?>[]{int.class}, new Object[]{account});
+            } catch (Throwable ignored) { }
+        }
+        return null;
+    }
+
+    /** MessagesController 取不到时的自愈去抖标记（进程内只重跑一次）。 */
+    private static volatile boolean healTriedForMc = false;
+
+    /**
+     * 触发一次宿主符号自愈并重解析。返回 true 表示本次真的重跑过（调用方可以重试）。
+     * 失败路径专用：正常路径永远不进这里。
+     */
+    private static boolean healOnceForMessagesController() {
+        if (healTriedForMc) return false;
+        synchronized (TGAutoSignCore.class) {
+            if (healTriedForMc) return false;
+            healTriedForMc = true;
+        }
+        try {
+            HostSymbols.forceAutoHeal();
+            return true;
+        } catch (Throwable t) {
+            return false;
         }
     }
 

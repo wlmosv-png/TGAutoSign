@@ -81,6 +81,13 @@ public final class AccountManager {
     public void setCountProvider(CountProvider p) { this.countProvider = p; }
 
     public int activatedAccounts() {
+        // ① 真实槽位数（2026-11-27 新增，最硬判据）
+        //   真机事故：13.3 上「UserConfig 的 static 无参 int 方法」有两个候选（c / l），
+        //   结构解析要求唯一 → 恒 null → 回退 prefs 最大 acc 索引 +1 →
+        //   2 个账号显示 4 个、27 个（用户原话「越弄账号越多」），
+        //   且越界索引一路传到 MessagesController.getInstance → 返回 null → 签到全灭。
+        int[] slots = activatedSlots();
+        if (slots != null && slots.length > 0) return slots.length;
         try {
             Class<?> c = uc();
             if (c != null) {
@@ -106,6 +113,105 @@ public final class AccountManager {
         return 1;
     }
 
+    // ─────────────────── 真实账号槽位（2026-11-27） ───────────────────
+
+    /** 扫描上界：Telegram 的 MAX_ACCOUNT_COUNT 目前是 4，fork / 未来版本可能更大。 */
+    private static final int ACCOUNT_SCAN_MAX = 16;
+
+    /** 真实槽位缓存（2000ms；与 TGAutoSignCore.accountSlots 的缓存节奏一致）。 */
+    private volatile int[] slotsCache = null;
+    private volatile long slotsAt = 0L;
+
+    /**
+     * 真实已登录账号槽位（升序）。null = 宿主反射不可用，调用方自行回退。
+     *
+     * <p>判据：{@code UserConfig.getInstance(i).getCurrentUser() != null}。
+     *
+     * <p>为什么不用 {@code getActivatedAccountsCount()}：13.3 的 UserConfig 上
+     * 「static 无参返回 int」有 c() 与 l() 两个方法，结构解析要求唯一 → 恒 null →
+     * 回退 prefs 最大索引 +1 → 账号数虚高。
+     * <p>为什么不用 {@code isValidAccount(i)}：它对未登录的空槽位也返回 true
+     * （宿主按槽位预分配），会把幽灵槽算成账号。
+     * <p>getCurrentUser 是「实例无参返回 TLRPC$User」的唯一方法，结构可唯一判定。
+     */
+    public int[] activatedSlots() {
+        long now = System.currentTimeMillis();
+        int[] cached = slotsCache;
+        if (cached != null && now - slotsAt < 2000L) return cached;
+        int[] fresh = scanActivatedSlots();
+        slotsCache = fresh;
+        slotsAt = now;
+        return fresh;
+    }
+
+    private int[] scanActivatedSlots() {
+        try {
+            Class<?> c = uc();
+            if (c == null) return null;
+            java.lang.reflect.Method getCur = HostSymbols.method(c, "getCurrentUser",
+                    new Class<?>[0], Boolean.FALSE);
+            if (getCur == null) return null;
+            java.util.List<Integer> out = new java.util.ArrayList<Integer>();
+
+            // ① 优先读静态实例数组（Instance[] / u0[]），只看**已经存在**的实例。
+            //    为什么不用 getInstance(i) 逐个取：宿主实现是「取不到就 new 一个」，
+            //    扫 16 个槽位会凭空造出 16 个 UserConfig 实例（各自持有 prefs 句柄），
+            //    在宿主进程里属于不该发生的副作用。读数组则完全无副作用。
+            Object[] inst = existingInstances(c);
+            if (inst != null) {
+                for (int i = 0; i < inst.length; i++) {
+                    Object one = inst[i];
+                    if (one == null) continue;
+                    try {
+                        if (getCur.invoke(one) != null) out.add(Integer.valueOf(i));
+                    } catch (Throwable ignored) { }
+                }
+            } else {
+                // ② 数组字段解析不到（极端混淆）：退回 getInstance 逐个取。
+                java.lang.reflect.Method getInst = HostSymbols.method(c, "getInstance",
+                        new Class<?>[]{int.class}, Boolean.TRUE);
+                if (getInst == null) return null;
+                for (int i = 0; i < ACCOUNT_SCAN_MAX; i++) {
+                    try {
+                        Object one = getInst.invoke(null, Integer.valueOf(i));
+                        if (one == null) continue;
+                        if (getCur.invoke(one) != null) out.add(Integer.valueOf(i));
+                    } catch (Throwable ignored) { }
+                }
+            }
+            if (out.isEmpty()) return null;
+            int[] arr = new int[out.size()];
+            for (int i = 0; i < arr.length; i++) arr[i] = out.get(i).intValue();
+            return arr;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 宿主里「UserConfig 实例数组」那个静态字段（原名 Instance，混淆后如 u0）。
+     *
+     * 判据：static 且类型是 {@code UserConfig[]} —— 该类型上这样的字段只有一个，
+     * 结构可唯一判定，不依赖混淆名。取不到返回 null（调用方退回 getInstance）。
+     */
+    private Object[] existingInstances(Class<?> c) {
+        try {
+            java.lang.reflect.Field hit = null;
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                int m = f.getModifiers();
+                if (!java.lang.reflect.Modifier.isStatic(m)) continue;
+                if (f.getType().getComponentType() != c) continue;
+                if (hit != null) return null;          // 不唯一 → 不猜
+                hit = f;
+            }
+            if (hit == null) return null;
+            hit.setAccessible(true);
+            Object v = hit.get(null);
+            if (v instanceof Object[]) return (Object[]) v;
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
     /**
      * 当前账号索引（已钳制）。规则见类注释。
      * 越界 → total-1（宿主写越界值时意图通常是"刚登录/刚切换的那个"，其索引最大）；
@@ -125,7 +231,21 @@ public final class AccountManager {
                 c = ((Number) v).intValue();
             }
             lastRaw = c;
-            int total = activatedAccounts();
+            // ① 有真实槽位表时以它为准（2026-11-27）。
+            //    槽位可能**不连续**（实测 Nagram 读到 7/9，数据就存在 acc7_/acc9_），
+            //    旧的 clampAccount(c, total=账号数量) 会把 7 钳成 1 → 读错账号分区、
+            //    面板显示别人的目标。现在：命中真实槽位就原样用，否则按越界取最大真实槽位。
+            int[] slots = overflowSim ? null : activatedSlots();
+            if (slots != null && slots.length > 0) {
+                for (int i = 0; i < slots.length; i++) {
+                    if (slots[i] == c) return c;
+                }
+                if (c < 0) { warn(c, slots.length, slots[0]); return slots[0]; }
+                int used = slots[slots.length - 1];
+                warn(c, slots.length, used);
+                return used;
+            }
+            int total = (slots != null && slots.length > 0) ? slots.length : activatedAccounts();
             // 决策核心在 SignLogic（纯逻辑 + 单测覆盖多账号边界）
             int used = SignLogic.clampAccount(c, total);
             if (c < 0) warn(c, total, used);
