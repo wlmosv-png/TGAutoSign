@@ -22,9 +22,9 @@ android {
 
         targetSdk 36
 
-        versionCode 175
+        versionCode 173
 
-        versionName "1.7.5"
+        versionName "1.7.3"
 
     }
 
