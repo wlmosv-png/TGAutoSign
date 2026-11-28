@@ -1,6 +1,118 @@
 # 更新日志
 
-> 1.7.3 – 1.7.8 期间的构建**均未发版**，其记录已移至 [`docs/CHANGELOG-unreleased-172-178.md`](docs/CHANGELOG-unreleased-172-178.md)。
+> 1.7.4 – 1.7.8 期间的构建**均未发版**，其记录已移至 [`docs/CHANGELOG-unreleased-172-178.md`](docs/CHANGELOG-unreleased-172-178.md)。
+
+## 1.7.3 (173) — 2026-11-29
+
+> Telegram 13.2.0 起 R8 会重排 `org.telegram.messenger.*` 的类名，而同一版本的不同渠道（Play 版 / 官网版）混淆名**也不相同**。本版把「自动适配」真正打通：宿主更新后模块自己解析、自己记住，不再依赖随版本维护的映射表。同时修掉四个会导致「回复了却判不出」「账号数虚高」的判定与状态缺陷。
+
+### 修复 · Fixed
+
+- **Telegram 13.3 上账号数虚高（2 个账号显示 4 个）**
+  *Account count inflated on Telegram 13.3 (2 accounts shown as 4).*
+  13.3 的 `UserConfig` 上存在两个「静态无参返回 int」的方法，结构解析要求候选唯一，
+  于是恒失败 → 回退到「扫 prefs 里最大的 acc 索引 + 1」。真机槽位是 `[0,3]`，
+  最大索引 3 → 返回 4，而实际只登录了 2 个。
+  这个虚高值还会一路传到 `MessagesController.getInstance(3)` → 返回 null → 签到整条链断掉。
+  现改为逐槽位判定 `UserConfig.getInstance(i).getCurrentUser() != null` ——
+  这是该类上唯一「实例无参返回 TLRPC$User」的方法，结构可唯一判定，且不依赖混淆名。
+
+- **非连续槽位下的遍历遗漏**
+  *Traversal missed non-contiguous account slots.*
+  多处仍按「账号数量」遍历 `0..N-1`。槽位为 `[0,3]` 时，`acc1_`/`acc2_` 是空号白跑，
+  而真正有目标的 `acc3_` 有时遍历不到。现统一遍历真实槽位数组。
+
+- **同一版本号的两个渠道混淆名不同，映射表按版本分档必然失配**
+  *Two channels of the same version use different obfuscated names; per-version mapping cannot work.*
+  实测 Telegram 13.3.1：Play 版（73461）是 `tp/vs/c1/y10/pz/es/h5/nz/b20`，
+  官网版（73469）是 `pp/ss/e1/a20/rz/as/g5/pz/c20` —— versionCode 只差 8、同一档位，
+  9 个名字**没有一个相同**。更糟的是官网版那 9 个名字在 Play 版包里**全都存在**，
+  只是每个都是别的类，弱契约校验会放行 → 拿到错类 → 全链失配。
+  现改为按「包名 + 档位」匹配，并给档位加上界，超出即交给运行时自愈。
+
+- **运行时自愈从未真正执行**
+  *Runtime self-healing never actually ran.*
+  自愈的唯一调用入口是 `initBusiness()`，它挂在 `Application.attach` 里 —— 主线程。
+  上一版为规避 ANR 写成「主线程直接返回 null」，于是预解析 100% 只走映射表，
+  自愈一次都不执行。映射表没有新版本档 → 全盘失配 → 表现为「Telegram 一更新就用不了」。
+  现改为：有缓存直接读；无缓存则起后台线程扫描并立即返回（不等待、不卡 UI）；
+  扫描完成后清缓存并落盘。这是本版最重要的一条。
+
+- **自愈结果不落盘，每次冷启动重扫**
+  *Self-healing results were not persisted, forcing a rescan on every cold start.*
+  自愈要解析约 22000 个类（70~430ms）。现把「包名 + versionCode → 9 个真实类名」
+  写入偏好设置，同版本下次启动直接命中，零扫描（实测 0ms / 0 类）。
+
+- **主线程扫描宿主 dex 导致 Telegram 卡死**
+  *Scanning host dex on the main thread froze Telegram.*
+  dex 解析是纯 IO + 解析，在主线程上会把 `Application.attach` 卡到 ANR，
+  表现为「Telegram 打不开」。现主线程永不扫描，只投递后台任务。
+
+- **解析失败被永久缓存，挡住后续恢复**
+  *Failed lookups were cached permanently, blocking later recovery.*
+  冷启动早期拿到 null 后被记成 MISS，即使自愈已恢复也挡在前面，
+  表现为「NC/UC 都 ✓，只有 MC 恒 ✗」。现只缓存成功结果。
+
+- **父类为 Object 的结构契约恒真，会放行错类**
+  *Contracts checking only "superclass is Object" were always true and admitted wrong classes.*
+  这类契约对任何顶层类都成立，证明不了身份。旧写法在「自愈无结果」时直接放行，
+  正是跨渠道拿到错类的成因。现改为「没有自愈证据就不放行」。
+
+- **生产判定链用「首个命中」，与另外两处「最强匹配」不一致**
+  *The production verdict chain used first-match while two other chains used strongest-match.*
+  自定义词表中「成功」排在「签到成功」之前时，生产链先命中泛词「成功」，
+  泛词必须过成功形态判据，回复尾部带一句「📝 使用说明」就判不出。
+  而生产路径正是这条链，于是单测通过、线上失效。现三处统一为最强匹配。
+
+- **「签到成功，抽奖冷却中」被判不出**
+  *"Sign-in succeeded, lottery cooling down" was judged inconclusive.*
+  `verdictDetail` 对非结论词是整条拦截，只要含「冷却/稍后/排行/已有」任一就丢弃，
+  前半句明明是结果。现改为对象识别：只有「当前签到冷却」才判不出，
+  其他业务冷却 / 下一次提醒 / 历史统计一律放行。
+
+- **归类原因在重试后永久不可见**
+  *Classification reason became permanently invisible after a retry.*
+  `markReason` 写 `result_` 却不写 `result_round_`，而读取方按轮次隔离，
+  重试一次（round 1→2）后就被判成「旧轮」丢掉。而它的用途恰恰是
+  「还没发出请求就失败」这种必然要重试的场景。现与 `markResult` 保持一致。
+
+- **重试计数跨天不归零，第二天永久「重试已用尽」**
+  *Retry counter did not reset across days, causing a permanent "retries exhausted" state.*
+  `markFailed` 直接读累计值加一，从不判断 `retryDay_`，而该键写了却无人读取。
+  某天涨到上限 3 后当天未成功，第二天 `Math.min(4,3)` 恒为 3，计数再也涨不动也永不回落。
+  现按日戳判天归零。
+
+- **删除目标后重新添加同一个 bot，会继承旧的重试状态**
+  *Re-adding the same bot after deletion inherited stale retry state.*
+  孤儿键清理表漏了 19 个 per-target 前缀（含 `retry_` / `round_` / `result_round_` 等）。
+  漏 `retry_` 最直接：新目标一创建就被判「今日重试已用尽」，当天怎么点都不发。现已补齐。
+
+- **重启后首次判定误报「链路不健康」**
+  *False "unhealthy chain" report on the first verdict after a restart.*
+  「观察链路健康」标记只在锚点挂载后与私聊判定路径写入，**长消息链不写**。
+  真机实测：重启后有 6 条回复经长消息链判成功，界面仍显示
+  「已发出但未得到结论，且当前观察链路不健康」—— 用户以为没回复，其实已签上。
+  现只要有 update 到达即标记链路健康。
+
+### 变更 · Changed
+
+- **构建版本号定为 1.7.3 (173)**
+  *Build version locked to 1.7.3 (173).*
+  线上最新 Release 为 `172-1.7.2`，本版按规则取 +1。
+
+### 测试 · Tests
+
+- **单测覆盖判定与状态层**
+  *Unit tests cover the verdict and state layers.*
+  `HostSymbolsTest` 76 项、`ReceiveChainTest` 48 项、`PendingStateTest` 43 项全部通过。
+  新增「恒真契约在无自愈证据时被拒绝」用例。
+
+### 已知限制 · Known limitations
+
+- 结构自愈依赖读取宿主 APK。若某些定制客户端把 APK 放在不可读位置，
+  自愈不可用，此时只能退回映射表（会明确输出「宿主未适配」）。
+- 首次遇到未收录的新版本时，冷启动的第一次判定可能仍走映射表并失败；
+  后台扫描完成后自动恢复，无需手动操作。
 
 ## 1.7.2 (172) — 2026-11-13
 
