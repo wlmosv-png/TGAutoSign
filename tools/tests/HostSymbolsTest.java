@@ -187,12 +187,17 @@ public final class HostSymbolsTest {
         Method mValid = HostSymbols.method(w10Cls2(), "isValidAccount", new Class<?>[]{int.class}, Boolean.TRUE);
         check("fixA: isValidAccount(int)->boolean 结构解析（基本类型提示）", mValid != null);
         // (B) 契约 s: 必须能解析非 messenger 包的目标名（SharedConfig extends java.lang.Object）
-        eq("fixB: tier72800 SharedConfig → nz", "org.telegram.messenger.nz",
-                nameOf(HostSymbols.mapClass("org.telegram.messenger.SharedConfig")));
-        HostSymbols.install(blocked, "org.telegram.messenger", 72911L);
-        eq("fixB: tier72900 SharedConfig → tz", "org.telegram.messenger.tz",
-                nameOf(HostSymbols.mapClass("org.telegram.messenger.SharedConfig")));
+        //
+        // 2026-11-28 语义变更：父类为 Object 的契约对任何顶层类都成立，**证明不了身份**。
+        //   旧实现在「自愈无结果」时直接放行（return heal == null || ...），
+        //   等于恒真契约原样通过 —— 这正是跨渠道拿到错类的成因。
+        //   现在改为「没有自愈证据就不放行」，所以单测（无 APK、无自愈）里
+        //   这条映射必须被拒绝，而不是返回 nz / tz。
+        //   真正能确认 SharedConfig 的场景由 HostLocator 负责（见 HostLocator 单测）。
+        check("fixB: 恒真契约在无自愈证据时被拒绝（不再放行错类）",
+                HostSymbols.mapClass("org.telegram.messenger.SharedConfig") == null);
         // (C) NotificationCenter 有两个同签名重载时：契约只要求「存在」，成员提示给出首选，候选可全取
+        HostSymbols.install(blocked, "org.telegram.messenger", 72911L);
         Class<?> ysCls = HostSymbols.mapClass(NC);
         eq("fixC: tier72900 NotificationCenter → ys（mx 契约不误杀）", "org.telegram.messenger.ys", nameOf(ysCls));
         java.util.List<Method> posts = HostSymbols.methods(ysCls, "postNotificationName",

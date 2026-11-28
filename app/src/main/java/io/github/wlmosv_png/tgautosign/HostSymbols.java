@@ -289,6 +289,9 @@ public final class HostSymbols {
         sMapOverride = mapOverride;
         sInstalled = true;
 
+        // 2026-11-28：sLoader 现已就绪 → 此时读磁盘缓存才可能通过 canLoad 校验。
+        loadPersisted();
+
         // §1 按原名直查：能直查就不是混淆宿主，后续步骤全部跳过 —— 旧版与不混淆 fork 零回归。
         if (canLoad("org.telegram.messenger.MessagesController")) {
             sMapped = false;
@@ -333,7 +336,7 @@ public final class HostSymbols {
      * pickMap 返回 null → 符号层直接交给运行时结构自愈（HostLocator 按 dex 指纹定位，
      * 不依赖任何版本号），新版本发布后模块能自己活下来，不必等人工补档。
      */
-    private static final long TIER_SPAN = 999L;
+    private static final long TIER_SPAN = 99L;
 
     private static String[][] pickMap(long versionCode) {
         // ① 包名 + 档位精确命中（最可靠；不做上界判断 —— 包名已锁定构建来源）
@@ -398,6 +401,19 @@ public final class HostSymbols {
     public static String resolveMappedClassName(String legacy) {
         if (legacy == null) return null;
         if (canLoad(legacy)) return legacy;                        // ① 原名直查
+
+        // ② 有运行时结构指纹结果（内存或磁盘）→ **直接用它**（2026-11-28）。
+        //   为什么要放在映射表之前：结构指纹是「按方法体/常量反查」，与版本号无关，
+        //   而映射表是人工档位、必然滞后。真机实测过它的危害 ——
+        //   13.3.1 的 versionCode 73461 会被 TIER_SPAN 归到 73000 档，
+        //   于是「13.2.2 的名字」被拿来当 13.3.1 用，弱契约还会放行。
+        //   缓存命中即权威，映射表只在「从没扫过」的冷启动路径上兜底。
+        java.util.Map<String, String> cached = sAutoFound;
+        if (cached != null) {
+            String hit = cached.get(simple(legacy));
+            if (hit != null) return hit;
+        }
+
         String[][] map = (sMapOverride != null) ? sMapOverride : pickMap(sVersionCode);
         String actual = null;
         if (sMapped && map != null) {
@@ -453,6 +469,139 @@ public final class HostSymbols {
         }
     }
 
+    /** 后台扫描是否已在跑（防重复起线程）。 */
+    private static volatile boolean sScanRunning = false;
+
+    /**
+     * 触发一次后台自愈扫描（不等待）。
+     *
+     * 主线程调用路径专用：Application.attach 里既要拿到符号，又不能卡 UI。
+     * 扫完会清缓存 + 落盘，之后的调用（含下次启动）直接命中缓存。
+     */
+    private static void kickBackgroundScan() {
+        if (sScanRunning || sAutoFound != null || sApkPaths == null) return;
+        // 双保险：attachStore 顺序若被改动，这里再试一次读盘
+        if (sStore != null) {
+            loadPersisted();
+            if (sAutoFound != null) return;
+        }
+        synchronized (HostSymbols.class) {
+            if (sScanRunning || sAutoFound != null) return;
+            sScanRunning = true;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    autoLocate("org.telegram.messenger.MessagesController");
+                } catch (Throwable ignored) {
+                } finally {
+                    sScanRunning = false;
+                }
+            }
+        }, "TGAutoSign-scan");
+        t.setDaemon(true);
+        try {
+            t.start();
+            addLog("宿主符号：已在后台启动结构扫描（主线程不等待）");
+        } catch (Throwable e) {
+            sScanRunning = false;
+            addLog("宿主符号：后台扫描线程启动失败 " + e);
+        }
+    }
+
+    // ─────────────────── 自愈结果持久化（2026-11-28 新增） ───────────────────
+    //
+    // 为什么必须落盘：自愈一次要扫 22k 个类（70~430ms）。如果每次冷启动都重扫，
+    // 主线程等不起、后台线程又要抢 CPU。把「包名|versionCode → 9 个真实类名」
+    // 存下来，下次同版本启动直接命中，零扫描。
+    // 版本号变了就自然失效（key 里带 versionCode），不需要额外的失效逻辑。
+
+    /**
+     * 持久化接口（2026-11-28）。
+     *
+     * 故意不直接依赖 android.content.SharedPreferences：本类会被纯 JVM 单测编译，
+     * 测试 classpath 里没有 android.content 的桩，直接引用会让单测编译失败。
+     * 由入口实现这两个方法，把 prefs 的读写包在外面。
+     */
+    public interface Store {
+        String get(String key);
+        void put(String key, String value);
+    }
+
+    private static volatile Store sStore = null;
+
+    /**
+     * 由入口在 install **之前**调用一次（要带 pkg/versionCode，落盘 key 依赖它们）。
+     * null 时持久化静默跳过（单测环境）。
+     *
+     * 顺序很重要（2026-11-28 实测）：先 attachStore 再 install，install 里的预解析
+     * 就能直接命中磁盘缓存，不会先起一个"没有活干"的后台扫描线程。
+     */
+    public static void attachStore(Store st, String pkg, long versionCode) {
+        sStore = st;
+        sPkg = pkg;
+        sVersionCode = versionCode;
+        // 故意**不**在这里读盘：此刻 install() 还没跑，sLoader 是 null，
+        // loadPersisted 里的 canLoad(v) 会全部失败 → 刚恢复的缓存被当成脏数据丢掉。
+        // 真机实测就卡在这里：日志先打「宿主符号解析 MC=✗」，紧接着才打「已从磁盘恢复」。
+        // 读盘统一放到 installInternal 里（sLoader 就绪之后）。
+    }
+
+    private static String persistKey() {
+        return "hostsym_" + sPkg + "_" + sVersionCode;
+    }
+
+    /** 从磁盘恢复自愈结果（同包名 + 同 versionCode 才用）。 */
+    private static void loadPersisted() {
+        Store sp = sStore;
+        if (sp == null || sPkg == null) return;
+        if (sAutoFound != null) return;          // 已恢复/已扫描，无需重复读盘
+        try {
+            String raw = sp.get(persistKey());
+            if (raw == null || raw.length() == 0) return;
+            java.util.Map<String, String> m = new java.util.LinkedHashMap<String, String>();
+            for (String line : raw.split("\n")) {
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                String k = line.substring(0, eq).trim();
+                String v = line.substring(eq + 1).trim();
+                if (k.length() > 0 && v.length() > 0) m.put(k, v);
+            }
+            if (m.isEmpty()) return;
+            // 落盘的结果必须仍然可加载，否则视为脏数据丢弃（宿主可能被降级/换包）
+            for (String v : m.values()) {
+                if (!canLoad(v)) { addLog("宿主符号：落盘缓存已失效（类不存在），丢弃"); return; }
+            }
+            boolean first = (sAutoFound == null);
+            sAutoFound = m;
+            sAutoTried = true;
+            if (first) {
+                addLog("宿主符号：已从磁盘恢复 " + m.size() + " 个符号（免扫描）");
+            }
+        } catch (Throwable t) {
+            addLog("宿主符号：恢复落盘缓存失败 " + t);
+        }
+    }
+
+    /** 把自愈结果写盘。 */
+    private static void persistAutoFound() {
+        Store sp = sStore;
+        java.util.Map<String, String> m = sAutoFound;
+        if (sp == null || m == null || m.isEmpty()) return;
+        try {
+            StringBuilder sb = new StringBuilder();
+            for (java.util.Map.Entry<String, String> e : m.entrySet()) {
+                if (e.getKey() == null || e.getValue() == null) continue;
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(e.getKey()).append('=').append(e.getValue());
+            }
+            sp.put(persistKey(), sb.toString());
+            addLog("宿主符号：自愈结果已落盘（" + m.size() + " 个）");
+        } catch (Throwable t) {
+            addLog("宿主符号：落盘失败 " + t);
+        }
+    }
+
     /** 宿主 APK 路径（base + split；自愈解析 dex 用）。缺失则自愈不可用。 */
     public static void provideApkPaths(String... paths) {
         if (paths == null || paths.length == 0) return;
@@ -475,13 +624,26 @@ public final class HostSymbols {
     private static String autoLocate(String legacy) {
         if (sApkPaths == null) return null;
         if (!legacy.startsWith("org.telegram.messenger.")) return null;
-        // 2026-11-28（ANR 根因）：**主线程绝不扫 dex**。
-        //   扫描是纯 IO+解析，真机 22k 类耗时数百毫秒到数秒。
-        //   它会被 getMessagesController 的失败重试触发，而那条路径可能在主线程上
-        //   （Application.attach / BOOT_COMPLETED 广播 / 面板渲染），
-        //   实测直接把 TG 卡到 ANR、应用打不开。
-        //   主线程拿不到就返回 null，让调用方走映射表；扫描只在后台线程进行。
-        if (isMainThread()) return null;
+
+        // 2026-11-28 第二轮修（真正的死链）：
+        //   上一版为了躲 ANR，写成「主线程直接 return null」。而唯一的调用入口
+        //   initBusiness() 就跑在 Application.attach 里 —— **主线程**。
+        //   于是 install() 里的预解析 100% 走映射表，自愈一次都不会执行；
+        //   映射表没有新版本档 → 全盘失配 → 用户侧「一个版本就用不了」。
+        //   这不是「兜底没生效」，是「兜底从来没跑过」。
+        //
+        //   现在分三种情况：
+        //     · 已有缓存结果 → 直接读（零开销）
+        //     · 主线程且无缓存 → **触发一次后台扫描并立即返回 null**（不等待，不卡 UI）
+        //     · 非主线程 → 就地同步扫描（首帧之外，等得起）
+        //   扫描完成后会清缓存并把结果落盘，下一次调用（甚至下一次启动）直接命中。
+        java.util.Map<String, String> cached = sAutoFound;
+        if (cached != null) return cached.get(simple(legacy));
+
+        if (isMainThread()) {
+            kickBackgroundScan();
+            return null;
+        }
         if (!sAutoTried) {
             synchronized (HostSymbols.class) {
                 if (!sAutoTried) {
@@ -502,6 +664,13 @@ public final class HostSymbols {
                             addLog("  ≈ " + e.getKey() + " → " + simple(e.getValue()));
                         }
                         for (String n : r.notes) addLog("  ! " + n);
+                        // 自愈成功 → 必须清掉「扫描期间写进去的 MISS」，
+                        // 否则缓存里的 null 会让后续所有调用继续失败。
+                        if (sAutoFound != null && !sAutoFound.isEmpty()) {
+                            CLASS_CACHE.clear();
+                            MEMBER_CACHE.clear();
+                            persistAutoFound();          // 落盘：下次启动免扫描
+                        }
                     } catch (Throwable t) {
                         addLog("宿主符号自愈失败：" + t);
                     }
@@ -567,7 +736,12 @@ public final class HostSymbols {
                 try { r = Class.forName(actual, false, sLoader); } catch (Throwable ignored) {}
             }
         }
-        CLASS_CACHE.put(legacy, r == null ? MISS : r);
+        // 2026-11-28：**解析失败时不要永久缓存 MISS**。
+        //   真机实测：冷启动早期（结构指纹还没就绪）会有人先问一次 MessagesController，
+        //   拿到 null 后被记成 MISS，之后即使自愈结果已恢复，这个 MISS 仍然挡在前面，
+        //   表现为「NC/UC 都 ✓，只有 MC 恒 ✗」。
+        //   只缓存成功结果；失败下次重新解析（自愈就绪后自然就能成功）。
+        if (r != null) CLASS_CACHE.put(legacy, r);
         return r;
     }
 
@@ -589,10 +763,26 @@ public final class HostSymbols {
                     //   更糟的是：假阳性会让自愈永远不被触发（映射表"看起来没问题"）。
                     //   这类恒真契约必须由运行时结构指纹再确认一次 —— 判据与 hostmap-gen.py 同源。
                     if ("java.lang.Object".equals(want)) {
+                        // 2026-11-28 第二轮修：
+                        //   旧写法是 `return heal == null || heal.equals(actual);` ——
+                        //   自愈拿不到结果时（主线程 / 没跑完）**直接放行**，
+                        //   等于恒真契约原样通过。这正是 13.2.1 的 tz 在 13.2.2 上被当成
+                        //   SharedConfig、官网版 pp/ss 在 Play 版上被当成真类的成因：
+                        //   映射名存在 + 父类 Object → 放行 → 拿到错类 → 全链失配。
+                        //
+                        //   现在改成「**没有自愈证据就不放行**」：
+                        //     · 自愈有结果 → 必须与它一致
+                        //     · 自愈无结果 → 拒绝（宁可这条走不通，也不拿错类）
+                        //   代价：自愈没跑完时 SharedConfig 这类恒真契约会短暂不可用。
+                        //   但 SharedConfig 只用于「读 activeAccounts 找槽位」，
+                        //   而槽位判定已经改成 getCurrentUser()（不依赖 SharedConfig），
+                        //   所以这条拒绝是安全的 —— 少了它不会让签到停摆。
                         String heal = autoLocate(legacy);
-                        // 自愈不可用时（拿不到 APK，或单测环境）退回旧行为，
-                        // 免得把「存在但不是它」的假阳性换成「直接全盘失效」。
-                        return heal == null || heal.equals(actual);
+                        if (heal == null) {
+                            addDiag("契约无法确认（自愈未就绪），拒绝采用 " + simple(actual));
+                            return false;
+                        }
+                        return heal.equals(actual);
                     }
                     return true;
                 }

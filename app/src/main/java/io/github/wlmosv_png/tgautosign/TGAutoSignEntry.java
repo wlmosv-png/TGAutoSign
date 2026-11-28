@@ -124,6 +124,26 @@ public final class TGAutoSignEntry extends XposedModule {
             }
             HostSymbols.provideApkPaths(_paths.toArray(new String[0]));
         } catch (Throwable ignored) {}
+        // 2026-11-28：把 prefs 交给符号层做「自愈结果持久化」。
+        //   自愈要扫 22k 类（70~430ms），每次冷启动重扫是浪费；
+        //   落盘后同版本启动直接命中，零扫描（实测第二次启动日志：
+        //   「已从磁盘恢复 9 个符号（免扫描）」）。
+        //   必须在 install **之前**：install 里的预解析要能直接命中磁盘缓存，
+        //   否则会先起一个没活干的后台扫描线程。
+        try {
+            final android.content.SharedPreferences _sp =
+                    appContext.getSharedPreferences("tg_autosign_gen", Context.MODE_PRIVATE);
+            HostSymbols.attachStore(new HostSymbols.Store() {
+                @Override public String get(String key) {
+                    try { return _sp.getString(key, ""); } catch (Throwable t) { return ""; }
+                }
+                @Override public void put(String key, String value) {
+                    try { _sp.edit().putString(key, value).apply(); } catch (Throwable ignored) {}
+                }
+            }, packageName, vc);
+        } catch (Throwable t) {
+            logInfo("宿主符号：prefs 不可用，自愈结果不落盘（仅内存）");
+        }
         HostSymbols.install(appLoader, packageName, vc);
         logInfo("宿主符号解析：" + HostSymbols.summaryLine());
         for (String _sym : HostSymbols.symbolLog()) logInfo(_sym);
