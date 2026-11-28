@@ -7404,7 +7404,11 @@ public final class TGAutoSignCore {
 
     /** 供模块入口与各锚点调用：标记"今天观察链路健康"。 */
     public void markChainHealthyNow() {
-        try { stateStore.markChainHealthy(); } catch (Throwable ignored) {}
+        try {
+            stateStore.markChainHealthy();
+            // 2026-11-29：留一行证据，否则「到底标记成功没有」只能靠猜。
+            jlog("[链路] 已标记今日观察链路健康（" + todayStr() + "）");
+        } catch (Throwable ignored) {}
     }
 
     /** 读取归类码；无归类返回 -1。 */
@@ -24858,6 +24862,15 @@ public final class TGAutoSignCore {
 
     public void onUpdateProcessed(Object update, Object controller) {
         try { Diag.hookFired("A"); } catch (Throwable ignored) {}
+        // 2026-11-29 修（真机「刚重启手机、明明回复了却显示未确定」）：
+        //   chain_ok（观察链路健康）原来只在两处写：
+        //     · initBusiness 里锚点挂载后（一次性）
+        //     · judgeReplyByPeer 里（锚点 B 的私聊判定）
+        //   而**长消息链**（onUpdateProcessed 的 update 列表）命中判定时**不写**。
+        //   真机实测：23:31 注入 → 00:02/00:07 有 6 条经长消息链判成功，
+        //   但 00:07:48 的界面快照仍是 chain=false → 判「未确定，不代表 bot 没回复」。
+        //   现在：只要有 update 到达（锚点 A 被触发），就认为链路活着 —— 这是最直接的证据。
+        try { stateStore.markChainHealthy(); } catch (Throwable ignored) {}
         // 启动 30 秒的"未就绪"窗口**不能丢事件**。
         //
         // 这里以前是 `if (notReadyYet()) return;` —— 但本方法同时承担两件事：
