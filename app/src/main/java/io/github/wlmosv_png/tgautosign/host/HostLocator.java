@@ -281,9 +281,11 @@ public final class HostLocator {
     }
 
     /** 候选池低于这个数就认为「短名阈值把小类名挡掉了」，需要放宽。 */
-    private static final int MIN_CANDIDATES = 500;
+    /** 候选池低于此值即认为短名阈值过窄，触发放宽（供门禁断言）。 */
+    public static final int MIN_CANDIDATES = 500;
     /** 放宽后的短名上限。 */
-    private static final int NAME_MAX_WIDE = 8;
+    /** 放宽后的短名上限（供门禁断言）。 */
+    public static final int NAME_MAX_WIDE = 8;
 
     private static Set<String> collect(DexReader r, int maxName) {
         Set<String> out = new LinkedHashSet<>();

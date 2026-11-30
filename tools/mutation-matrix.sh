@@ -100,6 +100,17 @@ PY
 run_test HostHealStateTest; report "M8 forceAutoHeal 被退避吞掉" "HostHealStateTest" $?
 restore
 
+# ── M9 落盘时不写构建指纹行（复核空洞测试修复后的回归）──
+python3 - "$SRC" <<'PY'
+import io,sys
+p=sys.argv[1]+"/app/src/main/java/io/github/wlmosv_png/tgautosign/HostSymbols.java"
+s=io.open(p,encoding="utf-8").read()
+s=s.replace('        sb.append("__apkSize=").append(apkSize);', "        // MUTANT M9")
+io.open(p,"w",encoding="utf-8").write(s)
+PY
+run_test HostCacheTrustTest; report "M9 落盘不写构建指纹" "HostCacheTrustTest" $?
+restore
+
 # ── M3 缓存失效处理缺失（指纹校验失效）──
 python3 - "$SRC" <<'PY'
 import io,sys

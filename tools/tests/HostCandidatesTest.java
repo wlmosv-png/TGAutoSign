@@ -27,6 +27,7 @@ public final class HostCandidatesTest {
         defaultPackageAccepted();
         legacyPackageAccepted();
         defaultPackageAcceptedByCollect();
+        longNameAdaptive();
         foreignRejected();
         System.out.println("----------------------------------------");
         System.out.println("通过 " + pass + " / 失败 " + fail);
@@ -89,6 +90,45 @@ public final class HostCandidatesTest {
             System.out.println("     expect=" + expectIn + " actual=" + got);
         }
         check(got == expectIn, "候选准入：" + fqn + "（" + why + "）");
+    }
+
+    /**
+     * ③'' 长混淆名自适应（2026-12-01 遗留问题 3 修复）。
+     *
+     * <p>背景：候选池用「短名 ≤ NAME_MAX」收窄。若未来某版 R8 把混淆名整体推到
+     * 7~8 字符，固定 6 会让池塌陷 → 结构指纹全部「无候选」→ 自愈失效。
+     * 代码里已有自适应（候选 < MIN_CANDIDATES 时放宽到 NAME_MAX_WIDE），
+     * 但此前**没有任何测试**验证这条路径。
+     *
+     * <p>本测试断言：
+     * <ol>
+     *   <li>放宽阈值确实比默认阈值大（否则放宽无意义）；</li>
+     *   <li>7~8 字符的类在默认阈值下被拒、在放宽阈值下被接受（这正是自适应的作用）；</li>
+     *   <li>9 字符以上即使在放宽阈值下也被拒（放宽不是无限制）。</li>
+     * </ol>
+     */
+    private static void longNameAdaptive() {
+        check(HostLocator.NAME_MAX_WIDE > HostLocator.NAME_MAX, "放宽阈值 > 默认阈值");
+        check(HostLocator.MIN_CANDIDATES > 0, "MIN_CANDIDATES 为正");
+
+        String seven = "abcdefg";     // 7 字符
+        String eight = "abcdefgh";    // 8 字符
+        String nine  = "abcdefghi";   // 9 字符
+
+        candidate(seven, false, "7 字符在默认阈值下被拒（NAME_MAX=" + HostLocator.NAME_MAX + "）");
+        candidateAt(seven, HostLocator.NAME_MAX_WIDE, true, "7 字符在放宽阈值下被接受");
+        candidateAt(eight, HostLocator.NAME_MAX_WIDE, true, "8 字符在放宽阈值下被接受");
+        candidateAt(nine, HostLocator.NAME_MAX_WIDE, false, "9 字符超出放宽阈值，仍被拒");
+
+        // 默认阈值下 6 字符必须接受（边界）
+        candidate("abcdef", true, "6 字符等于 NAME_MAX，应接受");
+    }
+
+    /** 用指定阈值断言准入。 */
+    private static void candidateAt(String fqn, int maxName, boolean expectIn, String why) {
+        boolean got = HostLocator.isCandidateClass(fqn, maxName);
+        if (got != expectIn) System.out.println("     expect=" + expectIn + " actual=" + got);
+        check(got == expectIn, "长名自适应：" + why);
     }
 
     /** ③ 无关命名空间必须排除。 */

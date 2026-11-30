@@ -739,25 +739,38 @@ public final class HostSymbols {
         }
     }
 
+    /**
+     * 把自愈结果序列化为落盘串（2026-12-01 审计复核修复，替代原空洞测试）。
+     *
+     * <p>抽成**纯函数**的原因：原来的「指纹行必须保留」测试是自己往 Store 里塞
+     * {@code __apkSize=} 再读回来 —— 断言只复读了测试自己的输入，永远绿，
+     * 真正的写入路径完全没有覆盖。抽出来后门禁可以直接断言「给定 map，
+     * 序列化结果首行必须是指纹」，缺陷无处可藏。
+     *
+     * <p>格式：首行 {@code __apkSize=<n>}，随后每行 {@code Key=Value}。
+     *
+     * @param m        符号映射（键为旧名简单名，值为实际类名）
+     * @param apkSize  base APK 字节数（0 表示读不到，仍写指纹行但值为 0）
+     */
+    static String serializeAutoFound(java.util.Map<String, String> m, long apkSize) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("__apkSize=").append(apkSize);
+        if (m != null) {
+            for (java.util.Map.Entry<String, String> e : m.entrySet()) {
+                if (e.getKey() == null || e.getValue() == null) continue;
+                sb.append('\n').append(e.getKey()).append('=').append(e.getValue());
+            }
+        }
+        return sb.toString();
+    }
+
     /** 把自愈结果写盘。 */
     private static void persistAutoFound() {
         Store sp = sStore;
         java.util.Map<String, String> m = sAutoFound;
         if (sp == null || m == null || m.isEmpty()) return;
         try {
-            StringBuilder sb = new StringBuilder();
-            // 2026-12-01 审计修复（P1-3）：首行写构建指纹。
-            //   事故模型：同包名 + 同 versionCode 但不同渠道（Play / 官网）混淆名不同，
-            //   旧缓存 key 只看 pkg+versionCode → 会命中错误数据，且弱契约（父类 Object）
-            //   对任何顶层类都成立，canLoad 也拦不住。
-            //   指纹用 base APK 的字节数：便宜（一次 stat）、对换包极其敏感。
-            sb.append("__apkSize=").append(apkSizeOf(sApkPaths)).append('\n');
-            for (java.util.Map.Entry<String, String> e : m.entrySet()) {
-                if (e.getKey() == null || e.getValue() == null) continue;
-                if (sb.length() > 0) sb.append('\n');
-                sb.append(e.getKey()).append('=').append(e.getValue());
-            }
-            sp.put(persistKey(), sb.toString());
+            sp.put(persistKey(), serializeAutoFound(m, apkSizeOf(sApkPaths)));
             addLog("宿主符号：自愈结果已落盘（" + m.size() + " 个）");
         } catch (Throwable t) {
             addLog("宿主符号：落盘失败 " + t);

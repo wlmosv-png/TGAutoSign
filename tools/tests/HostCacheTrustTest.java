@@ -122,10 +122,22 @@ public final class HostCacheTrustTest {
                         + "\nMessagesController=com.nonexistent.NotAClass");
                 expectReady = false;
                 break;
-            case 4:  // 指纹行必须保留
-                st.map.put(key, "__apkSize=" + size + "\nMessagesController=" + MC);
-                expectReady = true;
-                break;
+            case 4:  // 指纹行必须由**写入路径**产生（不是测试自己塞的）
+                // 2026-12-01 复核修复：原来这里自己往 Store 塞 "__apkSize=" 再读回，
+                //   断言只复读输入，永远绿。现在改为直接调用真实的序列化函数。
+                java.util.Map<String,String> probe = new java.util.LinkedHashMap<String,String>();
+                probe.put("MessagesController", MC);
+                probe.put("UserConfig", "org.telegram.messenger.UserConfig");
+                String ser = HostSymbols.serializeAutoFound(probe, size);
+                String[] lines = ser.split("\n");
+                boolean firstIsFp = lines.length > 0 && lines[0].equals("__apkSize=" + size);
+                boolean hasBoth = ser.contains("MessagesController=" + MC)
+                        && ser.contains("UserConfig=org.telegram.messenger.UserConfig");
+                boolean fpNotRepeated = ser.indexOf("__apkSize=") == ser.lastIndexOf("__apkSize=");
+                if (!firstIsFp) System.out.println("     [diag] 首行不是指纹: " + (lines.length>0?lines[0]:"(空)"));
+                if (!hasBoth) System.out.println("     [diag] 缺少符号行");
+                if (!fpNotRepeated) System.out.println("     [diag] 指纹行重复出现");
+                return (firstIsFp && hasBoth && fpNotRepeated) ? 0 : 1;
             default:
                 apk.delete();
                 return 2;
@@ -136,12 +148,6 @@ public final class HostCacheTrustTest {
             HostSymbols.attachStore(st, PKG, vc);
             HostSymbols.install(cl, PKG, vc);
             boolean ready = HostSymbols.autoReady();
-            if (idx == 4) {
-                String raw = st.map.get(key);
-                boolean hasFp = raw != null && raw.contains("__apkSize=");
-                if (!hasFp) System.out.println("     [diag] 缓存串里没有 __apkSize: " + raw);
-                return hasFp ? 0 : 1;
-            }
             if (ready != expectReady) {
                 System.out.println("     [diag] idx=" + idx + " expect=" + expectReady
                         + " actual=" + ready + " health=" + HostSymbols.autoHealth());

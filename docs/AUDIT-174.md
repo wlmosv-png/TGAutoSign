@@ -232,3 +232,54 @@ if (!sAutoTried) {
 | 全量门禁（13.3.1 APK） | **EXIT=0**，定位 9/9 |
 | 变异矩阵 | **7 个变异全部捕获，0 漏检** |
 | 测试总数 | 25 个测试文件，含 HostSymbolsTest 78 / HostHealStateTest 21 / HostCacheTrustTest 5 / HostCandidatesTest 30 / HostDegradationTest 16 |
+
+
+---
+
+## 发布后遗留问题处理（2026-12-01）
+
+1.7.4 发布后处理了三项遗留风险中的两项（第三项为设计权衡，保留记录）。
+
+### 遗留 1：HostCacheTrustTest 场景⑤ 空洞断言 —— 已修
+
+**原问题**：该场景自己往 Store 塞 `__apkSize=` 再读回来，断言只复读了测试输入，
+永远绿；真实的写入路径完全没有覆盖。
+
+**修法**：把序列化逻辑从 `persistAutoFound` 抽成纯函数
+`HostSymbols.serializeAutoFound(Map, long)`，门禁直接断言：
+首行必须是 `__apkSize=<n>`、符号行齐全、指纹行不重复。
+
+**验证**：变异 M9（落盘时不写指纹行）被捕获。
+
+### 遗留 3：候选池长名阈值无测试 —— 已修
+
+**原问题**：自适应放宽（候选 <500 时 NAME_MAX 6→8）无任何测试覆盖。
+
+**修法**：暴露 `MIN_CANDIDATES` / `NAME_MAX_WIDE`，新增 7 条断言：
+放宽阈值必须大于默认、7/8 字符在放宽下被接受、9 字符仍被拒、6 字符边界接受。
+
+### 遗留 2：缓存指纹强度 —— 保留，理由如下
+
+当前用 base APK 字节数而非内容哈希。权衡：
+
+- 哈希需读整个 base APK（37MB），在 `install` 主线程路径代价明显；
+- 「同包名 + 同版本号 + 同字节数 + 内容不同」的碰撞在实践中极罕见；
+- 已用真机验证指纹写入与比对都生效（`__apkSize=38277574` 与 base.apk 实际大小一致）。
+
+若未来出现误判，升级路径明确：改为只哈希 dex 段（dex 是混淆名的载体，
+split 更新不影响它）。
+
+### 变异矩阵现状
+
+| 变异 | 捕获者 |
+|---|---|
+| M7 自愈失败不可重试 | HostHealStateTest |
+| M8 forceAutoHeal 被退避吞掉 | HostHealStateTest |
+| M9 落盘不写构建指纹 | HostCacheTrustTest |
+| M3 缓存指纹校验失效 | HostCacheTrustTest |
+| M2 候选准入回退包前缀 | HostCandidatesTest |
+| M2b 同上（真实 13.4 APK） | HostLocateTest（0/9） |
+| M4 界面用宿主报数 | check-account-count.py |
+| M5 成功判定放宽 | SignLogicTest |
+
+**捕获 8 / 漏检 0。**
