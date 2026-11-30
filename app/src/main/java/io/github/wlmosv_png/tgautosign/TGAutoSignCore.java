@@ -2820,8 +2820,11 @@ public final class TGAutoSignCore {
         //   22 个「账号」，界面显示一堆空账号、统计全乱（用户原话「越弄账号越多」）。
         //   现在：① 钳到 ACCOUNT_SCAN_MAX；② 只保留 prefs 里**真有数据**的槽位；
         //   ③ 一个都没有时退回「当前账号」这一个。
+        // 用 TreeSet 而不是 List：槽位表**必须去重且升序**。
+        //   重复槽位会让 accountStats 把同一批目标计两次（「各目标」条数与名字对不上），
+        //   乱序会让界面「账号1/账号2」的显示序号与真实槽位错位。
+        java.util.TreeSet<Integer> keep = new java.util.TreeSet<>();
         int n = Math.min(Math.max(1, activatedAccounts()), SignLogic.ACCOUNT_SCAN_MAX);
-        java.util.List<Integer> keep = new java.util.ArrayList<>();
         for (int i = 0; i < n; i++) {
             if (slotHasModuleData(i) || slotHasTargets(i)) keep.add(Integer.valueOf(i));
         }
@@ -2830,7 +2833,8 @@ public final class TGAutoSignCore {
             keep.add(Integer.valueOf(SignLogic.plausibleAccountValue(cur) ? cur : 0));
         }
         int[] arr = new int[keep.size()];
-        for (int i = 0; i < keep.size(); i++) arr[i] = keep.get(i).intValue();
+        int k = 0;
+        for (Integer v : keep) arr[k++] = v.intValue();
         return arr;
     }
 
