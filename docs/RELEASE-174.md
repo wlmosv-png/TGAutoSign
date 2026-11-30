@@ -104,75 +104,89 @@
 
 ---
 
-## 二、中文更新日志（正式）
+## 二、中文更新日志（定稿）
 
 ### 1.7.4 (174)
 
-本次更新主要解决两类问题：一是 Telegram 13.4 起宿主内部类结构调整导致的兼容性失效；二是多账号场景下账号数量与签到目标统计不一致。
+**更新内容**
 
-#### 兼容性
+#### Telegram 兼容性
 
-- 重构宿主内部符号的识别方式，不再依赖固定的包名结构。此前 Telegram 13.4 将业务类移出原命名空间后，符号识别会整体失效；现在可正常识别。
-- 完善符号缓存的校验机制：缓存记录构建指纹，换包或换渠道后不再误用旧缓存。
-- 改进自动恢复流程：识别失败后可重试，并对连续失败做退避，避免反复扫描占用资源。
-- 为宿主结构解析增加超时限制，异常情况下不会长时间阻塞。
-- 补充兼容性诊断信息，便于定位识别失败的具体环节。
+- 重构宿主内部符号识别机制，降低对固定包名结构的依赖。
+- 优化符号缓存机制，增加宿主构建指纹校验。
+- 改进符号解析失败后的自动重试与恢复机制。
+- 增加宿主结构解析超时控制，完善异常处理。
+- 优化兼容性诊断信息，便于定位宿主版本变化引起的问题。
 
-#### 多账号
+#### 多账号管理
 
-- 修正账号数量统计异常：界面显示的账号数与实际登录账号一致，不再出现多于实际数量的账号。
-- 统一账号数量的统计来源，账号一览、诊断页与执行入口使用同一口径。
-- 改进非连续账号槽位的识别。部分客户端登录多个账号时槽位编号不连续，此前可能导致读取到错误账号的数据。
-- 宿主上报的账号数量异常时，不再据此生成不存在的账号条目。
+- 修复部分环境下账号数量统计异常的问题。
+- 统一真实账号槽位的识别与统计口径。
+- 改进非连续账号槽位的识别与处理。
+- 修正宿主账号数量异常上报导致的虚假账号条目问题。
 
 #### 签到目标与数据展示
 
-- 修正账号统计与签到目标数量不一致的问题。
-- 优化多账号场景下各账号目标数、已签数的数据一致性。
-- 完善账号与目标相关的诊断信息，日志中分别标注实际账号数与宿主上报数。
+- 修复账号统计与签到目标数量不一致的问题。
+- 优化多账号场景下的数据统计一致性。
+- 完善账号识别及诊断信息。
 
 #### 稳定性与测试
 
-- 新增兼容性回归检查，覆盖符号识别与候选匹配。
-- 新增账号识别相关测试，覆盖非连续槽位、越界索引与缓存校验。
-- 新增异常场景测试：宿主安装包缺失、损坏、结构不完整时，模块安全降级而非产生错误结果。
-- 构建流程新增上述检查项。
+- 增加宿主兼容性回归检查。
+- 完善账号识别与候选匹配测试。
+- 增加异常场景下的安全处理检查。
+- 将相关检查纳入构建验证流程。
+
+#### 兼容性验证
+
+已完成以下 Telegram 宿主版本的兼容性验证：
+
+- Telegram 13.3.1 (73461)
+- Telegram 13.4.0 (73711)
 
 ---
 
-## 三、英文更新日志（正式）
+## 三、英文更新日志（定稿）
 
 ### 1.7.4 (174)
 
-This release addresses two areas: compatibility failures caused by internal class structure changes in Telegram 13.4 and later, and inconsistent account and target counts in multi-account setups.
+**Changes**
 
-#### Compatibility
+#### Telegram compatibility
 
-- Reworked how internal host symbols are identified; it no longer depends on a fixed package structure. Telegram 13.4 moved business classes out of their original namespace, which previously caused symbol identification to fail entirely. This now works.
-- Improved symbol cache validation: cache entries now record a build fingerprint, so a stale cache is no longer reused after the host package or distribution channel changes.
-- Improved the automatic recovery flow: identification failures can be retried, with backoff for repeated failures to avoid repeated scanning.
-- Added a timeout to host structure parsing so abnormal cases do not block for extended periods.
-- Added compatibility diagnostics to help locate the specific stage where identification fails.
+- Reworked internal host symbol identification to reduce reliance on a fixed package structure.
+- Improved the symbol cache with host build fingerprint validation.
+- Improved automatic retry and recovery after symbol resolution failures.
+- Added a timeout for host structure parsing and improved exception handling.
+- Improved compatibility diagnostics for locating issues caused by host version changes.
 
 #### Multiple accounts
 
-- Fixed incorrect account counts: the number shown in the interface now matches the number of accounts actually signed in, with no phantom entries.
-- Unified the source of account counts across the account overview, diagnostics page, and execution entry points.
-- Improved detection of non-contiguous account slots. Some clients assign non-sequential slot numbers when multiple accounts are signed in; this could previously cause data from the wrong account to be read.
-- When the host reports an abnormal account count, phantom account entries are no longer created from it.
+- Fixed incorrect account counts in some environments.
+- Unified the source of truth for real account slots and their statistics.
+- Improved detection and handling of non-contiguous account slots.
+- Fixed phantom account entries caused by abnormal account counts reported by the host.
 
 #### Targets and data display
 
 - Fixed inconsistency between account statistics and target counts.
-- Improved data consistency for per-account target and signed counts in multi-account setups.
-- Improved account and target diagnostics; logs now distinguish the actual account count from the count reported by the host.
+- Improved data consistency in multi-account scenarios.
+- Improved account identification and diagnostic information.
 
 #### Stability and testing
 
-- Added compatibility regression checks covering symbol identification and candidate matching.
-- Added account identification tests covering non-contiguous slots, out-of-range indices, and cache validation.
-- Added failure-scenario tests: when the host package is missing, corrupted, or structurally incomplete, the module degrades safely instead of producing incorrect results.
-- Added the above checks to the build pipeline.
+- Added host compatibility regression checks.
+- Improved tests for account identification and candidate matching.
+- Added checks for safe handling in abnormal scenarios.
+- Integrated the above checks into the build verification pipeline.
+
+#### Verified hosts
+
+The following Telegram host versions have been verified:
+
+- Telegram 13.3.1 (73461)
+- Telegram 13.4.0 (73711)
 
 ---
 
@@ -195,34 +209,42 @@ This release addresses two areas: compatibility failures caused by internal clas
 ```markdown
 ## 1.7.4 (174)
 
-本次更新解决两类问题：Telegram 13.4 起宿主内部类结构调整导致的兼容性失效，以及多账号场景下账号数量与签到目标统计不一致。
+### 更新内容
 
-### 兼容性
+#### Telegram 兼容性
 
-- 重构宿主内部符号识别方式，不再依赖固定包名结构。Telegram 13.4 将业务类移出原命名空间后，符号识别会整体失效；现在可正常识别。
-- 完善符号缓存校验：缓存记录构建指纹，换包或换渠道后不再误用旧缓存。
-- 改进自动恢复流程：识别失败可重试，连续失败做退避。
-- 为宿主结构解析增加超时限制。
-- 补充兼容性诊断信息。
+- 重构宿主内部符号识别机制，降低对固定包名结构的依赖。
+- 优化符号缓存机制，增加宿主构建指纹校验。
+- 改进符号解析失败后的自动重试与恢复机制。
+- 增加宿主结构解析超时控制，完善异常处理。
+- 优化兼容性诊断信息，便于定位宿主版本变化引起的问题。
 
-### 多账号
+#### 多账号管理
 
-- 修正账号数量统计异常，界面显示与实际登录账号一致。
-- 统一账号数量统计来源。
-- 改进非连续账号槽位识别。
-- 宿主上报数量异常时不再生成不存在的账号条目。
+- 修复部分环境下账号数量统计异常的问题。
+- 统一真实账号槽位的识别与统计口径。
+- 改进非连续账号槽位的识别与处理。
+- 修正宿主账号数量异常上报导致的虚假账号条目问题。
 
-### 签到目标与数据展示
+#### 签到目标与数据展示
 
-- 修正账号统计与签到目标数量不一致的问题。
-- 优化多账号场景下数据一致性。
-- 完善账号与目标诊断信息。
+- 修复账号统计与签到目标数量不一致的问题。
+- 优化多账号场景下的数据统计一致性。
+- 完善账号识别及诊断信息。
 
-### 稳定性与测试
+#### 稳定性与测试
 
-- 新增兼容性回归检查。
-- 新增账号识别测试。
-- 新增异常场景安全降级测试。
+- 增加宿主兼容性回归检查。
+- 完善账号识别与候选匹配测试。
+- 增加异常场景下的安全处理检查。
+- 将相关检查纳入构建验证流程。
+
+### 兼容性验证
+
+已完成以下 Telegram 宿主版本的兼容性验证：
+
+- Telegram 13.3.1 (73461)
+- Telegram 13.4.0 (73711)
 
 ### 安装包
 
@@ -237,11 +259,6 @@ This release addresses two areas: compatibility failures caused by internal clas
 ```sh
 sha256sum TGAutoSign-1.7.4-174-release.apk
 ```
-
-### 已知限制
-
-- 符号识别基于宿主代码结构特征。若未来 Telegram 大幅调整内部结构，个别功能可能需要后续版本适配；此情况下模块会安全降级，不会执行错误的签到操作。
-- 本版本已在 Telegram 13.3.1 (73461) 与 13.4.0 (73711) 上验证符号识别完整。
 ```
 
 ### 4.3 APK 下载说明

@@ -177,11 +177,13 @@ The schedule isn't the only trigger. Opening Telegram, network recovery, and ent
 
 ### v1.7.4 (174) — 2026-12-01
 
-**Fixed**: Out-of-range account index was rendered as a non-existent account number. · Out-of-range index produced an empty partition; targets appeared to vanish. · Structural fallback picked the wrong field. · Account scan bound and value guard share one constant.
+**Telegram 兼容性**: Reworked internal host symbol identification to reduce reliance on a fixed package structure. · Improved the symbol cache with host build fingerprint validation. · Improved automatic retry and recovery after symbol resolution failures. · Added a timeout for host structure parsing and improved exception handling. · Improved compatibility diagnostics for locating issues caused by host version changes.
 
-**Fixed**: Module broke entirely on Telegram 13.4. · Background self-healing was never kicked when no mapping tier matched. · Hooks were never reinstalled after self-healing completed. · Locator predicates for NotificationCenter / UserNameResolver were not unique on 13.4. · Added the 13.4 mapping tier.
+**多账号管理**: Fixed incorrect account counts in some environments. · Unified the source of truth for real account slots and their statistics. · Improved detection and handling of non-contiguous account slots. · Fixed phantom account entries caused by abnormal account counts reported by the host.
 
-**Fixed**: Account counts contradicted each other on the same screen. · Slot-scan fallback fabricated ghost accounts from the host's inflated count.
+**签到目标与数据展示**: Fixed inconsistency between account statistics and target counts. · Improved data consistency in multi-account scenarios. · Improved account identification and diagnostic information.
+
+**稳定性与测试**: Added host compatibility regression checks. · Improved tests for account identification and candidate matching. · Added checks for safe handling in abnormal scenarios. · Integrated the above checks into the build verification pipeline.
 
 ### v1.7.3 (173) — 2026-11-29
 

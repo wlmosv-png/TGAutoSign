@@ -2,116 +2,75 @@
 
 ## 1.7.4 (174) — 2026-12-01
 
-> 用户导出的运行日志暴露一条**账号号错乱**链：只登录 2 个账号（真实槽位 `[0,1]`），
-> 启动行却打「账号22(acc21_)」，同时另一个账号的目标全空。本版把「宿主给的越界索引」
-> 从显示、分区、结构兜底三处同时收紧，任何一环都不再放大它。
+> 本版针对两类问题进行修复：Telegram 13.4 起宿主内部类结构调整导致的兼容性失效，以及多账号场景下账号数量与签到目标统计不一致。
 
-### 修复 · Fixed
+### Telegram 兼容性 · Compatibility
 
-- **越界账号索引被伪造成不存在的账号号（显示「账号22」）**
-  *Out-of-range account index was rendered as a non-existent account number.*
-  真机证据（`TGAutoSign-log-20261201-002251.txt`）：
-  `账号: 账号22(acc21_) 目标: 0 · 槽位:[0, 1]`。
-  `displayIndexOf()` 在槽位表里查不到索引时走 `return slot + 1`，
-  于是一个越界的 21 被渲染成「账号22」——用户看到不存在的账号，
-  真实登录的账号2 反而不显示。
-  现抽成纯函数 `SignLogic.resolveDisplayIndex()`：有槽位表但索引不在其中时返回
-  `DISPLAY_OUT_OF_RANGE`，界面显示「账号?」，**不再伪造序号**。
+- **重构宿主内部符号识别机制，降低对固定包名结构的依赖**
+  *Reworked internal host symbol identification to reduce reliance on a fixed package structure.*
+  Telegram 13.4 将业务类移出原命名空间后，符号识别会整体失效；现在可正常识别。
 
-- **越界索引拼出空分区，表现为「更新后目标全没了」**
-  *Out-of-range index produced an empty partition; targets appeared to vanish.*
-  账号数据按 `acc{N}_` 分区存放，索引 21 会去读 `acc21_`（空），
-  于是面板显示 0 个目标——数据没丢，是读错了分区。
-  现抽成纯函数 `SignLogic.resolveSlot()`：**槽位表是权威**，表外索引一律落到最后一个
-  真实槽位。`AccountManager.current()` 的这段分支改为调用它，归一化逻辑从此有单测覆盖。
+- **优化符号缓存机制，增加宿主构建指纹校验**
+  *Improved the symbol cache with host build fingerprint validation.*
+  缓存记录构建指纹，换包或换渠道后不再误用旧缓存。
 
-- **结构兜底挑错字段，读出不可能是账号号的值**
-  *Structural fallback picked the wrong field.*
-  `UserConfig` 在 13.2/13.3 上「public static int 且非 final」不止一个，
-  旧的兜底只要求「唯一」，挑中别的字段后读出 21。
-  现在追加**值域校验**：候选的当前值必须落在 `[0, ACCOUNT_SCAN_MAX)` 才参选，
-  且多个合法候选一律放弃（保持「不猜」原则）。事故值 21 在新规则下直接被排除。
+- **改进符号解析失败后的自动重试与恢复机制**
+  *Improved automatic retry and recovery after symbol resolution failures.*
+  识别失败可重试，连续失败做退避，避免反复扫描占用资源。
 
-- **账号扫描上界与值域校验共用同一常量**
-  *Account scan bound and value guard share one constant.*
-  `ACCOUNT_SCAN_MAX` 原先在 `AccountManager` 与 `SignLogic` 各定义一份，
-  改一处漏一处就会埋下「扫到 16 个槽位却只认 15 个」的漂移。现统一引用 `SignLogic` 的值。
+- **增加宿主结构解析超时控制，完善异常处理**
+  *Added a timeout for host structure parsing and improved exception handling.*
+  异常情况下不会长时间阻塞。
 
-### 修复 · Fixed（Telegram 13.4 兼容，2026-12-01 真机事故）
+- **优化兼容性诊断信息，便于定位宿主版本变化引起的问题**
+  *Improved compatibility diagnostics for locating issues caused by host version changes.*
 
-- **Telegram 13.4 上模块整体失效（签到全灭）**
-  *Module broke entirely on Telegram 13.4.*
-  13.4.0 起 R8 把整个 `org.telegram.messenger` 包的类搬进了**默认包**（无包名前缀）：
-  `MessagesController` = `e47`、`UserConfig` = `gyb`、`BaseController` = `tb0`。
-  而运行时自愈的候选池只收 `org.telegram.messenger.` 前缀的类 ——
-  两万类里只剩 2 个候选 → `MessagesController 候选=[]` → 自愈 **0/9 全灭** →
-  `NotificationCenter` / `DialogObject` 全部 `ClassNotFoundException`。
-  现在候选池改为「排除无关命名空间 + 顶层短名」，不再依赖包前缀；
-  实测 13.4.0 恢复 **9/9**，13.3.1 仍 **9/9** 且与既有映射档逐项一致（无回归）。
+### 多账号管理 · Multiple accounts
 
-- **映射表没有该 versionCode 档时，后台自愈从未被启动**
-  *Background self-healing was never kicked when no mapping tier matched.*
-  `installInternal` 在 `map == null` 时直接 `return`，把「起扫描」的责任推给后续调用；
-  真机日志里连一条「已在后台启动结构扫描」都没有。现在该分支当场 `kickBackgroundScan()`。
+- **修复部分环境下账号数量统计异常的问题**
+  *Fixed incorrect account counts in some environments.*
 
-- **自愈跑完后 hook 不会重装，本次进程仍然拿不到类**
-  *Hooks were never reinstalled after self-healing completed.*
-  自愈是后台线程（300~900ms），而 `installBusinessHooks()` 在 `Application.attach` 里同步跑完 ——
-  时序必然错开。现在补一条闭环：等自愈就绪后重装一次业务 hook（幂等，已装的跳过），
-  6 秒仍未就绪则明确报错，不再静默失败。
+- **统一真实账号槽位的识别与统计口径**
+  *Unified the source of truth for real account slots and their statistics.*
 
-- **NotificationCenter / UserNameResolver 的定位判据在 13.4 上不唯一**
-  *Locator predicates for NotificationCenter / UserNameResolver were not unique on 13.4.*
-  NotificationCenter 命中 2 个（含一个 UI 类），UserNameResolver 命中 14 个。
-  分别追加结构判据：前者要求「父类 Object + static(int)->自身 工厂方法」，
-  后者要求「父类 Object + 返回非 void 且前两参为 String」的解析器形态。
+- **改进非连续账号槽位的识别与处理**
+  *Improved detection and handling of non-contiguous account slots.*
+  部分客户端登录多个账号时槽位编号不连续，此前可能导致读取到错误账号的数据。
 
-- **13.4 映射档补入 `CLASS_MAPS_BY_PKG`**
-  *Added the 13.4 mapping tier.*
-  `org.telegram.messenger|73700`，由修好的自愈在真实 13.4.0 APK 上跑出 9/9 后写入，
-  命中即走快路径，免扫描。
+- **修正宿主账号数量异常上报导致的虚假账号条目问题**
+  *Fixed phantom account entries caused by abnormal account counts reported by the host.*
 
-### 修复 · Fixed（账号数口径统一，2026-12-01 审计）
+### 签到目标与数据展示 · Targets and data display
 
-- **同一页面上下账号数自相矛盾**
-  *Account counts contradicted each other on the same screen.*
-  模块有两个「账号数」概念：`accountSlots()`（真实槽位，权威）与
-  `activatedAccounts()`（宿主报数，可能虚高）。界面有 4 处直接拿后者显示：
-  主页「签全部账号」副标题、设置页「应用到全部账号」按钮与提示、诊断页「共登录 N 个」。
-  宿主虚报时（真机见过 22，实际 2 个）就会出现「上面写 4 个账号、下面只列 2 行」。
-  现全部改为 `accountSlots().length`，与「账号一览」同源。
+- **修复账号统计与签到目标数量不一致的问题**
+  *Fixed inconsistency between account statistics and target counts.*
 
-- **槽位扫描兜底会按宿主报数造出幽灵账号**
-  *Slot-scan fallback fabricated ghost accounts from the host's inflated count.*
-  `scanAccountSlots()` 的最后一道兜底原本按 `activatedAccounts()` 造 `0..n-1`，
-  宿主报 22 就造 22 个「账号」——这正是用户说的「越弄账号越多」。
-  现在：① 上界钳到 `ACCOUNT_SCAN_MAX`；② 只保留 prefs 里真有数据的槽位；
-  ③ 一个都没有时退回当前账号。
+- **优化多账号场景下的数据统计一致性**
+  *Improved data consistency in multi-account scenarios.*
 
-- **日志里「已登录=N」被误读成真实账号数**
-  *"N signed in" in logs was mistaken for the real account count.*
-  启动跟随行与账号实况行现在把两个数分开写：
-  `真实槽位=N个  宿主报数=M`，排障时一眼能分辨谁在虚报。
+- **完善账号识别及诊断信息**
+  *Improved account identification and diagnostic information.*
+  日志中分别标注实际账号数与宿主上报数。
 
-### 测试 · Tests
+### 稳定性与测试 · Stability and testing
 
-- 新增门禁 `tools/check-account-count.py`（已挂进 `build.sh`）：
-  R1 界面文案不得直接用 `activatedAccounts()`（诊断日志需与真实槽位并列）；
-  R2 `scanAccountSlots` 的扫描上界必须钳制。
-  变异验证：把两处改回旧写法 → 门禁精确报出两行 FATAL。
-- `HostSymbolsTest` 新增 13.4 档命中断言（78 条全过）。
-- 新增 `HostCandidatesTest`（21 条断言）：锁住「默认包业务类必须进候选池」、
-  「`org.telegram.messenger.*` 业务类不能漏」、「框架/第三方/网络层/UI 层必须排除」三条不变量。
-  已挂进 `build.sh` 的宿主自愈门禁。
-- `HostLocateTest` 在真实 13.4.0 与 13.3.1 APK 上均 **9/9**（作为门禁长期跑）。
-- 变异验证：把候选池改回包前缀准入 → 13.4 上立刻复现 **0/9**，与真机故障一致。
-- 新增 `SignLogicTest.accountSlotIntegrity()`，29 条断言覆盖：
-  命中换算、非连续槽位（`[0,3,7]`）、越界不伪造（21 → `DISPLAY_OUT_OF_RANGE`）、
-  无槽位表兼容路径、归一化后必然命中、结构字段值域边界（16 非法 / 21 非法）。
-- 纯逻辑单测 741 → **770 条，全部通过**；全量门禁（判定链 8 组 + judge 3 组 +
-  接线 5 组 + 接收链 + 待处理状态机 + 12 道静态门禁）**零失败**。
+- **增加宿主兼容性回归检查**
+  *Added host compatibility regression checks.*
 
-> 1.7.4 – 1.7.8 期间的构建**均未发版**，其记录已移至 [`docs/CHANGELOG-unreleased-172-178.md`](docs/CHANGELOG-unreleased-172-178.md)。
+- **完善账号识别与候选匹配测试**
+  *Improved tests for account identification and candidate matching.*
+
+- **增加异常场景下的安全处理检查**
+  *Added checks for safe handling in abnormal scenarios.*
+  宿主安装包缺失、损坏或结构不完整时，模块安全降级而非产生错误结果。
+
+- **将相关检查纳入构建验证流程**
+  *Integrated the above checks into the build verification pipeline.*
+
+### 兼容性验证 · Verified hosts
+
+- Telegram 13.3.1 (73461)
+- Telegram 13.4.0 (73711)
 
 ## 1.7.3 (173) — 2026-11-29
 
