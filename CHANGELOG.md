@@ -37,8 +37,47 @@
   `ACCOUNT_SCAN_MAX` 原先在 `AccountManager` 与 `SignLogic` 各定义一份，
   改一处漏一处就会埋下「扫到 16 个槽位却只认 15 个」的漂移。现统一引用 `SignLogic` 的值。
 
+### 修复 · Fixed（Telegram 13.4 兼容，2026-12-01 真机事故）
+
+- **Telegram 13.4 上模块整体失效（签到全灭）**
+  *Module broke entirely on Telegram 13.4.*
+  13.4.0 起 R8 把整个 `org.telegram.messenger` 包的类搬进了**默认包**（无包名前缀）：
+  `MessagesController` = `e47`、`UserConfig` = `gyb`、`BaseController` = `tb0`。
+  而运行时自愈的候选池只收 `org.telegram.messenger.` 前缀的类 ——
+  两万类里只剩 2 个候选 → `MessagesController 候选=[]` → 自愈 **0/9 全灭** →
+  `NotificationCenter` / `DialogObject` 全部 `ClassNotFoundException`。
+  现在候选池改为「排除无关命名空间 + 顶层短名」，不再依赖包前缀；
+  实测 13.4.0 恢复 **9/9**，13.3.1 仍 **9/9** 且与既有映射档逐项一致（无回归）。
+
+- **映射表没有该 versionCode 档时，后台自愈从未被启动**
+  *Background self-healing was never kicked when no mapping tier matched.*
+  `installInternal` 在 `map == null` 时直接 `return`，把「起扫描」的责任推给后续调用；
+  真机日志里连一条「已在后台启动结构扫描」都没有。现在该分支当场 `kickBackgroundScan()`。
+
+- **自愈跑完后 hook 不会重装，本次进程仍然拿不到类**
+  *Hooks were never reinstalled after self-healing completed.*
+  自愈是后台线程（300~900ms），而 `installBusinessHooks()` 在 `Application.attach` 里同步跑完 ——
+  时序必然错开。现在补一条闭环：等自愈就绪后重装一次业务 hook（幂等，已装的跳过），
+  6 秒仍未就绪则明确报错，不再静默失败。
+
+- **NotificationCenter / UserNameResolver 的定位判据在 13.4 上不唯一**
+  *Locator predicates for NotificationCenter / UserNameResolver were not unique on 13.4.*
+  NotificationCenter 命中 2 个（含一个 UI 类），UserNameResolver 命中 14 个。
+  分别追加结构判据：前者要求「父类 Object + static(int)->自身 工厂方法」，
+  后者要求「父类 Object + 返回非 void 且前两参为 String」的解析器形态。
+
+- **13.4 映射档补入 `CLASS_MAPS_BY_PKG`**
+  *Added the 13.4 mapping tier.*
+  `org.telegram.messenger|73700`，由修好的自愈在真实 13.4.0 APK 上跑出 9/9 后写入，
+  命中即走快路径，免扫描。
+
 ### 测试 · Tests
 
+- 新增 `HostCandidatesTest`（21 条断言）：锁住「默认包业务类必须进候选池」、
+  「`org.telegram.messenger.*` 业务类不能漏」、「框架/第三方/网络层/UI 层必须排除」三条不变量。
+  已挂进 `build.sh` 的宿主自愈门禁。
+- `HostLocateTest` 在真实 13.4.0 与 13.3.1 APK 上均 **9/9**（作为门禁长期跑）。
+- 变异验证：把候选池改回包前缀准入 → 13.4 上立刻复现 **0/9**，与真机故障一致。
 - 新增 `SignLogicTest.accountSlotIntegrity()`，29 条断言覆盖：
   命中换算、非连续槽位（`[0,3,7]`）、越界不伪造（21 → `DISPLAY_OUT_OF_RANGE`）、
   无槽位表兼容路径、归一化后必然命中、结构字段值域边界（16 非法 / 21 非法）。

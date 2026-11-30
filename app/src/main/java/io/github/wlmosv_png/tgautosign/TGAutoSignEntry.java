@@ -162,6 +162,13 @@ public final class TGAutoSignEntry extends XposedModule {
         }
         CORE.start();
         installBusinessHooks();
+        // 2026-12-01（13.4 事故根治）：自愈是**后台线程**，它跑完时 hook 早就装过了。
+        //   旧实现在「映射表没有该 versionCode 档」时：install 直接 return → 后台扫描
+        //   根本没人启动（详见 HostSymbols.installInternal 的注释）→ 本次进程内所有
+        //   反射类都拿不到 → 日志刷满 ClassNotFoundException → 用户侧「TG 一更新就不能用」。
+        //   即便扫描起来了，hook 也已经在扫描完成前装完，仍然拿不到类。
+        //   这里补一条闭环：**扫描完成后再装一遍 hook**（install 内部幂等，已装的会跳过）。
+        scheduleHookReinstallAfterHeal();
         // 2026-11-08（1.7.6 修）：观察链路健康标记必须在**装完 Hook 之后**判定。
         // 1.7.5 把它放在 CORE.start() 之后，那时 anchorA/BHooked 还是 false →
         //   标记永远不置位 → 所有待处理目标都被显示成"链路不健康"（真机截图实测）。
@@ -172,6 +179,48 @@ public final class TGAutoSignEntry extends XposedModule {
             }
         } catch (Throwable ignored) {}
         notifyInjected(appContext, packageName);
+    }
+
+    /**
+     * 自愈完成后再装一遍 hook（2026-12-01，13.4 事故根治）。
+     *
+     * <p><b>为什么必须有</b>：{@link HostSymbols} 的自愈是后台线程扫宿主 dex（约 300~900ms），
+     * 而 {@code installBusinessHooks()} 在 {@code Application.attach} 里同步跑完。
+     * 两者时序必然错开 —— 装 hook 时自愈还没结果，{@code mapClass} 全部返回 null，
+     * 于是 NotificationCenter / DialogObject 这类锚点统统 ClassNotFoundException。
+     *
+     * <p>做法：轮询等自愈就绪（最多约 6 秒），一旦拿到结果就重装一次 hook。
+     * <b>幂等</b>：{@code installBusinessHooks()} 内部每个 hook 都先查已有目标再装，
+     * 已成功安装的不会重复挂（{@code HostSymbols.mapClass} 成功结果也会进 CLASS_CACHE）。
+     *
+     * <p>只在「有符号没解析出来」时才启动，符号健康时零开销。
+     */
+    private void scheduleHookReinstallAfterHeal() {
+        try {
+            if (HostSymbols.hostAdapted()) return;          // 符号已齐，无需重装
+        } catch (Throwable ignored) { return; }
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        final int[] tries = {0};
+        h.postDelayed(new Runnable() {
+            @Override public void run() {
+                tries[0]++;
+                boolean ready = false;
+                try { ready = HostSymbols.hostAdapted(); } catch (Throwable ignored) {}
+                if (!ready && tries[0] < 20) {                 // 20 × 300ms ≈ 6s
+                    h.postDelayed(this, 300L);
+                    return;
+                }
+                if (!ready) {
+                    logError("自愈超时（6s 内未解析出宿主符号），本次进程可能功能不全 —— "
+                            + HostSymbols.summaryLine(), null);
+                    return;
+                }
+                logInfo("自愈已就绪，重装业务 hook：" + HostSymbols.summaryLine());
+                try { installBusinessHooks(); } catch (Throwable t) {
+                    logError("重装业务 hook 失败", t);
+                }
+            }
+        }, 300L);
     }
 
     // ---------------- 业务 hook（与 jmb界面版 插件一致） ----------------

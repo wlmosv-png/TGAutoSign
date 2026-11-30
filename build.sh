@@ -358,7 +358,14 @@ if [ "${TGAS_SKIP_HOSTLOCATETEST:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/tests/Host
   if javac -nowarn -encoding UTF-8 -d "$_hcls" \
         "$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign/host/DexReader.java" \
         "$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign/host/HostLocator.java" \
-        "$TGAS_SRC/tools/tests/HostLocateTest.java" 2>&1; then
+        "$TGAS_SRC/tools/tests/HostLocateTest.java" \
+        "$TGAS_SRC/tools/tests/HostCandidatesTest.java" 2>&1; then
+    # 候选池筛选的纯逻辑回归（2026-12-01，13.4 默认包事故）
+    if ! java -cp "$_hcls" io.github.wlmosv_png.tgautosign.HostCandidatesTest; then
+      rm -rf "$_hcls"
+      echo "FATAL: 宿主候选池筛选回归失败（临时跳过：TGAS_SKIP_HOSTLOCATETEST=1）" >&2
+      exit 1
+    fi
     _hapk="${TGAS_HOST_APK:-}"
     if [ -z "$_hapk" ] && [ -f "$TGAS_BUILD_ROOT/fixtures/host-test.apk" ]; then
       _hapk="$TGAS_BUILD_ROOT/fixtures/host-test.apk"

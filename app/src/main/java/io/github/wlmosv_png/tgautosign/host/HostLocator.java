@@ -88,20 +88,35 @@ public final class HostLocator {
 
         // ② BaseController —— MessagesController 的父类
         String bc = r.superOf(mcCls);
-        if (bc == null || !bc.startsWith(PKG)) {
+        // 2026-12-01：不再要求父类在 org.telegram.messenger 包下 ——
+        //   13.4.0 起 R8 把业务类搬进默认包（MessagesController=Le47; 父类 Ltb0;），
+        //   旧判据 `bc.startsWith("org.telegram.messenger.")` 会直接止损，后面 7 个符号全丢。
+        //   现在只要求「父类不是 java.lang.Object / 框架类」即可。
+        if (bc == null || OBJECT.equals(bc) || isForeignNamespace(bc)) {
             res.notes.add("BaseController: " + mcCls + " 的父类异常（" + bc + "）");
             return;
         }
         res.found.put("BaseController", bc);
 
-        // ③ NotificationCenter —— (int,Object[])->void 且体内调用 SparseArray.keyAt(I)I
+        // ③ NotificationCenter —— (int,Object[])->void + 体内调用 keyAt + **父类为 Object**
+        //
+        // 2026-12-01 加严（13.4 实测）：旧判据只要求「有 (int,Object[])->void + 提到 keyAt」，
+        //   在 13.4 上命中 2 个（tq1 / he7）→ 多候选 → 判定失败。
+        //   其中 tq1 是 UI 类（父类 org.telegram.ui.ActionBar.e），he7 才是真正的
+        //   NotificationCenter（父类 Object，static f(int)->he7 即 getInstance，
+        //   k(int,Object[]) 即 postNotificationName，实例字段是 6 个 SparseArray）。
+        //   加两条结构判据即可唯一：① 父类 Object（单例控制器不继承 UI/Controller 基类）；
+        //   ② 存在 static (int) -> 自身 的工厂方法。
         List<String> nc = new ArrayList<>();
         for (String c : cands) {
-            boolean sig = false;
+            if (!OBJECT.equals(r.superOf(c))) continue;
+            boolean sig = false, factory = false;
+            String selfDesc2 = "L" + c.replace('.', '/') + ";";
             for (DexReader.MethodInfo m : r.methodsOf(c)) {
-                if ("(I[Ljava/lang/Object;)".equals(m.params) && "V".equals(m.ret)) { sig = true; break; }
+                if ("(I[Ljava/lang/Object;)".equals(m.params) && "V".equals(m.ret)) sig = true;
+                if (m.isStatic && "(I)".equals(m.params) && selfDesc2.equals(m.ret)) factory = true;
             }
-            if (!sig) continue;
+            if (!sig || !factory) continue;
             for (String ref : r.invokeRefsOf(c)) {
                 if (ref != null && ref.contains("keyAt")) { nc.add(c); break; }
             }
@@ -189,12 +204,33 @@ public final class HostLocator {
         }
         pick(res, "SendMessagesHelper", smh);
 
-        // ⑨ UserNameResolver —— 唯一 new TL_contacts_resolveUsername 的类
+        // ⑨ UserNameResolver —— new TL_contacts_resolveUsername + **解析器形态**
+        //
+        // 2026-12-01 加严（13.4 实测）：旧判据「提到 TL_contacts_resolveUsername 就算」
+        //   在 13.4 上命中 14 个类（多个 UI/工具类都会 new 这个请求）→ 多候选 → 判定失败。
+        //   真正的 UserNameResolver（13.4 = syb）形态很特殊：
+        //     · 父类 java.lang.Object（纯逻辑工具，不继承 Controller/UI）；
+        //     · 有一个 **返回非 void**、参数表是 (String,String,回调) 的方法
+        //       —— 13.4 实测 syb->a(String,String,yzb) 返回 ts8；
+        //   这条把「发请求的 UI 类」全部排除，只剩解析器本身。
         List<String> unr = new ArrayList<>();
         for (String c : cands) {
+            if (!OBJECT.equals(r.superOf(c))) continue;
+            boolean mention = false;
             for (String ref : r.invokeRefsOf(c)) {
-                if (ref != null && ref.contains("TL_contacts_resolveUsername;-><init>")) { unr.add(c); break; }
+                if (ref != null && ref.contains("TL_contacts_resolveUsername;-><init>")) { mention = true; break; }
             }
+            if (!mention) continue;
+            boolean resolverShape = false;
+            for (DexReader.MethodInfo m : r.methodsOf(c)) {
+                if ("V".equals(m.ret)) continue;                    // 必须是返回值的方法
+                String p2 = m.params;
+                // 形态：前两个参数都是 String（用户名 + 可选参数），返回值非 void
+                if (!p2.startsWith("(Ljava/lang/String;Ljava/lang/String;")) continue;
+                resolverShape = true;
+                break;
+            }
+            if (resolverShape) unr.add(c);
         }
         pick(res, "UserNameResolver", unr);
 
@@ -214,17 +250,56 @@ public final class HostLocator {
     }
 
     /**
-     * 候选类：{@code org.telegram.messenger} 包下的**顶层短名类**。
-     * R8 产出的混淆名一律 ≤4 字符（wp/zs/d1/d20/g20…），据此把两万类收窄到千级。
+     * 候选类池（2026-12-01 重做，事故驱动）。
+     *
+     * <p><b>旧实现为什么必然失效</b>：只收 {@code org.telegram.messenger} 包下 ≤4 字符的顶层类。
+     * 13.4.0 起 R8 把**整个 messenger 包的类都搬进了默认包** ——
+     * 实测 13.4.0(73711) 的 MessagesController 是 {@code Le47;}（默认包，350 方法/316 字段），
+     * UserConfig 是 {@code Lgyb;}，BaseController 是 {@code Ltb0;}。
+     * 于是按包前缀筛出的候选只剩 2 个 → MessagesController 候选=[] →
+     * 自愈 0/9 全灭 → 用户侧「TG 一更新模块就不能用」。
+     *
+     * <p><b>现在</b>：不再用包名做**准入**条件，改为
+     * <ol>
+     *   <li>排除明显无关的命名空间（android\/androidx\/kotlin\/java\/org.telegram.tgnet 等）；</li>
+     *   <li>只要**顶层短名**（无 {@code $}、无内部 {@code .}）且名字长度 ≤ {@link #NAME_MAX}；</li>
+     *   <li>保留原包名类（老版本与未混淆 fork 行为不变）。</li>
+     * </ol>
+     * 收窄仍靠「短名」这一条 —— R8 的混淆名一律短，两万类里绝大多数是第三方库的长名。
      */
     private static Set<String> shortTopLevelClasses(DexReader r) {
         Set<String> out = new LinkedHashSet<>();
         for (String c : r.classes()) {
-            if (!c.startsWith(PKG)) continue;
-            String s = c.substring(PKG.length());
-            if (s.indexOf('$') >= 0 || s.indexOf('.') >= 0) continue;
-            if (s.length() <= 4) out.add(c);
+            if (c == null) continue;
+            // ① 排除确定无关的命名空间（保留 org.telegram.* 与默认包）
+            if (isForeignNamespace(c)) continue;
+            String s = c.lastIndexOf('.') < 0 ? c : c.substring(c.lastIndexOf('.') + 1);
+            if (s.indexOf('$') >= 0) continue;                  // 内部类
+            if (s.length() > NAME_MAX) continue;                // 长名 = 非混淆产物
+            out.add(c);
         }
         return out;
+    }
+
+    /** 混淆短名的最大长度。R8 实测 2~4（wp\/e47\/gyb\/tb0），给到 6 留余量。 */
+    public static final int NAME_MAX = 6;
+
+    /**
+     * 是否属于与宿主业务无关的命名空间。
+     *
+     * <p>只排「一定不是」的：Android 框架、第三方库、Kotlin 运行时、TG 的网络层。
+     * {@code org.telegram.messenger.*} 与**默认包**都必须保留 ——
+     * 13.4 起 R8 把业务类搬到了默认包。
+     */
+    public static boolean isForeignNamespace(String c) {
+        if (c.startsWith("android.") || c.startsWith("androidx.")) return true;
+        if (c.startsWith("java.") || c.startsWith("javax.")) return true;
+        if (c.startsWith("kotlin") || c.startsWith("kotlinx.")) return true;
+        if (c.startsWith("dalvik.")) return true;
+        if (c.startsWith("org.telegram.tgnet")) return true;      // 网络层（含 TLRPC）
+        if (c.startsWith("org.telegram.ui.")) return true;         // UI 层（含 LaunchActivity）
+        if (c.startsWith("com.google.") || c.startsWith("com.android.")) return true;
+        if (c.startsWith("com.facebook.") || c.startsWith("com.coremedia.")) return true;
+        return false;
     }
 }

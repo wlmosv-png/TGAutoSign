@@ -121,6 +121,32 @@ public final class HostSymbols {
                 {"org.telegram.messenger.SendMessagesHelper", "org.telegram.messenger.pz"},
                 {"org.telegram.messenger.UserNameResolver", "org.telegram.messenger.c20"},
         });
+        // ────────────────────────────────────────────────────────────────
+        // Telegram 13.4.x（versionCode 73700+）—— 2026-12-01 真机事故补档。
+        //
+        // 13.4.0 的混淆形态与 13.3 有**质的不同**：R8 把整个 messenger 包的类
+        // 搬进了**默认包**（无包名前缀）。
+        //   实测 13.4.0 (73711, sha256 e1509a8b…)：
+        //     MessagesController = e47（默认包，350 方法 / 316 字段）
+        //     UserConfig         = gyb，BaseController = tb0，SharedConfig = z2a
+        // 因此 13.3 的映射档（tp/ss/…）在 13.4 上不仅名字不同，
+        // 「按包前缀筛候选」的结构自愈也会全灭 —— 用户侧「TG 一更新模块就不能用」。
+        //
+        // 本档由「修好的结构自愈」在真实 13.4.0 APK 上跑出 9/9 后写入（交叉验证：
+        // 同一套逻辑在 13.3.1 上仍得到与 73400 档**完全一致**的结果，无回归）。
+        // 注：默认包类名没有 "org.telegram.messenger." 前缀，Class.forName 直接可用。
+        CLASS_MAPS_BY_PKG.put("org.telegram.messenger|73700", new String[][]{
+                {"org.telegram.messenger.MessagesController", "e47"},
+                {"org.telegram.messenger.NotificationCenter", "he7"},
+                {"org.telegram.messenger.BaseController", "tb0"},
+                {"org.telegram.messenger.UserConfig", "gyb"},
+                {"org.telegram.messenger.SharedConfig", "z2a"},
+                {"org.telegram.messenger.MessagesStorage", "s67"},
+                {"org.telegram.messenger.DialogObject", "p93"},
+                {"org.telegram.messenger.SendMessagesHelper", "ex9"},
+                {"org.telegram.messenger.UserNameResolver", "syb"},
+        });
+
         CLASS_MAPS.put(73000L, new String[][]{
                 {"org.telegram.messenger.MessagesController", "org.telegram.messenger.wp"},
                 {"org.telegram.messenger.NotificationCenter", "org.telegram.messenger.zs"},
@@ -310,6 +336,14 @@ public final class HostSymbols {
         if (map == null) {
             sMapLabel = "运行时自愈（映射表无 versionCode=" + versionCode + " 档）";
             addLog("宿主符号：映射表无 versionCode=" + versionCode + " 档 → 交给运行时结构自愈");
+            // 2026-12-01：**在这里主动起一次后台扫描**。
+            //   旧实现直接 return，把「起扫描」的责任全推给后续的 resolveMappedClassName。
+            //   而 install 跑在 Application.attach（主线程），紧随其后的 hook 安装若拿不到类，
+            //   只会一路 ClassNotFoundException 打满日志 —— 真机 13.4 实测：
+            //   NotificationCenter / DialogObject 全是 ClassNotFoundException，
+            //   且**一条「已在后台启动结构扫描」都没有**，说明扫描根本没被触发过。
+            //   现在：无映射档 = 一定需要自愈，当场就把扫描排上，不等调用方。
+            kickBackgroundScan();
             return;
         }
         sMapLabel = "版本映射（versionCode>=72800，Telegram 13.2.0+）";

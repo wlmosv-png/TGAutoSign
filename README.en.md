@@ -179,6 +179,8 @@ The schedule isn't the only trigger. Opening Telegram, network recovery, and ent
 
 **Fixed**: Out-of-range account index was rendered as a non-existent account number. · Out-of-range index produced an empty partition; targets appeared to vanish. · Structural fallback picked the wrong field. · Account scan bound and value guard share one constant.
 
+**Fixed**: Module broke entirely on Telegram 13.4. · Background self-healing was never kicked when no mapping tier matched. · Hooks were never reinstalled after self-healing completed. · Locator predicates for NotificationCenter / UserNameResolver were not unique on 13.4. · Added the 13.4 mapping tier.
+
 ### v1.7.3 (173) — 2026-11-29
 
 **Fixed**: Account count inflated on Telegram 13.3 (2 accounts shown as 4). · Traversal missed non-contiguous account slots. · Two channels of the same version use different obfuscated names; per-version mapping cannot work. · Runtime self-healing never actually ran. · Self-healing results were not persisted, forcing a rescan on every cold start. · Scanning host dex on the main thread froze Telegram. · Failed lookups were cached permanently, blocking later recovery. · Contracts checking only "superclass is Object" were always true and admitted wrong classes. · The production verdict chain used first-match while two other chains used strongest-match. · Classification reason became permanently invisible after a retry. · Retry counter did not reset across days, causing a permanent "retries exhausted" state. · Re-adding the same bot after deletion inherited stale retry state. · False "unhealthy chain" report on the first verdict after a restart.
