@@ -124,7 +124,7 @@ The module matches by host package first, then falls back to flag-class capabili
 | Client | Package | Status |
 | --- | --- | --- |
 | Telegram (Play / default) | `org.telegram.messenger` | ✅ **tested on 13.3.1**; auto-adapts |
-| Telegram (direct APK) | `org.telegram.messenger.web` | ✅ **tested on 13.3.1**; auto-adapts |
+| Telegram (direct APK) | `org.telegram.messenger.web` | ✅ **tested on 13.4.0**; auto-adapts |
 | Nagram (NextAlone) | `xyz.nextalone.nagram` | ✅ tested on 12.10.3 |
 | Nagram XF | `fork.risin42.nagramx` | ✅ tested |
 | ExteraLess (ExteraGram fork) | `com.exteraless.app` | ✅ tested on 12.10.5 |

@@ -128,7 +128,7 @@ sha256sum TGAutoSign-*.apk                     # 比对 Release 里的 sha256sum
 | 客户端 · Client | 包名 · Package | 状态 · Status |
 | --- | --- | --- |
 | Telegram（Play / 默认渠道）| `org.telegram.messenger` | ✅ 13.1.1 实测 · **13.2.0 已适配** · *tested on 13.1.1; 13.2.0 adapted* |
-| Telegram（官网直连版）| `org.telegram.messenger.web` | ✅ **13.3.1 实测** · 自动适配 · *tested on 13.3.1; auto-adapts* |
+| Telegram（官网直连版）| `org.telegram.messenger.web` | ✅ **13.4.0 实测** · 自动适配 · *tested on 13.4.0; auto-adapts* |
 | Nagram（NextAlone）| `xyz.nextalone.nagram` | ✅ 12.10.3 实测 · *tested* |
 | Nagram XF | `fork.risin42.nagramx` | ✅ 实测 · *tested* |
 | ExteraLess | `com.exteraless.app` | ✅ 12.10.5 实测 · *tested* |
