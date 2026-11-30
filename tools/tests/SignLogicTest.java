@@ -989,6 +989,68 @@ public final class SignLogicTest {
         tru("正常不算越界", !SignLogic.accountOutOfRange(1, 3));
         tru("负值不算越界（由 clampAccount 退回 0）", !SignLogic.accountOutOfRange(-1, 3));
         tru("total=0 不算越界", !SignLogic.accountOutOfRange(5, 0));
+
+        accountSlotIntegrity();
+    }
+
+    /**
+     * 槽位/界面序号完整性（2026-12-01 用户日志事故回归）。
+     *
+     * 现场证据（用户导出日志 TGAutoSign-log-20261201-002251.txt）：
+     *   账号: 账号22(acc21_) 目标: 0 · 槽位:[0, 1]
+     * 只登录 2 个账号（槽位 [0,1]），却显示「账号22」，且目标全空
+     * （越界索引拼出 acc21_ 空分区）。
+     */
+    private static void accountSlotIntegrity() {
+        int[] two = new int[]{0, 1};
+
+        // ① 命中：真实槽位 -> 正确界面序号
+        eq("槽位[0,1] slot=0 -> 账号1", SignLogic.resolveDisplayIndex(two, 0), 1);
+        eq("槽位[0,1] slot=1 -> 账号2", SignLogic.resolveDisplayIndex(two, 1), 2);
+
+        // ② 不连续槽位（Nagram 实测 7/9）：仍按位置给序号
+        int[] sparse = new int[]{0, 3, 7};
+        eq("槽位[0,3,7] slot=3 -> 账号2", SignLogic.resolveDisplayIndex(sparse, 3), 2);
+        eq("槽位[0,3,7] slot=7 -> 账号3", SignLogic.resolveDisplayIndex(sparse, 7), 3);
+
+        // ③ 事故核心：越界不伪造序号（旧实现返回 22）
+        eq("槽位[0,1] slot=21 -> 越界（不再伪造账号22）",
+                SignLogic.resolveDisplayIndex(two, 21), SignLogic.DISPLAY_OUT_OF_RANGE);
+        eq("槽位[0,1] slot=-1 -> 越界",
+                SignLogic.resolveDisplayIndex(two, -1), SignLogic.DISPLAY_OUT_OF_RANGE);
+
+        // ④ 无槽位表：退回 raw 推断（宿主反射全塌时的兼容行为）
+        eq("无槽位表 null -> 交给调用方",
+                SignLogic.resolveDisplayIndex(null, 5), SignLogic.DISPLAY_NO_SLOT_TABLE);
+        eq("空槽位表 -> 交给调用方",
+                SignLogic.resolveDisplayIndex(new int[0], 0), SignLogic.DISPLAY_NO_SLOT_TABLE);
+
+        // ⑤ 越界槽位归一化：表是权威，表外取最后一个真实槽位
+        eq("槽位[0,1] raw=21 -> 1", SignLogic.resolveSlot(two, 21), 1);
+        eq("槽位[0,1] raw=0 -> 0（命中不变）", SignLogic.resolveSlot(two, 0), 0);
+        eq("槽位[0,3,7] raw=5 -> 7", SignLogic.resolveSlot(sparse, 5), 7);
+        eq("槽位[0,3,7] raw=3 -> 3（命中不变）", SignLogic.resolveSlot(sparse, 3), 3);
+        eq("槽位[0,1] raw=-1 -> 0（负值取第一个）", SignLogic.resolveSlot(two, -1), 0);
+        eq("无槽位表 raw=9 -> 9（原值，交给 clampAccount）",
+                SignLogic.resolveSlot(null, 9), 9);
+
+        // ⑥ 回归护栏：归一化结果必然能在表中命中，不会再有「账号22」
+        int[] cases = new int[]{-99, -1, 0, 1, 2, 5, 21, 999};
+        for (int raw : cases) {
+            int slot = SignLogic.resolveSlot(two, raw);
+            int disp = SignLogic.resolveDisplayIndex(two, slot);
+            tru("归一化后必命中：raw=" + raw + " slot=" + slot + " disp=" + disp,
+                    disp == 1 || disp == 2);
+        }
+
+        // ⑦ 结构兜底字段值域校验（事故读出的 21 必须被判非法）
+        tru("账号值 0 合法", SignLogic.plausibleAccountValue(0));
+        tru("账号值 3 合法", SignLogic.plausibleAccountValue(3));
+        tru("账号值 15 合法（上界内）", SignLogic.plausibleAccountValue(15));
+        tru("账号值 16 非法（达上界）", !SignLogic.plausibleAccountValue(16));
+        tru("账号值 21 非法（事故值）", !SignLogic.plausibleAccountValue(21));
+        tru("账号值 -1 非法", !SignLogic.plausibleAccountValue(-1));
+        tru("账号值 999 非法", !SignLogic.plausibleAccountValue(999));
     }
 
     /** 确定性失败词：命中即应冻结当天，不再重试。 */

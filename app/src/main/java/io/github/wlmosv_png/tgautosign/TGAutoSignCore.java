@@ -2881,11 +2881,14 @@ public final class TGAutoSignCore {
 
     /** 真实索引 -> 界面序号（1-based）。 */
     private int displayIndexOf(int slot) {
-        int[] slots = accountSlots();
-        for (int i = 0; i < slots.length; i++) {
-            if (slots[i] == slot) return i + 1;
-        }
-        return slot + 1;
+        // 2026-12-01 修：旧实现在查不到时 `return slot + 1`，
+        //   越界索引（真机实测读到 21）被渲染成「账号22」——
+        //   用户看到不存在的账号号，真实登录的账号2 反而不显示。
+        //   现在：有槽位表且不在其中 → DISPLAY_OUT_OF_RANGE，由 accountLabel 显示「账号?」。
+        int disp = SignLogic.resolveDisplayIndex(accountSlots(), slot);
+        if (disp == SignLogic.DISPLAY_OUT_OF_RANGE) return SignLogic.DISPLAY_OUT_OF_RANGE;
+        if (disp == SignLogic.DISPLAY_NO_SLOT_TABLE) return slot + 1;   // 无表时兼容旧行为
+        return disp;
     }
 
     /** 界面序号（1-based）-> 真实索引，越界回 -1。 */
@@ -2911,7 +2914,12 @@ public final class TGAutoSignCore {
      * 显示时换算成界面序号，所以 selectedAccount 读到 7/9 时显示的是「账号2/3」而不是「账号8/10」。
      */
     private String accountLabel(int acc) {
-        return Lang.tf("账号{0}", displayIndexOf(acc));
+        int disp = displayIndexOf(acc);
+        // 2026-12-01：越界索引不再伪造序号（旧版会显示「账号22」）。
+        //   显示「账号?」既诚实又不误导——用户一眼看出是宿主给的索引异常，
+        //   而不是以为真的多出一个账号。
+        if (disp == SignLogic.DISPLAY_OUT_OF_RANGE) return Lang.tf("账号{0}", "?");
+        return Lang.tf("账号{0}", disp);
     }
 
     /** 沿继承链向上查找字段（宿主的字段常声明在父类）。 */

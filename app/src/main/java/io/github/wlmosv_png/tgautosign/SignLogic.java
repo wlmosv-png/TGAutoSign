@@ -3184,6 +3184,75 @@ public final class SignLogic {
     }
 
     // ────────────────────────────────────────────────────────────────
+    // 界面序号换算（纯逻辑，可单测）
+    //
+    // 背景（2026-12-01 用户日志事故）：
+    //   槽位表 [0,1]、selectedAccount 读出 21 → displayIndexOf 查不到 → 旧实现
+    //   `return slot + 1` 伪造出「账号22」。用户看到不存在的号，
+    //   同时登录的账号2 反而不显示；越界索引一路传到 accountPrefix() 拼出 acc21_ 空分区
+    //   → 「更新后目标全没了」。
+    //
+    // 修法：越界时**不许伪造序号**，由调用方决定显示「账号?」。
+    // ────────────────────────────────────────────────────────────────
+
+    /** resolveDisplayIndex：有槽位表但 raw 不在其中。 */
+    public static final int DISPLAY_OUT_OF_RANGE = -1;
+    /** resolveDisplayIndex：无槽位表可用（宿主反射全塌），只能按 raw 推断。 */
+    public static final int DISPLAY_NO_SLOT_TABLE = -2;
+
+    /**
+     * 真实槽位 → 界面序号（1-based）。
+     *
+     * @param slots 真实槽位表，升序；null 或空表示宿主反射不可用
+     * @param slot  真实索引（可能来自越界解析）
+     * @return &gt;0 = 界面序号；{@link #DISPLAY_OUT_OF_RANGE} = 有表但不在其中；
+     *         {@link #DISPLAY_NO_SLOT_TABLE} = 无表（按 slot+1 显示即可）
+     */
+    public static int resolveDisplayIndex(int[] slots, int slot) {
+        if (slots == null || slots.length == 0) return DISPLAY_NO_SLOT_TABLE;
+        for (int i = 0; i < slots.length; i++) {
+            if (slots[i] == slot) return i + 1;
+        }
+        return DISPLAY_OUT_OF_RANGE;
+    }
+
+    /**
+     * 越界槽位归一化：槽位表存在且 raw 不在其中时取**最后一个真实槽位**。
+     *
+     * <p>与 {@link #clampAccount} 的分工：
+     * clampAccount 只处理「没有槽位表」的旧路径（负数归 0、其余原值）；
+     * 本方法处理「有槽位表」的新路径 —— 表是权威，表外索引必然无效。
+     *
+     * @return 归一化后的真实槽位；slots 为空时原值返回（交给 clampAccount）
+     */
+    public static int resolveSlot(int[] slots, int raw) {
+        if (slots == null || slots.length == 0) return raw;
+        if (raw < 0) return slots[0];
+        for (int i = 0; i < slots.length; i++) {
+            if (slots[i] == raw) return raw;
+        }
+        return slots[slots.length - 1];
+    }
+
+    /**
+     * 账号数上限（宿主 MAX_ACCOUNT_COUNT 目前 4，fork 可能更大；16 是安全上界）。
+     * 槽位扫描、结构字段值域校验都不得越过这条线。
+     */
+    public static final int ACCOUNT_SCAN_MAX = 16;
+
+    /**
+     * 结构兜底选中的 static int 字段，其值是否可能是账号索引。
+     *
+     * <p>事故（2026-12-01）：13.2/13.3 的 UserConfig 上「public static int 且非 final」
+     * 不止一个，结构兜底挑中了别的字段，读出 21 → 显示「账号22」。
+     *
+     * <p>判据：必须落在 {@code [0, ACCOUNT_SCAN_MAX)}。偏离即拒绝该候选。
+     */
+    public static boolean plausibleAccountValue(int v) {
+        return v >= 0 && v < ACCOUNT_SCAN_MAX;
+    }
+
+    // ────────────────────────────────────────────────────────────────
     // 「已发出」状态的生命周期（纯逻辑，可单测）
     //
     // 背景（用户报的 bug，2026-09-27）：

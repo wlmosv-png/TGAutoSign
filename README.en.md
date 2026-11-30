@@ -175,6 +175,10 @@ The schedule isn't the only trigger. Opening Telegram, network recovery, and ent
 
 ## 更新日志 · Changelog
 
+### v1.7.4 (174) — 2026-12-01
+
+**Fixed**: Out-of-range account index was rendered as a non-existent account number. · Out-of-range index produced an empty partition; targets appeared to vanish. · Structural fallback picked the wrong field. · Account scan bound and value guard share one constant.
+
 ### v1.7.3 (173) — 2026-11-29
 
 **Fixed**: Account count inflated on Telegram 13.3 (2 accounts shown as 4). · Traversal missed non-contiguous account slots. · Two channels of the same version use different obfuscated names; per-version mapping cannot work. · Runtime self-healing never actually ran. · Self-healing results were not persisted, forcing a rescan on every cold start. · Scanning host dex on the main thread froze Telegram. · Failed lookups were cached permanently, blocking later recovery. · Contracts checking only "superclass is Object" were always true and admitted wrong classes. · The production verdict chain used first-match while two other chains used strongest-match. · Classification reason became permanently invisible after a retry. · Retry counter did not reset across days, causing a permanent "retries exhausted" state. · Re-adding the same bot after deletion inherited stale retry state. · False "unhealthy chain" report on the first verdict after a restart.
@@ -182,12 +186,6 @@ The schedule isn't the only trigger. Opening Telegram, network recovery, and ent
 **Changed**: Build version locked to 1.7.3 (173).
 
 **测试**: Unit tests cover the verdict and state layers.
-
-### v1.7.2 (172) — 2026-11-13
-
-**New**: Runtime self-healing of host symbols. · Explicit status when symbol resolution fails.
-
-**Fixed**: Fixed misaligned APK entries that made Android 11+ reject installation. · Verdicts now take the strongest match instead of the first one in the word list. · Documentation wording no longer swallows an explicit verdict. · Fixed a cross-day state leak that could pin a target permanently. · Tightened verdict boundaries for panel announcements and quota wording.
 
 [Full changelog →](https://github.com/wlmosv-png/TGAutoSign/blob/master/CHANGELOG.md)
 

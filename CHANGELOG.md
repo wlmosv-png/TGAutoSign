@@ -1,5 +1,50 @@
 # 更新日志
 
+## 1.7.4 (174) — 2026-12-01
+
+> 用户导出的运行日志暴露一条**账号号错乱**链：只登录 2 个账号（真实槽位 `[0,1]`），
+> 启动行却打「账号22(acc21_)」，同时另一个账号的目标全空。本版把「宿主给的越界索引」
+> 从显示、分区、结构兜底三处同时收紧，任何一环都不再放大它。
+
+### 修复 · Fixed
+
+- **越界账号索引被伪造成不存在的账号号（显示「账号22」）**
+  *Out-of-range account index was rendered as a non-existent account number.*
+  真机证据（`TGAutoSign-log-20261201-002251.txt`）：
+  `账号: 账号22(acc21_) 目标: 0 · 槽位:[0, 1]`。
+  `displayIndexOf()` 在槽位表里查不到索引时走 `return slot + 1`，
+  于是一个越界的 21 被渲染成「账号22」——用户看到不存在的账号，
+  真实登录的账号2 反而不显示。
+  现抽成纯函数 `SignLogic.resolveDisplayIndex()`：有槽位表但索引不在其中时返回
+  `DISPLAY_OUT_OF_RANGE`，界面显示「账号?」，**不再伪造序号**。
+
+- **越界索引拼出空分区，表现为「更新后目标全没了」**
+  *Out-of-range index produced an empty partition; targets appeared to vanish.*
+  账号数据按 `acc{N}_` 分区存放，索引 21 会去读 `acc21_`（空），
+  于是面板显示 0 个目标——数据没丢，是读错了分区。
+  现抽成纯函数 `SignLogic.resolveSlot()`：**槽位表是权威**，表外索引一律落到最后一个
+  真实槽位。`AccountManager.current()` 的这段分支改为调用它，归一化逻辑从此有单测覆盖。
+
+- **结构兜底挑错字段，读出不可能是账号号的值**
+  *Structural fallback picked the wrong field.*
+  `UserConfig` 在 13.2/13.3 上「public static int 且非 final」不止一个，
+  旧的兜底只要求「唯一」，挑中别的字段后读出 21。
+  现在追加**值域校验**：候选的当前值必须落在 `[0, ACCOUNT_SCAN_MAX)` 才参选，
+  且多个合法候选一律放弃（保持「不猜」原则）。事故值 21 在新规则下直接被排除。
+
+- **账号扫描上界与值域校验共用同一常量**
+  *Account scan bound and value guard share one constant.*
+  `ACCOUNT_SCAN_MAX` 原先在 `AccountManager` 与 `SignLogic` 各定义一份，
+  改一处漏一处就会埋下「扫到 16 个槽位却只认 15 个」的漂移。现统一引用 `SignLogic` 的值。
+
+### 测试 · Tests
+
+- 新增 `SignLogicTest.accountSlotIntegrity()`，29 条断言覆盖：
+  命中换算、非连续槽位（`[0,3,7]`）、越界不伪造（21 → `DISPLAY_OUT_OF_RANGE`）、
+  无槽位表兼容路径、归一化后必然命中、结构字段值域边界（16 非法 / 21 非法）。
+- 纯逻辑单测 741 → **770 条，全部通过**；全量门禁（判定链 8 组 + judge 3 组 +
+  接线 5 组 + 接收链 + 待处理状态机 + 12 道静态门禁）**零失败**。
+
 > 1.7.4 – 1.7.8 期间的构建**均未发版**，其记录已移至 [`docs/CHANGELOG-unreleased-172-178.md`](docs/CHANGELOG-unreleased-172-178.md)。
 
 ## 1.7.3 (173) — 2026-11-29

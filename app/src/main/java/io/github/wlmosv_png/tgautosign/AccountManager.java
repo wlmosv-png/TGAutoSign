@@ -115,8 +115,13 @@ public final class AccountManager {
 
     // ─────────────────── 真实账号槽位（2026-11-27） ───────────────────
 
-    /** 扫描上界：Telegram 的 MAX_ACCOUNT_COUNT 目前是 4，fork / 未来版本可能更大。 */
-    private static final int ACCOUNT_SCAN_MAX = 16;
+    /**
+     * 扫描上界：Telegram 的 MAX_ACCOUNT_COUNT 目前是 4，fork / 未来版本可能更大。
+     *
+     * 2026-12-01：改为引用 SignLogic.ACCOUNT_SCAN_MAX —— 值域校验（plausibleAccountValue）
+     * 与扫描上界必须是同一个数，否则「扫到 16 个槽位却只认 15 个」这类漂移会再次埋坑。
+     */
+    private static final int ACCOUNT_SCAN_MAX = SignLogic.ACCOUNT_SCAN_MAX;
 
     /** 真实槽位缓存（2000ms；与 TGAutoSignCore.accountSlots 的缓存节奏一致）。 */
     private volatile int[] slotsCache = null;
@@ -237,12 +242,11 @@ public final class AccountManager {
             //    面板显示别人的目标。现在：命中真实槽位就原样用，否则按越界取最大真实槽位。
             int[] slots = overflowSim ? null : activatedSlots();
             if (slots != null && slots.length > 0) {
-                for (int i = 0; i < slots.length; i++) {
-                    if (slots[i] == c) return c;
-                }
-                if (c < 0) { warn(c, slots.length, slots[0]); return slots[0]; }
-                int used = slots[slots.length - 1];
-                warn(c, slots.length, used);
+                // 2026-12-01：归一化逻辑抽到 SignLogic.resolveSlot（单测覆盖）。
+                //   槽位表是权威：表外索引（真机实测 21）一律落到最后一个真实槽位，
+                //   绝不再让它拼出 acc21_ 这种空分区（用户现象「更新后目标全没了」）。
+                int used = SignLogic.resolveSlot(slots, c);
+                if (used != c) warn(c, slots.length, used);
                 return used;
             }
             int total = (slots != null && slots.length > 0) ? slots.length : activatedAccounts();
@@ -280,13 +284,25 @@ public final class AccountManager {
             return f;
         } catch (Throwable ignored) {}
         try {
+            // 2026-12-01 修（用户日志事故：显示「账号22」）：
+            //   13.2/13.3 的 UserConfig 上「public static int 且非 final」不止一个，
+            //   旧实现挑中的候选读出 21 → 账号号错乱 + 拼出 acc21_ 空分区。
+            //   现在加**值域校验**：候选的当前值必须落在 [0, ACCOUNT_SCAN_MAX)，
+            //   偏离即排除该候选（不再靠「唯一」这个脆弱前提）。
             Field only = null;
             for (Field f : cls.getFields()) {
                 int m = f.getModifiers();
                 if (!java.lang.reflect.Modifier.isStatic(m)) continue;
                 if (java.lang.reflect.Modifier.isFinal(m)) continue;
                 if (f.getType() != int.class) continue;
-                if (only != null) return null;                // 不唯一 → 不猜
+                int val;
+                try {
+                    val = f.getInt(null);
+                } catch (Throwable t) {
+                    continue;                                  // 读不出来 → 不参选
+                }
+                if (!SignLogic.plausibleAccountValue(val)) continue;   // 值不可能是指号 → 排除
+                if (only != null) return null;                 // 仍有多个合法候选 → 不猜
                 only = f;
             }
             if (only != null) {

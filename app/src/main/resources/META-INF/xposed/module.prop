@@ -1,7 +1,7 @@
 id=io.github.wlmosv_png.tgautosign
 name=TGAutoSign
-version=1.7.3
-versionCode=173
+version=1.7.4
+versionCode=174
 author=wlmosv
 description=Tap the check-in button once in Telegram; it signs daily from then on. Send /jmb to manage. | 在 Telegram 里点一次签到按钮，之后每天自动签。发 /jmb 管理
 minApiVersion=102
