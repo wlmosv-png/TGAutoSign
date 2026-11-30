@@ -234,6 +234,21 @@ public final class HostSymbolsTest {
                 HostSymbols.summaryLine().contains("自愈")
                         && HostSymbols.summaryLine().contains("MC=✗"));
 
+        // ── 6.5) 13.4 档必须被映射表命中（2026-12-01，默认包事故回归）──
+        //
+        // 13.4.0 起 R8 把业务类搬进**默认包**（无 "org.telegram.messenger." 前缀）。
+        // 这条断言锁住两件事：
+        //   ① versionCode 73711 不再落到「映射档越界 → 纯自愈」分支（那会让首帧无符号）；
+        //   ② 该档的映射名确实是默认包短名（不是带包名的旧形态）。
+        //
+        // 注：测试环境里没有 e47/gyb 这些真实混淆类，所以只能验「档位命中」这个决策，
+        //     类是否可加载由 HostLocateTest 用真实 APK 端到端验证。
+        HostSymbols.install(blocked, "org.telegram.messenger", 73711L);
+        check("13.4: 映射档命中（不走纯自愈分支）",
+                HostSymbols.mapLabel().contains("版本映射"));
+        check("13.4: 档位标签不再是「自愈」",
+                !HostSymbols.mapLabel().contains("运行时自愈"));
+
         // ── 7) 关键符号缺失 ──
         HostSymbols.__testInstall(blocked, "org.telegram.messenger", 72809L, new String[][]{
                 {"org.telegram.messenger.NotificationCenter", "org.telegram.messenger.os"}});

@@ -165,6 +165,19 @@ if [ "${TGAS_SKIP_ORPHAN:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/check-orphan-prefi
     echo "FATAL: 孤儿键前缀序被破坏（临时跳过：TGAS_SKIP_ORPHAN=1）" >&2; exit 1; }
 fi
 
+# ── 账号数口径一致性门禁（2026-12-01，用户反复报「数据显示错乱」驱动）──
+# 事故：宿主 getActivatedAccountsCount() 虚报（真机见过 22，实际 2 个账号），
+#   而界面有几处直接拿它当「账号数」显示 → 同一页上下自相矛盾
+#   （上面写「4 个账号」，下面只列 2 行；或启动日志打「账号22」）。
+# 规则：界面文案必须用 accountSlots()（真实槽位）；activatedAccounts() 只能出现在
+#   内部逻辑与诊断日志（且需与真实槽位并列）。扫描上界必须钳到 ACCOUNT_SCAN_MAX。
+# 跳过：TGAS_SKIP_ACCCOUNT=1
+if [ "${TGAS_SKIP_ACCCOUNT:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/check-account-count.py" ]; then
+  echo "== 账号数口径一致性门禁 =="
+  python3 "$TGAS_SRC/tools/check-account-count.py" "$TGAS_SRC" || {
+    echo "FATAL: 账号数口径不一致（临时跳过：TGAS_SKIP_ACCCOUNT=1）" >&2; exit 1; }
+fi
+
 # ── 「判不出」升级门槛门禁（2026-11-12 P0，事故驱动）──
 # 事故：bot 主动推一条与签到无关的广告 → 判定链判不出 → **无条件**写
 #   markResultCode(R_REPLIED_UNK) → 目标钉成「待确认」：进「需处理」+ 当天不再自动重签。

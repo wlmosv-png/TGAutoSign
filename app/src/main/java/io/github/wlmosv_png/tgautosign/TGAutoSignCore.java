@@ -2768,7 +2768,11 @@ public final class TGAutoSignCore {
             //
             // 现在加一条硬条件：**该槽位在模块 prefs 里真的有数据**才算数。
             // 这既准确又与"目标/统计"三处口径一致。
-            int n = Math.max(activatedAccounts(), 12);
+            // 2026-12-01：扫描上界必须钳住。
+            //   旧写法 Math.max(activatedAccounts(), 12) 在宿主虚报（真机见过 22）时
+            //   会把 0..21 全扫一遍，每个都去 prefs 查键 —— 既慢又给「幽灵槽」留机会。
+            //   上界统一用 SignLogic.ACCOUNT_SCAN_MAX（与值域校验同一个数）。
+            int n = Math.max(Math.min(activatedAccounts(), SignLogic.ACCOUNT_SCAN_MAX), 12);
             java.util.List<Integer> list = new java.util.ArrayList<>();
             for (int i = 0; i < n; i++) {
                 // 2026-11-12 P0：**先按「有目标」收口**。
@@ -2811,9 +2815,22 @@ public final class TGAutoSignCore {
         } catch (Throwable t) {
             noteSwallowed("scanAccountSlots-isValidAccount", t);
         }
-        int n = Math.max(1, activatedAccounts());
-        int[] arr = new int[n];
-        for (int i = 0; i < n; i++) arr[i] = i;
+        // 2026-12-01（最后一道兜底，必须最保守）：
+        //   旧写法直接按 activatedAccounts() 造 0..n-1 —— 宿主虚报 22 就会造出
+        //   22 个「账号」，界面显示一堆空账号、统计全乱（用户原话「越弄账号越多」）。
+        //   现在：① 钳到 ACCOUNT_SCAN_MAX；② 只保留 prefs 里**真有数据**的槽位；
+        //   ③ 一个都没有时退回「当前账号」这一个。
+        int n = Math.min(Math.max(1, activatedAccounts()), SignLogic.ACCOUNT_SCAN_MAX);
+        java.util.List<Integer> keep = new java.util.ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            if (slotHasModuleData(i) || slotHasTargets(i)) keep.add(Integer.valueOf(i));
+        }
+        if (keep.isEmpty()) {
+            int cur = currentAccount();
+            keep.add(Integer.valueOf(SignLogic.plausibleAccountValue(cur) ? cur : 0));
+        }
+        int[] arr = new int[keep.size()];
+        for (int i = 0; i < keep.size(); i++) arr[i] = keep.get(i).intValue();
         return arr;
     }
 
@@ -3823,10 +3840,13 @@ public final class TGAutoSignCore {
                     loadTargetsLocked();
                     // 账号级配置随账号重载（否则切号后仍用上一个账号的 window/timer/...）
                     try { reloadAccountConfig(); } catch (Throwable ignored) {}
+                    // 2026-12-01：两个数分开写清楚，避免「已登录=4」被当成真实账号数。
+                    //   真实槽位（accountSlots）才是本模块认的账号；宿主报的数只作诊断。
                     jlog("账号跟随: acc" + cur + "（" + accountLabel(cur) + "）"
                          + "，当前目标 " + targets.size() + " 个"
                          + "，selectedAccount=" + lastRawAccount
-                         + "，已登录=" + activatedAccounts());
+                         + "，真实槽位=" + accountSlots().length + "个"
+                         + "，宿主报数=" + activatedAccounts());
                 }
                 return;
             }
@@ -10510,7 +10530,11 @@ public final class TGAutoSignCore {
             // 执行：会立即对外发消息，与配置操作分开、单独分组
             sectionHeader(root, act, "▍执行");
             android.widget.GridLayout g1b = new android.widget.GridLayout(act); g1b.setColumnCount(2); root.addView(g1b);
-            addTile(g1b, act, "globe", "签全部账号", Lang.tf("立即发送 · {0} 个账号", activatedAccounts()), "sign_all_accounts");
+            // 2026-12-01：账号数必须与「账号一览」同源（真实槽位），
+            //   否则 13.3/13.4 上 activatedAccounts() 可能虚高（含幽灵槽），
+            //   面板写「4 个账号」而实际只登录 2 个 —— 就是用户报的「数据显示错乱」。
+            addTile(g1b, act, "globe", "签全部账号",
+                    Lang.tf("立即发送 · {0} 个账号", Math.max(1, accountSlots().length)), "sign_all_accounts");
             }
 
             if (all || "data".equals(cat)) {
@@ -10624,7 +10648,8 @@ public final class TGAutoSignCore {
             _sb.append("账号实况: selectedAccount=").append(lastRawAccount)
                .append("  字段=").append(accountManager.lastFieldName())
                .append("  解析=").append(accountLabel(_acc)).append("(acc").append(_acc).append("_)")
-               .append("  已登录=").append(activatedAccounts());
+               .append("  真实槽位=").append(accountSlots().length).append("个")
+               .append("  宿主报数=").append(activatedAccounts());
             for (int i : accountSlots()) {
                 int _c = 0;
                 try {
@@ -12532,7 +12557,10 @@ public final class TGAutoSignCore {
         ScrollView sv = new ScrollView(act);
         LinearLayout box = new LinearLayout(act); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(Theme.dp(act,10), Theme.dp(act,4), Theme.dp(act,10), Theme.dp(act,4));
         addDiagRow(box, act, Lang.tf("宿主包 {0}", safePkg()), true);
-        addDiagRow(box, act, Lang.tf("当前账号：{0}（共登录 {1} 个）", accountLabel(currentAccount()), activatedAccounts()), currentAccount() >= 0);
+        // 2026-12-01：诊断页的「共登录 N 个」必须与下方逐个列出的槽位数一致，
+        //   否则同一页上下自相矛盾（上写 4 个、下面只列 2 行）——用户直接看出错乱。
+        addDiagRow(box, act, Lang.tf("当前账号：{0}（共登录 {1} 个）",
+                accountLabel(currentAccount()), Math.max(1, accountSlots().length)), currentAccount() >= 0);
         // 真实槽位遍历：诊断页要能反映非连续槽位（用户报「账号3无目标」时靠它定位）
         for (int ai : accountSlots()) {
             int cnt = acctTargetCount(ai);
@@ -17776,7 +17804,8 @@ public final class TGAutoSignCore {
         int n = 0;
         try {
             String today = todayStr();
-            int accN = Math.max(1, activatedAccounts());
+            // 2026-12-01：删掉未使用的 accN —— 它按 activatedAccounts() 算，
+            //   宿主虚报时会误导排障（以为真的遍历了那么多账号）。实际遍历走键名，不需要它。
             SharedPreferences.Editor e = prefs.edit();
             // 2026-10-13 性能：原实现在循环条件里调 prefs.getAll()，且在循环体内
             //   对每个命中键**再次** prefs.getAll() —— 等于 N 次全表复制（SharedPreferences
@@ -20822,7 +20851,10 @@ public final class TGAutoSignCore {
                     + " 按钮学习=" + (AUTO_LEARN ? "开" : "关") + " 网络学习=" + (AUTO_LEARN_NET ? "开" : "关"));
             });
             box.addView(ok);
-            if (activatedAccounts() > 1) {
+            // 2026-12-01：同上，用真实槽位数判断「是否多账号」。
+            //   旧写法在 13.3/13.4 上可能因幽灵槽恒为 true，给单账号用户也弹出
+            //   「应用到全部账号」按钮，而点下去只改自己 —— 行为与文案都对不上。
+            if (accountSlots().length > 1) {
                 Button applyAll = mkBtn(act);
                 withIconText(act, applyAll, "globe", "把本账号配置应用到全部账号");
                 applyAll.setOnClickListener(new View.OnClickListener(){ @Override public void onClick(View v){
@@ -20833,7 +20865,8 @@ public final class TGAutoSignCore {
                 box.addView(applyAll, aplp);
                 TextView apTip = new TextView(act);
                 apTip.setTextSize(Theme.TS_CAPTION); apTip.setTextColor(Theme.txtMuted(act)); apTip.setTypeface(Theme.text());
-                apTip.setText(Lang.tf("当前共 {0} 个账号。默认只改本账号（{1}…），点上面按钮才会同步到其它账号。", activatedAccounts(), accountLabel(0)));
+                apTip.setText(Lang.tf("当前共 {0} 个账号。默认只改本账号（{1}…），点上面按钮才会同步到其它账号。",
+                        Math.max(1, accountSlots().length), accountLabel(0)));
                 apTip.setPadding(dp(4), dp(4), dp(4), dp(2));
                 box.addView(apTip);
             }

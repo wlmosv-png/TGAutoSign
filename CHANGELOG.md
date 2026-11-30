@@ -71,8 +71,35 @@
   `org.telegram.messenger|73700`，由修好的自愈在真实 13.4.0 APK 上跑出 9/9 后写入，
   命中即走快路径，免扫描。
 
+### 修复 · Fixed（账号数口径统一，2026-12-01 审计）
+
+- **同一页面上下账号数自相矛盾**
+  *Account counts contradicted each other on the same screen.*
+  模块有两个「账号数」概念：`accountSlots()`（真实槽位，权威）与
+  `activatedAccounts()`（宿主报数，可能虚高）。界面有 4 处直接拿后者显示：
+  主页「签全部账号」副标题、设置页「应用到全部账号」按钮与提示、诊断页「共登录 N 个」。
+  宿主虚报时（真机见过 22，实际 2 个）就会出现「上面写 4 个账号、下面只列 2 行」。
+  现全部改为 `accountSlots().length`，与「账号一览」同源。
+
+- **槽位扫描兜底会按宿主报数造出幽灵账号**
+  *Slot-scan fallback fabricated ghost accounts from the host's inflated count.*
+  `scanAccountSlots()` 的最后一道兜底原本按 `activatedAccounts()` 造 `0..n-1`，
+  宿主报 22 就造 22 个「账号」——这正是用户说的「越弄账号越多」。
+  现在：① 上界钳到 `ACCOUNT_SCAN_MAX`；② 只保留 prefs 里真有数据的槽位；
+  ③ 一个都没有时退回当前账号。
+
+- **日志里「已登录=N」被误读成真实账号数**
+  *"N signed in" in logs was mistaken for the real account count.*
+  启动跟随行与账号实况行现在把两个数分开写：
+  `真实槽位=N个  宿主报数=M`，排障时一眼能分辨谁在虚报。
+
 ### 测试 · Tests
 
+- 新增门禁 `tools/check-account-count.py`（已挂进 `build.sh`）：
+  R1 界面文案不得直接用 `activatedAccounts()`（诊断日志需与真实槽位并列）；
+  R2 `scanAccountSlots` 的扫描上界必须钳制。
+  变异验证：把两处改回旧写法 → 门禁精确报出两行 FATAL。
+- `HostSymbolsTest` 新增 13.4 档命中断言（78 条全过）。
 - 新增 `HostCandidatesTest`（21 条断言）：锁住「默认包业务类必须进候选池」、
   「`org.telegram.messenger.*` 业务类不能漏」、「框架/第三方/网络层/UI 层必须排除」三条不变量。
   已挂进 `build.sh` 的宿主自愈门禁。
