@@ -26,6 +26,7 @@ public final class HostCandidatesTest {
     public static void main(String[] args) {
         defaultPackageAccepted();
         legacyPackageAccepted();
+        defaultPackageAcceptedByCollect();
         foreignRejected();
         System.out.println("----------------------------------------");
         System.out.println("通过 " + pass + " / 失败 " + fail);
@@ -56,6 +57,38 @@ public final class HostCandidatesTest {
         //   **不**进候选池 —— 简单名 18 字符 > NAME_MAX。
         //   它走的是 HostSymbols 的「原名直查」快路径（canLoad 成功即返回），
         //   根本不经过 HostLocator，所以这里不做 accept 断言。
+    }
+
+    /**
+     * ③' 候选池**准入逻辑**必须接受默认包（2026-12-01 审计补）。
+     *
+     * <p>为什么单独一条：上面 ① 只测 isForeignNamespace 这个"排除函数"，
+     * 而真正的准入在 HostLocator.collect 里（排除 + 短名 + 无 $）。
+     * 若有人把 collect 的准入改回 {@code c.startsWith("org.telegram.messenger.")}，
+     * isForeignNamespace 仍然正确、① 仍然绿，但 13.4 的自愈会全灭。
+     * 所以必须**直接测 collect 的判定**（用公开的准入谓词模拟）。
+     */
+    private static void defaultPackageAcceptedByCollect() {
+        // 直接断言**真实准入谓词**（HostLocator.isCandidateClass），
+        //   而不是只测 isForeignNamespace —— 后者抓不到「准入被改回包前缀」。
+        candidate("e47", true, "默认包 3 字符必须入选");
+        candidate("a", true, "默认包 1 字符必须入选");
+        candidate("gyb", true, "默认包 3 字符必须入选");
+        candidate("org.telegram.messenger.pp", true, "13.3 混淆名必须入选");
+        candidate("org.telegram.messenger.MessagesController", false, "18 字符超上限，不入候选池");
+        candidate("org.telegram.ui.ChatActivity", false, "UI 层必须排除");
+        candidate("org.telegram.tgnet.TLRPC", false, "网络层必须排除");
+        candidate("android.view.View", false, "Android 框架必须排除");
+        candidate("com.example.Outer$Inner", false, "内部类必须排除");
+    }
+
+    /** 断言真实准入谓词的结果。 */
+    private static void candidate(String fqn, boolean expectIn, String why) {
+        boolean got = HostLocator.isCandidateClass(fqn, HostLocator.NAME_MAX);
+        if (got != expectIn) {
+            System.out.println("     expect=" + expectIn + " actual=" + got);
+        }
+        check(got == expectIn, "候选准入：" + fqn + "（" + why + "）");
     }
 
     /** ③ 无关命名空间必须排除。 */

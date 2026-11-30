@@ -26812,17 +26812,30 @@ public final class TGAutoSignCore {
     }
 
     /** MessagesController 取不到时的自愈去抖标记（进程内只重跑一次）。 */
-    private static volatile boolean healTriedForMc = false;
+    // ── 2026-12-01 审计修复（P1-1）：从「全进程只试一次」改为「带窗口的有限重试」──
+    //
+    // 旧实现用一个静态布尔 healTriedForMc 只允许自愈一次：只要第一次没救回来
+    // （比如扫描时 IO 忙、或宿主类加载器尚未就绪），本进程内再也不会尝试，
+    // 用户表现为"签到不动了，得杀进程重开"。
+    //
+    // 现在：最多试 MAX_HEAL_TRIES 次，两次之间至少间隔 HEAL_RETRY_GAP_MS。
+    //   仍保留上限 —— 符号真的不存在时不能无限重扫 22k 类。
+    private static final int MAX_HEAL_TRIES = 5;
+    private static final long HEAL_RETRY_GAP_MS = 30_000L;
+    private static volatile int healTriesForMc = 0;
+    private static volatile long healLastAtMs = 0L;
 
     /**
      * 触发一次宿主符号自愈并重解析。返回 true 表示本次真的重跑过（调用方可以重试）。
      * 失败路径专用：正常路径永远不进这里。
      */
     private static boolean healOnceForMessagesController() {
-        if (healTriedForMc) return false;
+        long now = System.currentTimeMillis();
         synchronized (TGAutoSignCore.class) {
-            if (healTriedForMc) return false;
-            healTriedForMc = true;
+            if (healTriesForMc >= MAX_HEAL_TRIES) return false;
+            if (now - healLastAtMs < HEAL_RETRY_GAP_MS) return false;   // 退避中
+            healTriesForMc++;
+            healLastAtMs = now;
         }
         try {
             HostSymbols.forceAutoHeal();

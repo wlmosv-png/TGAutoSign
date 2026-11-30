@@ -506,6 +506,66 @@ public final class HostSymbols {
     /** 后台扫描是否已在跑（防重复起线程）。 */
     private static volatile boolean sScanRunning = false;
 
+    // ── 2026-12-01 审计新增：失败退避 + 扫描代次 ──
+    /** 连续扫描失败次数（成功后归零）。用于指数退避。 */
+    private static volatile int sAutoFailCount = 0;
+    /** 下一次允许扫描的时间戳（0 = 立即可扫）。 */
+    private static volatile long sAutoNextTryAt = 0L;
+    /**
+     * 扫描代次。每次扫描自增；扫描线程完成后只有「代次仍是当前值」才允许写回结果。
+     * 用途：换 APK 路径 / 超时放弃后，迟到的旧结果不得覆盖新状态（防脏写）。
+     */
+    private static volatile long sScanGeneration = 0L;
+
+    /**
+     * 执行一次结构扫描并把结果写回（2026-12-01 审计新增）。
+     *
+     * <p>拆出来的目的：把「扫描 + 结果校验 + 写回」收在一处，方便加超时/代次/失败回滚，
+     * 也便于单测直接驱动（不依赖 Thread）。
+     *
+     * @param gen 本轮代次；写回前校验仍是当前代次，否则丢弃（防迟到线程脏写）
+     * @return true = 拿到非空结果并已写回；false = 失败或结果为空（调用方据此退避）
+     */
+    private static boolean runScanLocked(long gen) {
+        String[] paths = sApkPaths;
+        if (paths == null || paths.length == 0) return false;
+        io.github.wlmosv_png.tgautosign.host.DexReader dr =
+                io.github.wlmosv_png.tgautosign.host.DexReader.fromApk(paths);
+        if (dr == null) {
+            addLog("宿主符号自愈：DexReader 为空（APK 读不到）");
+            return false;
+        }
+        io.github.wlmosv_png.tgautosign.host.HostLocator.Result r =
+                io.github.wlmosv_png.tgautosign.host.HostLocator.locate(dr);
+        // 代次校验：扫描期间若已换路径/重开新一轮，本轮结果作废
+        if (gen != sScanGeneration) {
+            addLog("宿主符号自愈：扫描结果作废（代次已变）");
+            return false;
+        }
+        int got = (r == null || r.found == null) ? 0 : r.found.size();
+        if (got == 0) {
+            addLog("宿主符号自愈：0 个符号命中，保留原状态");
+            return false;
+        }
+        sAutoFound = r.found;
+        sAutoNotes = r.notes;
+        sAutoMs = r.scanMs;
+        sAutoClasses = dr.classCount();
+        addLog("宿主符号自愈：自动定位 " + got + "/"
+                + io.github.wlmosv_png.tgautosign.host.HostLocator.LEGACY.length
+                + "（" + r.scanMs + "ms，扫描 " + sAutoClasses + " 类）");
+        for (java.util.Map.Entry<String, String> e : r.found.entrySet()) {
+            addLog("  ≈ " + e.getKey() + " → " + simple(e.getValue()));
+        }
+        for (String n : r.notes) addLog("  ! " + n);
+        // 成功 → 清掉「扫描期间写进去的 MISS」，否则 null 会让后续调用继续失败
+        CLASS_CACHE.clear();
+        MEMBER_CACHE.clear();
+        persistAutoFound();
+        sAutoTried = true;                    // 只有成功才算 tried（P0-1）
+        return true;
+    }
+
     /**
      * 触发一次后台自愈扫描（不等待）。
      *
@@ -523,12 +583,27 @@ public final class HostSymbols {
             if (sScanRunning || sAutoFound != null) return;
             sScanRunning = true;
         }
+        final long gen = ++sScanGeneration;
         Thread t = new Thread(new Runnable() {
             @Override public void run() {
+                boolean ok = false;
                 try {
-                    autoLocate("org.telegram.messenger.MessagesController");
-                } catch (Throwable ignored) {
+                    // 直接调 runScanLocked：后台线程不该再走 autoLocate（那会重新判主线程）
+                    ok = runScanLocked(gen);
+                } catch (Throwable e) {
+                    addLog("后台自愈扫描异常：" + e);
                 } finally {
+                    if (!ok) {
+                        // 2026-12-01：失败也退避，避免后台线程反复重扫 22k 类
+                        sAutoFailCount++;
+                        long backoff = Math.min(60_000L, 2_000L * sAutoFailCount);
+                        sAutoNextTryAt = System.currentTimeMillis() + backoff;
+                        addLog("后台自愈失败（第 " + sAutoFailCount + " 次），"
+                                + (backoff / 1000) + "s 后可重试");
+                    } else {
+                        sAutoFailCount = 0;
+                        sAutoNextTryAt = 0L;
+                    }
                     sScanRunning = false;
                 }
             }
@@ -581,6 +656,17 @@ public final class HostSymbols {
         // 读盘统一放到 installInternal 里（sLoader 就绪之后）。
     }
 
+    /** base APK 的字节数（构建指纹；读不到返回 0）。 */
+    private static long apkSizeOf(String[] paths) {
+        if (paths == null || paths.length == 0) return 0L;
+        try {
+            java.io.File f = new java.io.File(paths[0]);
+            return f.isFile() ? f.length() : 0L;
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
     private static String persistKey() {
         return "hostsym_" + sPkg + "_" + sVersionCode;
     }
@@ -600,6 +686,19 @@ public final class HostSymbols {
                 String k = line.substring(0, eq).trim();
                 String v = line.substring(eq + 1).trim();
                 if (k.length() > 0 && v.length() > 0) m.put(k, v);
+            }
+            if (m.isEmpty()) return;
+            // 2026-12-01：校验构建指纹。不匹配 = 换过包（换渠道/重装），缓存不可信。
+            String fp = m.remove("__apkSize");
+            long cur = apkSizeOf(sApkPaths);
+            if (fp != null && cur > 0) {
+                long saved;
+                try { saved = Long.parseLong(fp); } catch (Throwable t) { saved = -1L; }
+                if (saved > 0 && saved != cur) {
+                    addLog("宿主符号：落盘缓存来自不同的包（size " + saved
+                            + " ≠ " + cur + "），丢弃并重新扫描");
+                    return;
+                }
             }
             if (m.isEmpty()) return;
             // 落盘的结果必须仍然可加载，否则视为脏数据丢弃（宿主可能被降级/换包）
@@ -624,6 +723,12 @@ public final class HostSymbols {
         if (sp == null || m == null || m.isEmpty()) return;
         try {
             StringBuilder sb = new StringBuilder();
+            // 2026-12-01 审计修复（P1-3）：首行写构建指纹。
+            //   事故模型：同包名 + 同 versionCode 但不同渠道（Play / 官网）混淆名不同，
+            //   旧缓存 key 只看 pkg+versionCode → 会命中错误数据，且弱契约（父类 Object）
+            //   对任何顶层类都成立，canLoad 也拦不住。
+            //   指纹用 base APK 的字节数：便宜（一次 stat）、对换包极其敏感。
+            sb.append("__apkSize=").append(apkSizeOf(sApkPaths)).append('\n');
             for (java.util.Map.Entry<String, String> e : m.entrySet()) {
                 if (e.getKey() == null || e.getValue() == null) continue;
                 if (sb.length() > 0) sb.append('\n');
@@ -649,6 +754,11 @@ public final class HostSymbols {
             sAutoTried = false;
             sAutoFound = null;
             sAutoNotes = null;
+            // 2026-12-01：换路径 = 全新一轮，代次自增让在跑的旧扫描结果作废；
+            //   同时清失败计数与退避窗口（新 APK 值得立即试一次）。
+            sScanGeneration++;
+            sAutoFailCount = 0;
+            sAutoNextTryAt = 0L;
         }
     }
 
@@ -678,41 +788,73 @@ public final class HostSymbols {
             kickBackgroundScan();
             return null;
         }
+        // 2026-12-01 审计修复（P0-1 / P0-2）：
+        //   旧实现在扫描**之前**把 sAutoTried 置 true，失败时只写日志不回滚 ——
+        //   一次扫描失败（IO 忙 / dex 异常 / 超时）就让本进程内所有符号永久不可用，
+        //   用户只能杀进程重开。这正是"宿主更新后必须重启好几次才行"的成因。
+        //   现在：
+        //     · 只有**拿到非空结果**才算 tried（失败可重试）
+        //     · 连续失败做指数退避，避免失败后每条调用都重扫 22k 类
+        //     · 扫描带代次号，超时/换路径后旧线程的结果一律丢弃（防脏写）
+        //     · 超时后放弃本轮，**不写缓存**（绝不用半成品覆盖好缓存）
+        long nowMs = System.currentTimeMillis();
+        if (nowMs < sAutoNextTryAt) return null;          // 退避窗口内不重试
         if (!sAutoTried) {
             synchronized (HostSymbols.class) {
                 if (!sAutoTried) {
-                    sAutoTried = true;
+                    final long gen = ++sScanGeneration;    // 本轮代次
+                    boolean ok = false;
                     try {
-                        io.github.wlmosv_png.tgautosign.host.DexReader dr =
-                                io.github.wlmosv_png.tgautosign.host.DexReader.fromApk(sApkPaths);
-                        io.github.wlmosv_png.tgautosign.host.HostLocator.Result r =
-                                io.github.wlmosv_png.tgautosign.host.HostLocator.locate(dr);
-                        sAutoFound = r.found;
-                        sAutoNotes = r.notes;
-                        sAutoMs = r.scanMs;
-                        sAutoClasses = dr == null ? 0 : dr.classCount();
-                        addLog("宿主符号自愈：自动定位 " + r.found.size() + "/"
-                                + io.github.wlmosv_png.tgautosign.host.HostLocator.LEGACY.length
-                                + "（" + r.scanMs + "ms，扫描 " + sAutoClasses + " 类）");
-                        for (java.util.Map.Entry<String, String> e : r.found.entrySet()) {
-                            addLog("  ≈ " + e.getKey() + " → " + simple(e.getValue()));
-                        }
-                        for (String n : r.notes) addLog("  ! " + n);
-                        // 自愈成功 → 必须清掉「扫描期间写进去的 MISS」，
-                        // 否则缓存里的 null 会让后续所有调用继续失败。
-                        if (sAutoFound != null && !sAutoFound.isEmpty()) {
-                            CLASS_CACHE.clear();
-                            MEMBER_CACHE.clear();
-                            persistAutoFound();          // 落盘：下次启动免扫描
-                        }
+                        ok = runScanLocked(gen);
                     } catch (Throwable t) {
-                        addLog("宿主符号自愈失败：" + t);
+                        addLog("宿主符号自愈异常：" + t);
+                    }
+                    if (!ok) {
+                        // 失败 → 允许重试，但要退避
+                        sAutoFailCount++;
+                        long backoff = Math.min(60_000L, 2_000L * sAutoFailCount);
+                        sAutoNextTryAt = System.currentTimeMillis() + backoff;
+                        addLog("宿主符号自愈失败（第 " + sAutoFailCount
+                                + " 次），" + (backoff / 1000) + "s 后重试");
+                    } else {
+                        sAutoFailCount = 0;
+                        sAutoNextTryAt = 0L;
                     }
                 }
             }
         }
         java.util.Map<String, String> f = sAutoFound;
         return f == null ? null : f.get(simple(legacy));
+    }
+
+    // ── 2026-12-01 审计新增：只读诊断接口（供门禁/面板判断自愈健康度）──
+
+    /** 连续扫描失败次数（成功后归零）。 */
+    public static int autoFailCount() { return sAutoFailCount; }
+
+    /** 下一次允许扫描的时间戳（0 = 立即可扫）。 */
+    public static long autoNextTryAt() { return sAutoNextTryAt; }
+
+    /** 是否已有可用符号结果（内存或磁盘恢复）。 */
+    public static boolean autoReady() { return sAutoFound != null && !sAutoFound.isEmpty(); }
+
+    /**
+     * 自愈是否已被标记为"试过"（只有**成功**才允许为 true）。
+     *
+     * <p>这是 P0-1 的核心不变量：失败时若它为 true，本进程内就永远不会再扫描，
+     * 用户只能杀进程重开。门禁直接断言它，比间接观察失败计数更可靠。
+     */
+    public static boolean autoTried() { return sAutoTried; }
+
+    /**
+     * 自愈健康度一句话（面板与门禁用）。
+     * 语义：ready = 有结果；fails = 连续失败次数；retryIn = 距下次可试的秒数。
+     */
+    public static String autoHealth() {
+        long wait = sAutoNextTryAt - System.currentTimeMillis();
+        return (autoReady() ? "ready" : "not-ready")
+                + " fails=" + sAutoFailCount
+                + " retryIn=" + (wait > 0 ? (wait / 1000 + "s") : "now");
     }
 
     /** 自愈结果摘要（面板显示用）；未触发过返回 null。 */

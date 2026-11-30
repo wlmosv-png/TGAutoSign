@@ -268,17 +268,47 @@ public final class HostLocator {
      * 收窄仍靠「短名」这一条 —— R8 的混淆名一律短，两万类里绝大多数是第三方库的长名。
      */
     private static Set<String> shortTopLevelClasses(DexReader r) {
-        Set<String> out = new LinkedHashSet<>();
-        for (String c : r.classes()) {
-            if (c == null) continue;
-            // ① 排除确定无关的命名空间（保留 org.telegram.* 与默认包）
-            if (isForeignNamespace(c)) continue;
-            String s = c.lastIndexOf('.') < 0 ? c : c.substring(c.lastIndexOf('.') + 1);
-            if (s.indexOf('$') >= 0) continue;                  // 内部类
-            if (s.length() > NAME_MAX) continue;                // 长名 = 非混淆产物
-            out.add(c);
+        Set<String> out = collect(r, NAME_MAX);
+        // 2026-12-01 审计（P2-1）：自适应放宽。
+        //   混淆名长度不是恒定的（13.2/13.3 是 2~3 字符，13.4 出现 3~4 字符）。
+        //   若未来某版把短名整体推到 7~8 字符，固定 NAME_MAX=6 会让候选池塌到个位数
+        //   → 结构指纹全部"多候选/无候选"→ 自愈失效。候选过少时按 8 再收一次。
+        if (out.size() < MIN_CANDIDATES) {
+            Set<String> wider = collect(r, NAME_MAX_WIDE);
+            if (wider.size() > out.size()) return wider;
         }
         return out;
+    }
+
+    /** 候选池低于这个数就认为「短名阈值把小类名挡掉了」，需要放宽。 */
+    private static final int MIN_CANDIDATES = 500;
+    /** 放宽后的短名上限。 */
+    private static final int NAME_MAX_WIDE = 8;
+
+    private static Set<String> collect(DexReader r, int maxName) {
+        Set<String> out = new LinkedHashSet<>();
+        for (String c : r.classes()) {
+            if (isCandidateClass(c, maxName)) out.add(c);
+        }
+        return out;
+    }
+
+    /**
+     * 单个类是否进入候选池（2026-12-01 审计抽出）。
+     *
+     * <p>抽出来的原因：准入逻辑原来内联在 {@link #collect} 里，
+     * 单测只能间接测 {@code isForeignNamespace}，抓不到
+     * 「有人把准入改回包前缀判断」这种变异 —— 而那正是 13.4 全灭的成因。
+     * 现在谓词公开，门禁可以直接断言「默认包类必须入选」。
+     */
+    public static boolean isCandidateClass(String c, int maxName) {
+        if (c == null) return false;
+        // ① 排除确定无关的命名空间（保留 org.telegram.* 与默认包）
+        if (isForeignNamespace(c)) return false;
+        String s = c.lastIndexOf('.') < 0 ? c : c.substring(c.lastIndexOf('.') + 1);
+        if (s.indexOf('$') >= 0) return false;                  // 内部类
+        if (s.length() > maxName) return false;                 // 长名 = 非混淆产物
+        return true;
     }
 
     /** 混淆短名的最大长度。R8 实测 2~4（wp\/e47\/gyb\/tb0），给到 6 留余量。 */

@@ -346,10 +346,22 @@ if [ "${TGAS_SKIP_SYMBOLTEST:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/tests/HostSymb
         "$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign/HostSymbols.java" \
         "$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign/host/DexReader.java" \
         "$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign/host/HostLocator.java" \
-        "$TGAS_SRC/tools/tests/HostSymbolsTest.java" 2>&1; then
+        "$TGAS_SRC/tools/tests/HostSymbolsTest.java" \
+        "$TGAS_SRC/tools/tests/HostHealStateTest.java" \
+        "$TGAS_SRC/tools/tests/HostCacheTrustTest.java" 2>&1; then
     if ! java -cp "$_scls" io.github.wlmosv_png.tgautosign.HostSymbolsTest; then
       rm -rf "$_scls"
       echo "FATAL: 宿主符号层单测失败（临时跳过：TGAS_SKIP_SYMBOLTEST=1）" >&2; exit 1
+    fi
+    # 自愈状态机（2026-12-01 审计 P0-1/P0-2）：失败必须可重试、退避必须生效
+    if ! java -cp "$_scls" io.github.wlmosv_png.tgautosign.HostHealStateTest; then
+      rm -rf "$_scls"
+      echo "FATAL: 自愈状态机回归失败（临时跳过：TGAS_SKIP_SYMBOLTEST=1）" >&2; exit 1
+    fi
+    # 缓存可信度（2026-12-01 审计 P1-3）：指纹不匹配必须丢弃
+    if ! java -cp "$_scls" io.github.wlmosv_png.tgautosign.HostCacheTrustTest; then
+      rm -rf "$_scls"
+      echo "FATAL: 自愈缓存可信度回归失败（临时跳过：TGAS_SKIP_SYMBOLTEST=1）" >&2; exit 1
     fi
   else
     rm -rf "$_scls"
@@ -372,13 +384,21 @@ if [ "${TGAS_SKIP_HOSTLOCATETEST:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/tests/Host
         "$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign/host/DexReader.java" \
         "$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign/host/HostLocator.java" \
         "$TGAS_SRC/tools/tests/HostLocateTest.java" \
-        "$TGAS_SRC/tools/tests/HostCandidatesTest.java" 2>&1; then
+        "$TGAS_SRC/tools/tests/HostCandidatesTest.java" \
+        "$TGAS_SRC/tools/tests/HostDegradationTest.java" 2>&1; then
     # 候选池筛选的纯逻辑回归（2026-12-01，13.4 默认包事故）
     if ! java -cp "$_hcls" io.github.wlmosv_png.tgautosign.HostCandidatesTest; then
       rm -rf "$_hcls"
       echo "FATAL: 宿主候选池筛选回归失败（临时跳过：TGAS_SKIP_HOSTLOCATETEST=1）" >&2
       exit 1
     fi
+    # 模拟宿主退化（2026-12-01 审计）：坏 APK / 无 dex / 截断 / 空 dex 必须安全降级
+    if ! java -cp "$_hcls" io.github.wlmosv_png.tgautosign.HostDegradationTest; then
+      rm -rf "$_hcls"
+      echo "FATAL: 宿主退化场景未安全降级（临时跳过：TGAS_SKIP_HOSTLOCATETEST=1）" >&2
+      exit 1
+    fi
+
     _hapk="${TGAS_HOST_APK:-}"
     if [ -z "$_hapk" ] && [ -f "$TGAS_BUILD_ROOT/fixtures/host-test.apk" ]; then
       _hapk="$TGAS_BUILD_ROOT/fixtures/host-test.apk"

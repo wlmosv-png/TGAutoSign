@@ -85,5 +85,10 @@ if fatal:
     print("      或加入 check-tests-wired.py 的 EXEMPT 并写明理由。")
     sys.exit(1)
 
-print("✓ 测试接线门禁通过（%d 个测试文件全部被编译并运行）" % (len(files) - len(EXEMPT)))
+# 2026-12-01 审计修正：原来用 len(files) - len(EXEMPT)，
+#   但 EXEMPT 里可能有不存在的条目（如 .bak 备份已被删），导致报数比实际少 1，
+#   长期下来"23 个文件报成 22 个"这种偏差会让人误判覆盖范围。
+#   改为实际统计"被检查且通过"的条数。
+_checked = [f for f in files if f not in EXEMPT]
+print("✓ 测试接线门禁通过（%d 个测试文件全部被编译并运行）" % len(_checked))
 sys.exit(0)
