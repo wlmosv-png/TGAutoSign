@@ -127,12 +127,50 @@ public final class DexReader {
 
     /** 从 APK 路径读取（可传多个：base + split）。失败返回 null。 */
     public static DexReader fromApk(String... apkPaths) {
+        return fromApk(0L, apkPaths);
+    }
+
+    /**
+     * 带硬超时的解析（2026-12-01 审计复核修复，阻塞 3）。
+     *
+     * <p><b>为什么需要</b>：解析 22k 类 + 读几十 MB dex 在异常情况下可能长时间不返回
+     * （坏 zip、IO 卡死、巨量 dex）。旧实现没有任何 deadline，后台线程一旦卡住就永远占着，
+     * 而 {@code sScanRunning} 一直是 true → 后续所有自愈请求都被挡回，等同"模块永久失能"。
+     *
+     * <p>做法：只在**循环边界**检查 deadline（读每个 dex 前、每 N 个类定义后），
+     * 开销可忽略；超时即放弃本轮，返回已解析的部分（调用方按"结果不完整"处理）。
+     *
+     * @param deadlineMs 绝对时间戳（{@code System.currentTimeMillis()} 基准）；
+     *                   {@code <= 0} 表示不限时
+     */
+    public static DexReader fromApk(long deadlineMs, String... apkPaths) {
         DexReader r = new DexReader();
+        r.deadline = deadlineMs;
         for (String p : apkPaths) {
             if (p == null || p.isEmpty()) continue;
+            if (r.timedOut()) break;
             r.readApk(p);
         }
+        if (r.timedOut) {
+            // 超时：结果不可信（可能是半份），明确返回 null 让调用方按失败处理
+            return null;
+        }
         return r.classDefs.isEmpty() ? null : r;
+    }
+
+    /** 绝对 deadline（0 = 不限时）。 */
+    private long deadline = 0L;
+    /** 是否已超时（置位后不再继续解析）。 */
+    private volatile boolean timedOut = false;
+
+    /** 是否已过 deadline。 */
+    private boolean timedOut() {
+        if (timedOut) return true;
+        if (deadline > 0L && System.currentTimeMillis() > deadline) {
+            timedOut = true;
+            return true;
+        }
+        return false;
     }
 
     private void readApk(String path) {
@@ -147,6 +185,7 @@ public final class DexReader {
             }
             Collections.sort(names);
             for (String n : names) {
+                if (timedOut()) break;                 // 2026-12-01：循环边界检查 deadline
                 byte[] data = readEntry(zf, n);
                 if (data == null) continue;
                 readDex(data);

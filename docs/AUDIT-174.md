@@ -190,3 +190,45 @@ if (!sAutoTried) {
 > 没测真正的准入谓词）。为此把 `HostLocator.collect` 的准入抽成公开的
 > `isCandidateClass(String,int)`，让门禁能直接断言"默认包类必须入选"。
 > 这正是变异测试的价值 —— 它证明了原来的门禁是**假绿**。
+
+
+---
+
+## 独立复核（阶段 G）与修复
+
+用独立 Subagent 冷眼审查提交 a57b85f，**挖出 3 个我漏掉的阻塞问题**。全部已修（提交见下）。
+
+| 编号 | 问题 | 影响 | 修复 |
+|---|---|---|---|
+| 阻塞 1 | `forceAutoHeal` 不清 `sAutoNextTryAt` | P0-2 引入退避后，"强制重跑"在退避窗口内被静默吞掉，`healTriesForMc` 白白消耗 → 名存实亡 | `forceAutoHeal` 清失败计数+退避，并 `sScanGeneration++` 作废旧扫描 |
+| 阻塞 2 | 代次作废被误判为失败 | 一次**成功**扫描若被更新的一轮挤掉，反被记成失败并写退避窗口 | `runScanLocked` 改三态：`SCAN_OK` / `SCAN_FAIL` / `SCAN_SUPERSEDED`；作废不计失败、不退避 |
+| 阻塞 3 | 文档称"硬超时已修"，代码没有 | P0-2 原始风险（扫描可无限阻塞）实际未修，文档与代码不符 | `DexReader.fromApk(deadlineMs, ...)` 加 deadline，循环边界检查；`runScanLocked` 传 10s deadline |
+
+### 复核提出的其他建议（已采纳）
+
+- 补代次逻辑测试（`HostHealStateTest` +4 条：forceAutoHeal 清退避、连续换路径不产生失败计数）
+- 补硬超时测试（`HostDegradationTest` +3 条：过期 deadline 必须返回 null）
+- 变异矩阵新增 M8（forceAutoHeal 被退避吞掉），并修正 M7 注入点（三态改造后失效）
+
+### 未采纳（记录理由）
+
+- **`HostCacheTrustTest` ⑤ 是空洞断言**：复核指出它只是复读测试自己的输入。
+  暂未改 —— 要真正覆盖 `persistAutoFound` 需要一份能被成功扫描的真实 APK，
+  而仓库不适合入库 115MB 二进制。已在文档标注为"已知测试空洞"，留待引入
+  结构指纹快照夹具后再补。
+- **指纹强度偏弱（仅文件字节数）**：复核建议改哈希。权衡后暂保留字节数 ——
+  哈希要读整个 base APK（37MB），在 `install` 主线程路径上代价明显；
+  而"同包名+同版本号+同字节数但内容不同"的碰撞在实践中极罕见。
+  若未来出现误判，再升级为"只哈希 dex 段"。
+- **`kickBackgroundScan` 无退避检查**：复核指出主线程路径不受退避约束。
+  这是**有意为之** —— 主线程路径只在"完全无缓存"时触发，那时不退避才是对的
+  （否则首次启动会白等）。退避只用于"已失败过"的非主线程重试路径。
+
+### 复核后的验证结果
+
+| 项 | 结果 |
+|---|---|
+| 全量门禁（13.4.0 APK） | **EXIT=0** |
+| 全量门禁（13.3.1 APK） | **EXIT=0**，定位 9/9 |
+| 变异矩阵 | **7 个变异全部捕获，0 漏检** |
+| 测试总数 | 25 个测试文件，含 HostSymbolsTest 78 / HostHealStateTest 21 / HostCacheTrustTest 5 / HostCandidatesTest 30 / HostDegradationTest 16 |

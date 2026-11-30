@@ -108,6 +108,27 @@ public final class HostHealStateTest {
         check("坏路径：拿不到 MessagesController", HostSymbols.mapClass(MC) == null);
         check("坏路径：autoReady 仍 false", !HostSymbols.autoReady());
 
+        // ── ⑥' forceAutoHeal 必须清退避（2026-12-01 审计复核，阻塞 1 回归）──
+        //
+        //   事故模型：P0-2 引入退避后，若 forceAutoHeal 不清 sAutoNextTryAt，
+        //   随后的 autoLocate 会在"退避窗口内"直接返回 null ——
+        //   "强制重跑"被静默吞掉，而重试次数照样被消耗（名存实亡）。
+        HostSymbols.provideApkPaths("/nonexistent/tgas-heal-block1.apk");
+        runOnWorker(() -> HostSymbols.mapClass(MC));       // 制造一次失败 → 进入退避
+        check("制造失败后：退避窗口 > 0", HostSymbols.autoNextTryAt() > 0L);
+        HostSymbols.forceAutoHeal();
+        eq("forceAutoHeal 后：退避窗口清零", 0L, HostSymbols.autoNextTryAt());
+        eq("forceAutoHeal 后：失败计数清零", 0, HostSymbols.autoFailCount());
+
+        // ── ⑥'' 代次作废不得计入失败（复核阻塞 2 回归）──
+        //   判据：provideApkPaths 会 ++sScanGeneration（作废旧扫描）。
+        //   作废本身不该让 autoFailCount 增长 —— 这一点通过「连续多次 provideApkPaths
+        //   不触发扫描失败」间接保证；扫描失败计数只在真正 FAIL 时增长。
+        int c0 = HostSymbols.autoFailCount();
+        HostSymbols.provideApkPaths("/nonexistent/tgas-heal-gen1.apk");
+        HostSymbols.provideApkPaths("/nonexistent/tgas-heal-gen2.apk");
+        eq("连续换路径（代次自增）不产生失败计数", c0, HostSymbols.autoFailCount());
+
         // ── ⑦ 健康度字符串格式可解析（面板/门禁依赖） ──
         String h = HostSymbols.autoHealth();
         check("autoHealth 含 ready 标记", h.contains("ready"));

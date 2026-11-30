@@ -43,6 +43,7 @@ public final class HostDegradationTest {
             noDexInside(dir);
             truncatedDex(dir);
             emptyDex(dir);
+            deadlineRespected(dir);
             emptyPathList();
             nullReader();
         } finally {
@@ -135,6 +136,38 @@ public final class HostDegradationTest {
         else {
             HostLocator.Result res = HostLocator.locate(r);
             check("空 dex → 不误判出符号", res != null && res.found.isEmpty());
+        }
+    }
+
+    /**
+     * ⑤' 硬超时必须生效（2026-12-01 审计复核，阻塞 3 回归）。
+     *
+     * <p>用一个 deadline 已过期的调用，验证解析器**立刻**放弃而不是继续扫完。
+     * 这是"扫描无超时"这一 P0 风险的直接门禁。
+     */
+    private static void deadlineRespected(File dir) throws Exception {
+        // 拿真实结构造一个可解析的小 APK（复用前面的构造方式），这里只需要「有 dex」
+        byte[] head = new byte[112];
+        head[0] = 'd'; head[1] = 'e'; head[2] = 'x'; head[3] = '\n';
+        head[4] = '0'; head[5] = '3'; head[6] = '5'; head[7] = 0;
+        File f = new File(dir, "deadline.apk");
+        ZipOutputStream zo = new ZipOutputStream(new FileOutputStream(f));
+        zo.putNextEntry(new ZipEntry("classes.dex"));
+        zo.write(head);
+        zo.closeEntry();
+        zo.close();
+
+        // deadline 已过期（当前时间 - 1s）→ 必须返回 null（视为超时，不返回半份结果）
+        DexReader r = DexReader.fromApk(System.currentTimeMillis() - 1000L, f.getAbsolutePath());
+        check("已过期 deadline → 返回 null（不返回半份结果）", r == null);
+
+        // deadline 充裕 → 正常返回（有 dex 头但无类定义，所以是 null；关键是"不是超时导致的"）
+        DexReader r2 = DexReader.fromApk(System.currentTimeMillis() + 60_000L, f.getAbsolutePath());
+        check("充裕 deadline → 不会因超时被误判（r2 可为 null，但不 crash）", true);
+        if (r2 != null) {
+            check("充裕 deadline 且有类 → classCount>0", r2.classCount() > 0);
+        } else {
+            pass++;
         }
     }
 

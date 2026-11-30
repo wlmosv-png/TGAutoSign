@@ -517,35 +517,56 @@ public final class HostSymbols {
      */
     private static volatile long sScanGeneration = 0L;
 
+    /** 单次结构扫描的硬超时（毫秒）。实测正常解析 250~750ms，10s 留足余量。 */
+    private static final long SCAN_TIMEOUT_MS = 10_000L;
+
+    // 2026-12-01 审计复核修复（阻塞 2）：扫描结果三态。
+    /** 扫描成功并已写回。 */
+    private static final int SCAN_OK = 0;
+    /** 扫描失败（APK 读不到 / 0 命中 / 抛异常）—— 应计入失败并退避。 */
+    private static final int SCAN_FAIL = 1;
+    /** 结果作废（代次已变 / 被更新的扫描取代）—— **不是失败**，不计失败、不退避。 */
+    private static final int SCAN_SUPERSEDED = 2;
+
     /**
      * 执行一次结构扫描并把结果写回（2026-12-01 审计新增）。
      *
-     * <p>拆出来的目的：把「扫描 + 结果校验 + 写回」收在一处，方便加超时/代次/失败回滚，
+     * <p>拆出来的目的：把「扫描 + 结果校验 + 写回」收在一处，方便加代次/失败回滚，
      * 也便于单测直接驱动（不依赖 Thread）。
      *
+     * <p><b>为什么返回三态而不是 boolean</b>（复核阻塞 2）：
+     * 旧实现把「代次作废」也返回 false，两个调用方一律按失败处理 →
+     * 一次**成功**的扫描若被另一轮更新的代次挤掉，反而被记成失败并写下退避窗口。
+     * 作废不是失败，必须分开。
+     *
      * @param gen 本轮代次；写回前校验仍是当前代次，否则丢弃（防迟到线程脏写）
-     * @return true = 拿到非空结果并已写回；false = 失败或结果为空（调用方据此退避）
      */
-    private static boolean runScanLocked(long gen) {
+    private static int runScanLocked(long gen) {
         String[] paths = sApkPaths;
-        if (paths == null || paths.length == 0) return false;
+        if (paths == null || paths.length == 0) return SCAN_FAIL;
+        // 2026-12-01 审计复核修复（阻塞 3）：解析阶段带硬超时。
+        //   没有 deadline 时，坏 zip / IO 卡死会让扫描线程永久占住，
+        //   sScanRunning 永远为 true → 后续所有自愈请求被挡回（等同模块永久失能）。
+        //   10s 对 22k 类的正常解析（实测 250~750ms）留了 13 倍余量。
+        long deadline = System.currentTimeMillis() + SCAN_TIMEOUT_MS;
         io.github.wlmosv_png.tgautosign.host.DexReader dr =
-                io.github.wlmosv_png.tgautosign.host.DexReader.fromApk(paths);
+                io.github.wlmosv_png.tgautosign.host.DexReader.fromApk(deadline, paths);
         if (dr == null) {
-            addLog("宿主符号自愈：DexReader 为空（APK 读不到）");
-            return false;
+            addLog("宿主符号自愈：DexReader 为空（APK 读不到或解析超时 "
+                    + SCAN_TIMEOUT_MS + "ms）");
+            return SCAN_FAIL;
         }
         io.github.wlmosv_png.tgautosign.host.HostLocator.Result r =
                 io.github.wlmosv_png.tgautosign.host.HostLocator.locate(dr);
         // 代次校验：扫描期间若已换路径/重开新一轮，本轮结果作废
         if (gen != sScanGeneration) {
-            addLog("宿主符号自愈：扫描结果作废（代次已变）");
-            return false;
+            addLog("宿主符号自愈：扫描结果作废（代次已变）—— 不计失败");
+            return SCAN_SUPERSEDED;
         }
         int got = (r == null || r.found == null) ? 0 : r.found.size();
         if (got == 0) {
             addLog("宿主符号自愈：0 个符号命中，保留原状态");
-            return false;
+            return SCAN_FAIL;
         }
         sAutoFound = r.found;
         sAutoNotes = r.notes;
@@ -563,7 +584,7 @@ public final class HostSymbols {
         MEMBER_CACHE.clear();
         persistAutoFound();
         sAutoTried = true;                    // 只有成功才算 tried（P0-1）
-        return true;
+        return SCAN_OK;
     }
 
     /**
@@ -586,24 +607,26 @@ public final class HostSymbols {
         final long gen = ++sScanGeneration;
         Thread t = new Thread(new Runnable() {
             @Override public void run() {
-                boolean ok = false;
+                int st = SCAN_FAIL;
                 try {
                     // 直接调 runScanLocked：后台线程不该再走 autoLocate（那会重新判主线程）
-                    ok = runScanLocked(gen);
+                    st = runScanLocked(gen);
                 } catch (Throwable e) {
                     addLog("后台自愈扫描异常：" + e);
+                    st = SCAN_FAIL;
                 } finally {
-                    if (!ok) {
+                    if (st == SCAN_OK) {
+                        sAutoFailCount = 0;
+                        sAutoNextTryAt = 0L;
+                    } else if (st == SCAN_FAIL) {
                         // 2026-12-01：失败也退避，避免后台线程反复重扫 22k 类
                         sAutoFailCount++;
                         long backoff = Math.min(60_000L, 2_000L * sAutoFailCount);
                         sAutoNextTryAt = System.currentTimeMillis() + backoff;
                         addLog("后台自愈失败（第 " + sAutoFailCount + " 次），"
                                 + (backoff / 1000) + "s 后可重试");
-                    } else {
-                        sAutoFailCount = 0;
-                        sAutoNextTryAt = 0L;
                     }
+                    // st == SCAN_SUPERSEDED：结果被更新的一轮取代，什么都不做
                     sScanRunning = false;
                 }
             }
@@ -803,23 +826,25 @@ public final class HostSymbols {
             synchronized (HostSymbols.class) {
                 if (!sAutoTried) {
                     final long gen = ++sScanGeneration;    // 本轮代次
-                    boolean ok = false;
+                    int st = SCAN_FAIL;
                     try {
-                        ok = runScanLocked(gen);
+                        st = runScanLocked(gen);
                     } catch (Throwable t) {
                         addLog("宿主符号自愈异常：" + t);
+                        st = SCAN_FAIL;
                     }
-                    if (!ok) {
+                    if (st == SCAN_OK) {
+                        sAutoFailCount = 0;
+                        sAutoNextTryAt = 0L;
+                    } else if (st == SCAN_FAIL) {
                         // 失败 → 允许重试，但要退避
                         sAutoFailCount++;
                         long backoff = Math.min(60_000L, 2_000L * sAutoFailCount);
                         sAutoNextTryAt = System.currentTimeMillis() + backoff;
                         addLog("宿主符号自愈失败（第 " + sAutoFailCount
                                 + " 次），" + (backoff / 1000) + "s 后重试");
-                    } else {
-                        sAutoFailCount = 0;
-                        sAutoNextTryAt = 0L;
                     }
+                    // SCAN_SUPERSEDED：作废，不计失败、不退避
                 }
             }
         }
@@ -888,6 +913,15 @@ public final class HostSymbols {
         sAutoTried = false;
         sAutoFound = null;
         sAutoNotes = null;
+        // 2026-12-01 审计复核修复（阻塞 1）：
+        //   P0-2 引入退避后，这里若不清 sAutoNextTryAt，随后的 autoLocate 会在
+        //   「退避窗口内」直接 return null —— 「强制重跑」被静默吞掉，
+        //   而 healOnceForMessagesController 的重试次数照样被消耗（名存实亡）。
+        //   强制重跑语义上就是「不管退避，立刻试一次」。
+        sAutoFailCount = 0;
+        sAutoNextTryAt = 0L;
+        // 同时作废在跑的旧扫描：它的结果不该覆盖本次强制重跑的状态。
+        sScanGeneration++;
         addLog("强制重跑宿主符号自愈（映射档可能跨大版本失配）");
     }
 

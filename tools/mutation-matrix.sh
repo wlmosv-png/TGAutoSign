@@ -80,12 +80,24 @@ import io,sys
 p=sys.argv[1]+"/app/src/main/java/io/github/wlmosv_png/tgautosign/HostSymbols.java"
 s=io.open(p,encoding='utf-8').read()
 s=s.replace('''                    final long gen = ++sScanGeneration;    // 本轮代次
-                    boolean ok = false;''','''                    final long gen = ++sScanGeneration;
+                    int st = SCAN_FAIL;''','''                    final long gen = ++sScanGeneration;
                     sAutoTried = true;   // MUTANT M7
-                    boolean ok = false;''')
+                    int st = SCAN_FAIL;''')
 io.open(p,'w',encoding='utf-8').write(s)
 PY
 run_test HostHealStateTest; report "M7 自愈失败不可重试" "HostHealStateTest" $?
+restore
+
+# ── M8 forceAutoHeal 不清退避（复核阻塞 1）──
+python3 - "$SRC" "$SRC/tools/mut/m8.py" <<'PY'
+import io,sys
+p=sys.argv[1]+"/app/src/main/java/io/github/wlmosv_png/tgautosign/HostSymbols.java"
+s=io.open(p,encoding="utf-8").read()
+old="        sAutoFailCount = 0;\n        sAutoNextTryAt = 0L;\n"
+s=s.replace(old, "        // MUTANT M8\n", 1)
+io.open(p,"w",encoding="utf-8").write(s)
+PY
+run_test HostHealStateTest; report "M8 forceAutoHeal 被退避吞掉" "HostHealStateTest" $?
 restore
 
 # ── M3 缓存失效处理缺失（指纹校验失效）──
