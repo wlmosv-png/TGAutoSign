@@ -12,11 +12,11 @@
 
 - **优化符号缓存机制，增加宿主构建指纹校验**
   *Improved the symbol cache with host build fingerprint validation.*
-  缓存记录构建指纹，换包或换渠道后不再误用旧缓存。
+  缓存记录宿主构建指纹，在换包或换渠道后降低缓存误用风险。
 
 - **改进符号解析失败后的自动重试与恢复机制**
   *Improved automatic retry and recovery after symbol resolution failures.*
-  识别失败可重试，连续失败做退避，避免反复扫描占用资源。
+  符号解析失败后可自动重试并恢复，连续失败时做退避，避免反复扫描占用资源。
 
 - **增加宿主结构解析超时控制，完善异常处理**
   *Added a timeout for host structure parsing and improved exception handling.*

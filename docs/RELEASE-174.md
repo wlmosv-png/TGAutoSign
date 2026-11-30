@@ -145,6 +145,8 @@
 - Telegram 13.3.1 (73461)
 - Telegram 13.4.0 (73711)
 
+上述版本为实际验证范围。宿主内部结构若发生进一步变化，个别功能可能需要后续版本适配；此情况下模块会安全降级，不会执行错误的签到操作。
+
 ---
 
 ## 三、英文更新日志（定稿）
@@ -156,8 +158,8 @@
 #### Telegram compatibility
 
 - Reworked internal host symbol identification to reduce reliance on a fixed package structure.
-- Improved the symbol cache with host build fingerprint validation.
-- Improved automatic retry and recovery after symbol resolution failures.
+- Improved the symbol cache with host build fingerprint validation, reducing the risk of cache misuse.
+- Added automatic retry and recovery after symbol resolution failures, with backoff on repeated failures.
 - Added a timeout for host structure parsing and improved exception handling.
 - Improved compatibility diagnostics for locating issues caused by host version changes.
 
@@ -187,6 +189,8 @@ The following Telegram host versions have been verified:
 
 - Telegram 13.3.1 (73461)
 - Telegram 13.4.0 (73711)
+
+These are the versions actually tested. Should the host internal structure change further, individual features may require adaptation in a later release; in that case the module degrades safely and will not perform incorrect check-in actions.
 
 ---
 
