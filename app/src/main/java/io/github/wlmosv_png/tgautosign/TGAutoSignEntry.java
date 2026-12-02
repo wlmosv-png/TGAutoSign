@@ -477,12 +477,13 @@ public final class TGAutoSignEntry extends XposedModule {
             if (cls == null) return 0;
             Method[] ms = cls.getDeclaredMethods();
             int hooked = 0;
+            int already = 0;   // 2026-12-03：重装时已挂过的方法数（不能算作"无可挂方法"）
             for (Method m : ms) {
                 boolean isNamed = "didPressBotButton".equals(m.getName());
                 if (!isNamed && !looksLikeBotButtonMethod(m)) continue;
                 String key = "cellDelegate#" + m.toGenericString();
                 synchronized (HOOKED_METHODS) {
-                    if (HOOKED_METHODS.contains(key)) continue;
+                    if (HOOKED_METHODS.contains(key)) { already++; continue; }
                     HOOKED_METHODS.add(key);
                 }
                 try {
@@ -499,21 +500,27 @@ public final class TGAutoSignEntry extends XposedModule {
                                 return chain.proceed();
                             });
                     hooked++;
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                    synchronized (HOOKED_METHODS) { HOOKED_METHODS.remove(key); }
+                }
             }
-            if (hooked > 0) logInfo("hooked 气泡按钮回调 " + cls.getName() + "（匹配 " + hooked + " 个方法）");
+            if (hooked + already > 0) {
+                logInfo("hooked 气泡按钮回调 " + cls.getName() + "（本轮新挂 " + hooked
+                        + "，此前已挂 " + already + "，合计 " + (hooked + already) + "）");
+            }
             try {
                 // 2026-11-12：hooked==0 是「该类存在但没有可挂方法」——各客户端混淆名不同，
                 //   这是**常态**，不是挂钩失败。旧写法无条件调 hookInstall(ok=false)，
                 //   于是每天固定刷 8 条 `UI_cell:n1 FAIL(该类无可挂方法)` 的假失败，
                 //   把真正的挂钩失败淹掉了（用户会以为模块挂了）。
                 //   现在：只有真挂上才记 hookInstall；没方法可挂只记一条目标解析记录。
-                if (hooked > 0) {
-                    Diag.hookTarget("UI_cell:" + cls.getSimpleName(), cn, true, true, hooked, "-");
+                if (hooked + already > 0) {
+                    Diag.hookTarget("UI_cell:" + cls.getSimpleName(), cn, true, true,
+                            hooked + already, "-");
                     Diag.hookInstall("UI_cell:" + cls.getSimpleName(), cn, true, null);
                 }
             } catch (Throwable ignored) {}
-            return hooked;
+            return hooked + already;
         } catch (Throwable t) {
             // 类不存在是常态（各客户端混淆名不同），降为 info 不再刷 error
             logInfo("气泡按钮回调类 " + cn + " 不可用（" + t.getClass().getSimpleName() + "），跳过");
@@ -632,6 +639,7 @@ public final class TGAutoSignEntry extends XposedModule {
         try {
             java.util.List<Method> targets = HostSymbols.processUpdateMethods(mc);
             int hooked = 0;
+            int already = 0;   // 2026-12-03：重装时已挂过的方法数（不能算作"未找到"）
             for (Method m : targets) {
                 // 2026-11-08 F9：每个挂载点独立 id / 独立安装结果 / 独立触发计数。
                 // 为什么要拆：一个总状态无法区分「三个都装上」与「只装上其中一个」，
@@ -640,9 +648,19 @@ public final class TGAutoSignEntry extends XposedModule {
                 final String hlabel = probeHookLabel(m);
                 final int hparams = m.getParameterTypes().length;
                 String key = "processUpdate#" + m.toGenericString();
+                boolean skippedAlready = false;
                 synchronized (HOOKED_METHODS) {
-                    if (HOOKED_METHODS.contains(key)) continue;
-                    HOOKED_METHODS.add(key);
+                    if (HOOKED_METHODS.contains(key)) skippedAlready = true;
+                    else HOOKED_METHODS.add(key);
+                }
+                if (skippedAlready) {
+                    // 重装路径：已挂过。仍然记一条 install=OK，否则面板会把
+                    //   锚点 A 显示成「未安装」——而它明明在 fired。
+                    //   注意：Diag 调用**必须在锁外**（持锁做外部调用 = 死锁风险）。
+                    already++;
+                    try { Diag.hookTarget(hid, hlabel, true, true, hparams, m.getName()); } catch (Throwable ignored) {}
+                    try { Diag.hookInstall(hid, hlabel, true, null); } catch (Throwable ignored) {}
+                    continue;
                 }
                 boolean ok = false;
                 String fail = null;
@@ -678,17 +696,19 @@ public final class TGAutoSignEntry extends XposedModule {
                 try { Diag.hookTarget(hid, hlabel, true, true, hparams, m.getName()); } catch (Throwable ignored) {}
                 try { Diag.hookInstall(hid, hlabel, ok, fail); } catch (Throwable ignored) {}
             }
-            logInfo("hooked MessagesController.processUpdate*（匹配 " + hooked + " 个方法）");
-            if (hooked > 0) CORE.anchorAHooked = true;
-            if (hooked == 0) logError("未找到 processUpdate* 的对应方法 → 锚点A在此宿主上无效", null);
+            int totalA = hooked + already;
+            logInfo("hooked MessagesController.processUpdate*（本轮新挂 " + hooked
+                    + "，此前已挂 " + already + "，合计 " + totalA + "）");
+            if (totalA > 0) CORE.anchorAHooked = true;
+            if (totalA == 0) logError("未找到 processUpdate* 的对应方法 → 锚点A在此宿主上无效", null);
             // 2026-11-08 F0：锚点 A 的解析/安装结果（未安装不得被描述为"已覆盖入口"）
             try {
                 StringBuilder _ms = new StringBuilder();
                 for (Method _m : targets) { if (_ms.length() > 0) _ms.append(','); _ms.append(_m.getName()); }
                 Diag.hookTarget("A", "MessagesController.processUpdate*", true, !targets.isEmpty(),
                         targets.size(), _ms.toString());
-                Diag.hookInstall("A", "MessagesController.processUpdate*", hooked > 0,
-                        hooked > 0 ? null : "未找到 processUpdate* 的对应方法");
+                Diag.hookInstall("A", "MessagesController.processUpdate*", totalA > 0,
+                        totalA > 0 ? null : "未找到 processUpdate* 的对应方法");
             } catch (Throwable ignored) {}
         } catch (Throwable t) {
             logError("hook processUpdate failed", t);
@@ -766,9 +786,22 @@ public final class TGAutoSignEntry extends XposedModule {
             }
             m.setAccessible(true);
             String key = "didReceiveNewMessages#" + m.toGenericString();
+            boolean implAlready = false;
             synchronized (HOOKED_METHODS) {
-                if (HOOKED_METHODS.contains(key)) return;
-                HOOKED_METHODS.add(key);
+                if (HOOKED_METHODS.contains(key)) implAlready = true;
+                else HOOKED_METHODS.add(key);
+            }
+            if (implAlready) {
+                // 2026-12-03：重装路径。已挂过就直接返回，但必须补一条 install=OK，
+                //   否则面板会把锚点 B 实现端显示成「未安装」——而它明明在 fired。
+                //   同样：Diag 在锁外调用。
+                try {
+                    Diag.hookTarget("B_impl", "MessagesController.didReceivedNotification",
+                            true, true, 1, m.getName());
+                    Diag.hookInstall("B_impl", "MessagesController.didReceivedNotification",
+                            true, null);
+                } catch (Throwable ignored) {}
+                return;
             }
             hook(m)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -846,12 +879,13 @@ public final class TGAutoSignEntry extends XposedModule {
                 return;
             }
             int hookedPost = 0;
+            int alreadyPost = 0;   // 2026-12-03：重装时已挂过的候选数
             for (Method m : postMethods) {
                 try {
                     m.setAccessible(true);
                     String key = "postNotificationName#" + m.toGenericString();
                     synchronized (HOOKED_METHODS) {
-                        if (HOOKED_METHODS.contains(key)) continue;
+                        if (HOOKED_METHODS.contains(key)) { alreadyPost++; continue; }
                         HOOKED_METHODS.add(key);
                     }
                     hook(m)
@@ -871,18 +905,24 @@ public final class TGAutoSignEntry extends XposedModule {
                                 return chain.proceed();
                             });
                     hookedPost++;
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                    synchronized (HOOKED_METHODS) {
+                        HOOKED_METHODS.remove("postNotificationName#" + m.toGenericString());
+                    }
+                }
             }
-            logInfo("hooked NotificationCenter.postNotificationName×" + hookedPost
-                    + "（锚点 B 发送端，id=" + ID_DID_RECEIVE + "）");
+            int totalPost = hookedPost + alreadyPost;
+            logInfo("hooked NotificationCenter.postNotificationName（本轮新挂 " + hookedPost
+                    + "，此前已挂 " + alreadyPost + "，合计 " + totalPost
+                    + "；锚点 B 发送端，id=" + ID_DID_RECEIVE + "）");
             // 2026-11-08 F0
             try {
                 StringBuilder _ms = new StringBuilder();
                 for (Method _m : postMethods) { if (_ms.length() > 0) _ms.append(','); _ms.append(_m.getName()); }
                 Diag.hookTarget("B_send", "NotificationCenter.postNotificationName", true,
                         !postMethods.isEmpty(), postMethods.size(), _ms.toString());
-                Diag.hookInstall("B_send", "NotificationCenter.postNotificationName", hookedPost > 0,
-                        hookedPost > 0 ? null : "所有候选方法安装均失败");
+                Diag.hookInstall("B_send", "NotificationCenter.postNotificationName", totalPost > 0,
+                        totalPost > 0 ? null : "所有候选方法安装均失败");
             } catch (Throwable ignored) {}
         } catch (Throwable t) {
             logError("hook postNotificationName failed", t);

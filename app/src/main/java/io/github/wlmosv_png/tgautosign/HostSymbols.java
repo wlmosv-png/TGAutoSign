@@ -584,6 +584,7 @@ public final class HostSymbols {
         MEMBER_CACHE.clear();
         persistAutoFound();
         sAutoTried = true;                    // 只有成功才算 tried（P0-1）
+        sSupersededRestarts = 0;              // 成功即重置「作废重起」额度
         // 2026-12-03：扫描成功立刻通知入口重装 hook（不等 6 秒轮询）
         fireHealReady();
         return SCAN_OK;
@@ -658,8 +659,28 @@ public final class HostSymbols {
      * 那一刻 {@code sScanRunning} 还是 true，会被它自己的前置判断挡回。
      * 这里先置位再排队，保证「作废」不会变成「永久停摆」。
      */
+    /**
+     * 「作废后重起」的次数上限（2026-12-03 加）。
+     *
+     * <p>为什么必须有：{@code SCAN_SUPERSEDED → restartScanSoon → 新扫描 →
+     * 又因换路径被作废 → 再 restart} 理论上能自激。虽然 {@code provideApkPaths}
+     * 有「数组相同就 return」的守卫，正常不会触发，但**无限重扫 22k 类**的代价
+     * 是 CPU 与日志双爆，不能只靠「理论上不会」。超限后放弃并明确记一条。
+     */
+    static final int MAX_RESTART_ON_SUPERSEDED = 3;
+    private static volatile int sSupersededRestarts = 0;
+
+    /** 作废重起次数（只读诊断，供门禁断言「不会无限重扫」）。 */
+    public static int supersededRestartCount() { return sSupersededRestarts; }
+
     private static void restartScanSoon() {
         if (sApkPaths == null) return;
+        if (sSupersededRestarts >= MAX_RESTART_ON_SUPERSEDED) {
+            addLog("宿主符号：作废重起已达上限 " + MAX_RESTART_ON_SUPERSEDED
+                    + " 次，停止重试（等下次进程启动或换 APK）");
+            return;
+        }
+        sSupersededRestarts++;
         try {
             new Thread(new Runnable() {
                 @Override public void run() {
@@ -860,6 +881,7 @@ public final class HostSymbols {
             sScanGeneration++;
             sAutoFailCount = 0;
             sAutoNextTryAt = 0L;
+            sSupersededRestarts = 0;          // 真换了 APK → 额度重置
         }
     }
 

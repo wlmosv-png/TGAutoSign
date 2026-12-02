@@ -2398,10 +2398,17 @@ public final class TGAutoSignCore {
             boolean ok = Hosts.isAdapted();
             jlogForce("宿主适配(自愈后重算): " + Hosts.adaptationStatus(false)
                     + " · " + HostSymbols.summaryLine());
-            if (ok) {
-                jlogForce("[恢复] 宿主符号已就绪：会话列表 / Peer 解析 / 账号识别 / 回复判定已启用。");
-                try { enqueueTry("自愈就绪"); } catch (Throwable ignored) {}
-            }
+            if (!ok) return;
+            jlogForce("[恢复] 宿主符号已就绪：会话列表 / Peer 解析 / 账号识别 / 回复判定已启用。");
+            // 2026-12-03：这里**不**直接 enqueueTry。
+            //   自愈完成通常在启动后 1 秒内，而 CORE.start() 已经排了
+            //   「10 秒后 timerHook(启动)」+ 心跳；再补一次 enqueueTry 会让同一轮
+            //   触发两个排队任务（enqueueTry 的 90 秒合并是按账号的，两次间隔若
+            //   超过 90 秒——例如用户切后台很久后再回前台——就会各自签一轮）。
+            //   签到是「多发消息」的副作用，宁可少触发，不能多触发。
+            //   这里只刷新内存快照，让界面与判定立刻用上正确的账号/目标数据。
+            //   注意 loadTargetsLocked() 无参且**必须在 TLOCK 下调用**（它会 clear targets）。
+            synchronized (TLOCK) { loadTargetsLocked(); }
         } catch (Throwable ignored) {}
     }
 

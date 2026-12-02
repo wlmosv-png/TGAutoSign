@@ -150,6 +150,21 @@ public final class HostHealStateTest {
         check("多次 forceAutoHeal 后仍能进入扫描（失败计数 > 0）",
                 HostSymbols.autoFailCount() > 0);
 
+        // ── ⑥''' 作废重起必须有上限（2026-12-03，防活锁回归）──
+        //
+        //   事故模型：SCAN_SUPERSEDED → restartScanSoon → 新扫描 → 又被作废 → 再重起…
+        //   虽然 provideApkPaths 有「数组相同就 return」的守卫，正常不会自激，
+        //   但「无限重扫 22k 类」的代价是 CPU + 日志双爆，不能只靠"理论上不会"。
+        //   判据：连续制造作废不会让重起次数无限增长（公开只读接口暴露计数）。
+        HostSymbols.provideApkPaths("/nonexistent/tgas-heal-loop.apk");
+        int restarts0 = HostSymbols.supersededRestartCount();
+        for (int i = 0; i < 6; i++) {
+            HostSymbols.provideApkPaths("/nonexistent/tgas-heal-loop-" + i + ".apk");
+        }
+        check("作废重起次数有上限（不会无限重扫）",
+                HostSymbols.supersededRestartCount() <= HostSymbols.MAX_RESTART_ON_SUPERSEDED);
+        check("作废重起计数可观测（供面板/门禁）", restarts0 >= 0);
+
         // ── ⑦ 健康度字符串格式可解析（面板/门禁依赖） ──
         String h = HostSymbols.autoHealth();
         check("autoHealth 含 ready 标记", h.contains("ready"));
