@@ -2386,6 +2386,26 @@ public final class TGAutoSignCore {
 
 
     /**
+     * 自愈就绪后重新计算并落一条适配状态（2026-12-03 新增）。
+     *
+     * <p>为什么需要：{@code start()} 里那条「宿主版本未适配 —— 数据与事件功能已停用」
+     * 是在符号还没解析出来时打的，**永远不会被重算**。用户在 /jmb 运行日志里
+     * 看到的就是这条陈旧的「未适配」，即使自愈后来成功了也一样 ——
+     * 于是以为模块坏了，实际只是没刷新。
+     */
+    void refreshAdaptation() {
+        try {
+            boolean ok = Hosts.isAdapted();
+            jlogForce("宿主适配(自愈后重算): " + Hosts.adaptationStatus(false)
+                    + " · " + HostSymbols.summaryLine());
+            if (ok) {
+                jlogForce("[恢复] 宿主符号已就绪：会话列表 / Peer 解析 / 账号识别 / 回复判定已启用。");
+                try { enqueueTry("自愈就绪"); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
      * 停止本实例的后台工作（热重载 / 模块卸载时调用）。
      *
      * 为什么必须有：scheduleTickLoop() 与 schedulePoll() 都是**自递归 postDelayed**，

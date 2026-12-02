@@ -348,7 +348,8 @@ if [ "${TGAS_SKIP_SYMBOLTEST:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/tests/HostSymb
         "$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign/host/HostLocator.java" \
         "$TGAS_SRC/tools/tests/HostSymbolsTest.java" \
         "$TGAS_SRC/tools/tests/HostHealStateTest.java" \
-        "$TGAS_SRC/tools/tests/HostCacheTrustTest.java" 2>&1; then
+        "$TGAS_SRC/tools/tests/HostCacheTrustTest.java" \
+        "$TGAS_SRC/tools/tests/HostSingletonResolveTest.java" 2>&1; then
     if ! java -cp "$_scls" io.github.wlmosv_png.tgautosign.HostSymbolsTest; then
       rm -rf "$_scls"
       echo "FATAL: 宿主符号层单测失败（临时跳过：TGAS_SKIP_SYMBOLTEST=1）" >&2; exit 1
@@ -362,6 +363,14 @@ if [ "${TGAS_SKIP_SYMBOLTEST:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/tests/HostSymb
     if ! java -cp "$_scls" io.github.wlmosv_png.tgautosign.HostCacheTrustTest; then
       rm -rf "$_scls"
       echo "FATAL: 自愈缓存可信度回归失败（临时跳过：TGAS_SKIP_SYMBOLTEST=1）" >&2; exit 1
+    fi
+    # 单例访问器解析（2026-12-03，13.4.2「签到全灭」事故）：
+    #   13.4.2 的 MessagesController 上有两个 static (int)，只有一个是 getInstance。
+    #   映射表无该版本档 + 自愈结果未就绪时，返回类型提示会失效 → 多候选 → null
+    #   → 「MessagesController 为空」→ 一个都签不了。这条回归锁死形态兜底。
+    if ! java -cp "$_scls" io.github.wlmosv_png.tgautosign.HostSingletonResolveTest; then
+      rm -rf "$_scls"
+      echo "FATAL: 单例访问器解析回归失败（临时跳过：TGAS_SKIP_SYMBOLTEST=1）" >&2; exit 1
     fi
   else
     rm -rf "$_scls"

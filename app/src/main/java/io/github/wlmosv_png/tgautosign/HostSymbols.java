@@ -584,6 +584,8 @@ public final class HostSymbols {
         MEMBER_CACHE.clear();
         persistAutoFound();
         sAutoTried = true;                    // 只有成功才算 tried（P0-1）
+        // 2026-12-03：扫描成功立刻通知入口重装 hook（不等 6 秒轮询）
+        fireHealReady();
         return SCAN_OK;
     }
 
@@ -626,7 +628,15 @@ public final class HostSymbols {
                         addLog("后台自愈失败（第 " + sAutoFailCount + " 次），"
                                 + (backoff / 1000) + "s 后可重试");
                     }
-                    // st == SCAN_SUPERSEDED：结果被更新的一轮取代，什么都不做
+                    // st == SCAN_SUPERSEDED：结果被更新的一轮取代。
+                    // 2026-12-03 修复：旧实现这里什么都不做 —— 而「取代它的那一轮」
+                    //   可能根本不存在（forceAutoHeal 旧版会平白把代次 +1）。
+                    //   结果就是本进程内再也没有扫描在跑，符号永久为空。
+                    //   现在：作废后**立刻补起一轮**，保证永远有一轮在跑。
+                    if (st == SCAN_SUPERSEDED) {
+                        addLog("后台自愈结果作废，补起一轮新的扫描");
+                        restartScanSoon();
+                    }
                     sScanRunning = false;
                 }
             }
@@ -638,6 +648,61 @@ public final class HostSymbols {
         } catch (Throwable e) {
             sScanRunning = false;
             addLog("宿主符号：后台扫描线程启动失败 " + e);
+        }
+    }
+
+    /**
+     * 上一轮结果作废后补起一轮（2026-12-03）。
+     *
+     * <p>为什么不在扫描线程的 finally 里直接调 kickBackgroundScan：
+     * 那一刻 {@code sScanRunning} 还是 true，会被它自己的前置判断挡回。
+     * 这里先置位再排队，保证「作废」不会变成「永久停摆」。
+     */
+    private static void restartScanSoon() {
+        if (sApkPaths == null) return;
+        try {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    // 让当前扫描线程先跑完 finally（sScanRunning=false）
+                    try { Thread.sleep(200L); } catch (Throwable ignored) {}
+                    kickBackgroundScan();
+                }
+            }, "TGAutoSign-scan-retry").start();
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * 自愈就绪后主动重装业务 hook（2026-12-03 新增）。
+     *
+     * <p><b>为什么必须有</b>：{@code scheduleHookReinstallAfterHeal()} 只在
+     * {@code initBusiness()} 里挂一次 6 秒轮询；进程若在那 6 秒内被回收（真机 13.4.2
+     * 实测：02:22:49 启动，02:22:49 就再没日志），轮询根本不会触发，
+     * 而重装 hook 是**唯一**能把锚点 A/B 挂上去的机会 —— 于是这个进程永久残废，
+     * 用户侧表现就是「更新后第一次不能用，得重启好几次」。
+     *
+     * <p>现在：扫描成功时直接回调到这里（跨线程 post 到主线程），
+     * 不依赖任何轮询窗口。轮询保留为兜底。
+     */
+    public interface HealListener {
+        /** 在**非主线程**回调；实现方自己切线程。 */
+        void onHealReady(String summary);
+    }
+
+    private static volatile HealListener sHealListener = null;
+
+    /** 由入口注册（模块加载时调一次即可）。 */
+    public static void setHealListener(HealListener l) {
+        sHealListener = l;
+    }
+
+    /** 扫描成功后通知（只通知一次；重复通知由调用方幂等吸收）。 */
+    private static void fireHealReady() {
+        HealListener l = sHealListener;
+        if (l == null) return;
+        try {
+            l.onHealReady(summaryLine());
+        } catch (Throwable t) {
+            addLog("自愈回调异常：" + t);
         }
     }
 
@@ -933,8 +998,24 @@ public final class HostSymbols {
         //   强制重跑语义上就是「不管退避，立刻试一次」。
         sAutoFailCount = 0;
         sAutoNextTryAt = 0L;
-        // 同时作废在跑的旧扫描：它的结果不该覆盖本次强制重跑的状态。
-        sScanGeneration++;
+        // ── 2026-12-03 修复（1.7.4 在 13.4.2 上「整进程永久失明」的第二个死因）──
+        //
+        // 旧实现无条件 `sScanGeneration++`，本意是「作废在跑的旧扫描」。
+        // 但它把**正在跑、而且本来就正确**的那一轮也作废了：
+        //   ① install() 已经 kickBackgroundScan()，扫描线程正在跑；
+        //   ② CORE 启动后第一次取 MessagesController 失败 → 走到这里 → 代次 +1；
+        //   ③ 在跑的扫描完成 → runScanLocked 发现代次已变 → 返回 SCAN_SUPERSEDED；
+        //   ④ 这个分支「什么都不做」：不写结果、不记失败、**也不重新起扫描**；
+        //   ⑤ 主线程上的 autoLocate 永远只 kick 一次（sScanRunning 期间直接返回）——
+        //      于是本进程内符号永久为空，运行日志刷「MessagesController 为空(account=N)」，
+        //      用户侧就是「签到不了，必须杀进程重开」。
+        //   真机 13.4.2 实测：进程活了两分半，符号一直是 ✗。
+        //
+        // 现在：路径没变（provideApkPaths 才代表换了 APK，那里才该作废），
+        //   所以不再动代次；并且**保证一定有一轮扫描在跑**。
+        if (!sScanRunning && sApkPaths != null) {
+            kickBackgroundScan();
+        }
         addLog("强制重跑宿主符号自愈（映射档可能跨大版本失配）");
     }
 
@@ -1128,6 +1209,21 @@ public final class HostSymbols {
                 // 提示的返回类型可能因 fork/版本不同（例如返回自定义接口），退回参数表唯一性。
                 m = findMethodStructural(owner, types, null, staticReq);
             }
+            // ── 2026-12-03 兜底（13.4.2 实测补）：单例访问器的形态判据 ──
+            //
+            // 事故：MC(o77) 上 static (I) 有两个（s1→self、w1→SharedPreferences）。
+            // 一旦返回类型提示没命中（映射表无档 + 自愈结果还没写回），
+            // 纯参数表判定就是「多候选」→ 返回 null → getInstance 永远解不出来。
+            // 这里给「getInstance」这一个符号加形态兜底：
+            //   static (int) -> 自身，且**全类唯一**。R8 不会为一个类生成两个
+            //   「单例访问器」形态的方法，所以这条判据是安全的（歧义即放弃）。
+            if (m == null && "getInstance".equals(legacy) && sMapped) {
+                m = findUniqueSelfFactory(owner, types, staticReq);
+                if (m != null) {
+                    addDiag("形态兜底命中 " + simple(owner.getName()) + ".getInstance"
+                            + sig(types) + " → " + m.getName());
+                }
+            }
             if (m != null) addDiag("结构解析方法 " + simple(owner.getName()) + "." + legacy + sig(types)
                     + " → " + m.getName());
         }
@@ -1207,6 +1303,29 @@ public final class HostSymbols {
             if (map != null) {
                 for (String[] pair : map) if (pair[1].equals(n)) return pair[0];
             }
+            // ── 2026-12-03 修复（1.7.4 在 Telegram 13.4.2 上「签到全灭」的直接死因）──
+            //
+            // 事故链（真机 73941 实测）：
+            //   · 映射表没有 73941 档 → pickMap 返回 null → 本方法**只能返回混淆名 o77**；
+            //   · 于是 METHOD_RET_HINTS / FIELD_TYPE_HINTS / MEMBER_HINTS 三个提示表
+            //     全部按 "o77#getInstance(int)" 之类的键去查 → 一条都命中不了；
+            //   · 提示失效后 method() 退化成「纯参数表唯一性」判定；
+            //   · 而 13.4.2 的 MessagesController(o77) 上恰有 **两个** static (I) 方法
+            //     （s1 → self、w1 → SharedPreferences）→ 多候选 → findMethodStructural 返回 null；
+            //   · 于是 getInstance 解不出来 → getMessagesController() 恒 null
+            //     → 运行日志刷「MessagesController 为空(account=N)」→ 一个都签不了。
+            //
+            // 关键点：**自愈明明已经把类找回来了**（日志「自愈 9/9」），死在成员解析这一步。
+            // 现在从自愈结果反查旧名（sAutoFound 是 simpleName → 实际名），
+            // 让提示表在新版本首发（映射表还没补档）时依然有效。
+            java.util.Map<String, String> auto = sAutoFound;
+            if (auto != null) {
+                for (java.util.Map.Entry<String, String> e : auto.entrySet()) {
+                    if (e.getValue() != null && e.getValue().equals(n)) {
+                        return "org.telegram.messenger." + e.getKey();
+                    }
+                }
+            }
         }
         return n;
     }
@@ -1265,6 +1384,37 @@ public final class HostSymbols {
             c = c.getSuperclass();
         }
         return hits.size() == 1 ? hits.get(0) : null;
+    }
+
+    /**
+     * 单例访问器形态兜底（2026-12-03，13.4.2 事故驱动）。
+     *
+     * <p>判据：{@code static} + 参数表匹配 + **返回类型是 owner 自身**，
+     * 且整条父类链上满足该形态的方法**唯一**。
+     *
+     * <p>为什么安全：R8 对一个类只会保留一个「自己造自己」的静态工厂
+     * （Telegram 的 {@code getInstance(int)}）。13.4.2 实测
+     * {@code o77.s1(I)->o77} 唯一，另一个 {@code w1(I)->SharedPreferences} 被返回类型排除。
+     * 真有多个时返回 null —— 宁可这条不通，也不拿错方法。
+     */
+    private static Method findUniqueSelfFactory(Class<?> owner, Class<?>[] types, Boolean staticReq) {
+        if (owner == null) return null;
+        if (staticReq != null && !staticReq.booleanValue()) return null;   // 必须是 static
+        Method hit = null;
+        Class<?> c = owner;
+        while (c != null && c != Object.class) {
+            Method[] ms;
+            try { ms = c.getDeclaredMethods(); } catch (Throwable t) { ms = new Method[0]; }
+            for (Method m : ms) {
+                if (!Modifier.isStatic(m.getModifiers())) continue;
+                if (types != null && !sameTypes(m.getParameterTypes(), types)) continue;
+                if (m.getReturnType() != owner) continue;
+                if (hit != null) return null;      // 歧义 → 放弃
+                hit = m;
+            }
+            c = c.getSuperclass();
+        }
+        return hit;
     }
 
     private static boolean sameTypes(Class<?>[] a, Class<?>[] b) {

@@ -129,6 +129,27 @@ public final class HostHealStateTest {
         HostSymbols.provideApkPaths("/nonexistent/tgas-heal-gen2.apk");
         eq("连续换路径（代次自增）不产生失败计数", c0, HostSymbols.autoFailCount());
 
+        // ── ⑥''' forceAutoHeal 不得作废「正在跑的、本来就正确」的那一轮扫描 ──
+        //
+        //   事故（2026-12-03，Telegram 13.4.2 / 1.7.4 真机）：
+        //     install() 已经 kickBackgroundScan()，扫描线程正在跑；
+        //     CORE 启动后第一次取 MessagesController 失败 → forceAutoHeal()
+        //     无条件 ++sScanGeneration → 在跑的扫描完成时发现代次已变 →
+        //     返回 SCAN_SUPERSEDED → 旧实现「什么都不做」→ 本进程内再没有任何
+        //     扫描在跑 → 符号永久为空 → 运行日志刷「MessagesController 为空」，
+        //     签到一个都发不出去，只能杀进程重开。
+        //
+        //   判据：连续多次 forceAutoHeal 之后，状态机仍能重新进入扫描
+        //     （即 autoFailCount 还能增长 / 不会卡在「已 tried 但没结果」）。
+        HostSymbols.provideApkPaths("/nonexistent/tgas-heal-supersede.apk");
+        HostSymbols.forceAutoHeal();
+        HostSymbols.forceAutoHeal();
+        HostSymbols.forceAutoHeal();
+        check("多次 forceAutoHeal 后 autoTried 必须仍为 false", !HostSymbols.autoTried());
+        runOnWorker(() -> HostSymbols.mapClass(MC));
+        check("多次 forceAutoHeal 后仍能进入扫描（失败计数 > 0）",
+                HostSymbols.autoFailCount() > 0);
+
         // ── ⑦ 健康度字符串格式可解析（面板/门禁依赖） ──
         String h = HostSymbols.autoHealth();
         check("autoHealth 含 ready 标记", h.contains("ready"));
