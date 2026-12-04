@@ -350,10 +350,35 @@ public final class HostSymbols {
         addLog("宿主符号：原名不可用，启用 13.2.0 映射表");
 
         // 预解析并逐个做结构校验，结果写诊断（面板与日志可见）。
+        int okN = 0, missN = 0;
         for (String[] pair : map) {
             String cls = resolveMappedClassName(pair[0]);
             boolean ok = cls != null;
+            if (ok) okN++; else missN++;
             addLog((ok ? "  ✓ " : "  ✗ ") + simple(pair[0]) + " → " + (ok ? simple(cls) : "未命中"));
+        }
+        // ── 2026-12-04：映射表**不再被无条件信任** ──
+        //
+        // 事故（用户反馈汇总）：模块版本 174 + Telegram 13.2.1 / Nagram 13.3.1
+        // 这类组合上，日志显示「✓ UserConfig → c20」但其余 8 个全是「✗ 未命中」，
+        // 而签到一个都发不出去（MessagesController 为空）。
+        // 根因：pickMap 命中了某个档（包名 + 档位对得上），于是
+        //   · 不 kickBackgroundScan（那条分支只在 map == null 时走）
+        //   · 每个符号都要等**主线程**第一次真正去解析时，才懒懒地触发自愈
+        // 结果就是「映射表看起来命中了，实际 8/9 是过期名字」，用户只能反复重启。
+        //
+        // 现在：预解析阶段只要发现**过半未命中**，就当作「这个档已过期」，
+        //   立刻起后台自愈，不等任何调用方。映射表健康时（missN==0）行为完全不变。
+        // 判据取「**只要有一个未命中**」而不是「过半失配」：
+        //   用户截图实证（模块 174 + Telegram 13.2.1）—— 映射档命中，
+        //   但只有 UserConfig 撞上了（→ c20），其余 8 个全「✗ 未命中」。
+        //   若等到「过半」才自愈，5 中 4 失配这种组合仍然会带着 4 个坏符号跑。
+        //   而自愈一旦成功就**整体接管**（resolveMappedClassName 先读 sAutoFound），
+        //   且结果落盘、每装一次只扫一轮，代价可控。
+        if (missN > 0) {
+            addLog("宿主符号：映射档命中 " + okN + "/" + (okN + missN)
+                    + "，存在失配 → 启动运行时自愈（结果优先于映射表）");
+            kickBackgroundScan();
         }
     }
 

@@ -177,13 +177,27 @@ public final class HostLocator {
         // `members(..., "^[A-Za-z]$")` 同源。不加这条收窄，13.2.2 上有 8 个候选；
         // 加上后唯一命中 rz。（R8 会把次要方法压成 a/b/c…，这是它的稳定副产物。）
         List<String> smh = new ArrayList<>();
+        // 2026-12-04：排除已确定符号（MC / BC）。MC 也满足下面整套形态判据，
+        //   不排掉就是「2 个候选 → 当歧义拒掉」，真机 Nagram 实测就卡在这。
+        java.util.Set<String> settled = new java.util.HashSet<String>(res.found.values());
         for (String c : cands) {
+            if (settled.contains(c)) continue;
             if (!bc.equals(r.superOf(c))) continue;
             boolean selfStatic = false, big = false;
+            // 2026-12-04 修（未混淆 fork 全灭的第二个同源假设）：
+            //   原来 `selfStatic` 与 `big` 都被 `m.name.length() != 1 → continue` 卡住。
+            //   那条判据是为 R8 混淆产物写的（次要方法被压成 a/b/c…）；
+            //   而未混淆的 fork 里单例访问器就叫 getInstance（10 个字母）
+            //   → selfStatic 恒 false → SendMessagesHelper 候选恒 0
+            //   → 真机 Nagram 13.0.2 实测自愈停在 8/9。
+            //   现在只对 `big`（≥10 参的宽方法）保留单字母收窄 —— 那条是用来
+            //   把同为 BC 子类的宽类排掉的、与命名风格强相关，仍有效；
+            //   `selfStatic` 改回**按结构判定**（static + (int) + 返回自身），
+            //   与混淆与否无关，本来就是最硬的判据。
+            String _selfDesc = "L" + c.replace('.', '/') + ";";
             for (DexReader.MethodInfo m : r.methodsOf(c)) {
+                if (m.isStatic && "(I)".equals(m.params) && _selfDesc.equals(m.ret)) selfStatic = true;
                 if (m.name == null || m.name.length() != 1) continue;
-                if (m.isStatic && "(I)".equals(m.params)
-                        && ("L" + c.replace('.', '/') + ";").equals(m.ret)) selfStatic = true;
                 if (m.paramCount >= 10) big = true;
             }
             if (!selfStatic || !big) continue;
@@ -309,7 +323,37 @@ public final class HostLocator {
         if (isForeignNamespace(c)) return false;
         String s = c.lastIndexOf('.') < 0 ? c : c.substring(c.lastIndexOf('.') + 1);
         if (s.indexOf('$') >= 0) return false;                  // 内部类
-        if (s.length() > maxName) return false;                 // 长名 = 非混淆产物
+        // ② 2026-12-04 根因修复：宿主自有命名空间**不看长度**。
+        //    未混淆的 fork（Nagram / Turrit / Extera …）保留原始长名 ——
+        //    MessagesController 短名 18 字符，被旧的 ≤6 阈值整池挡死，
+        //    于是自愈 0/9、只能人工给每个 fork 补映射表（用户报的「适配太累」）。
+        //    这里按**命名空间**分线：TG 自己的包一律入选，默认包才用短名判据。
+        if (isHostOwnNamespace(c)) return true;
+        if (s.length() > maxName) return false;                 // 默认包长名 = 非混淆产物
+        return true;
+    }
+
+    /**
+     * 是否属于「宿主自有代码」的命名空间（2026-12-04）。
+     *
+     * <p>判据：{@code org.telegram.messenger.} 前缀，且**不是**已经判外域的子包
+     * （{@code .ui.} / {@code .tgnet} / {@code .voip} 等）。
+     *
+     * <p>为什么要单列这条：R8 混淆只改**名字**、不改包结构（混淆宿主里这些类会被搬到
+     * 默认包，包前缀自然消失）；而未混淆的 fork 保留原名与包名。
+     * 于是「包前缀存在」本身就是「这个类没被混淆」的证据 ——
+     * 对它套用短名阈值只会把整个 fork 的符号全部挡在门外。
+     */
+    public static boolean isHostOwnNamespace(String c) {
+        if (c == null) return false;
+        if (!c.startsWith("org.telegram.messenger.")) return false;
+        // 子包排除：这些是 UI / 音视频 / 工具，不是业务控制器（与 isForeignNamespace 同源）
+        if (c.startsWith("org.telegram.messenger.ui.")) return false;
+        if (c.startsWith("org.telegram.messenger.voip.")) return false;
+        if (c.startsWith("org.telegram.messenger.video.")) return false;
+        if (c.startsWith("org.telegram.messenger.audioinfo.")) return false;
+        if (c.startsWith("org.telegram.messenger.support.")) return false;
+        if (c.startsWith("org.telegram.messenger.time.")) return false;
         return true;
     }
 

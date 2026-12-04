@@ -28,6 +28,7 @@ public final class HostCandidatesTest {
         legacyPackageAccepted();
         defaultPackageAcceptedByCollect();
         longNameAdaptive();
+        twoAdmissionLanes();
         foreignRejected();
         System.out.println("----------------------------------------");
         System.out.println("通过 " + pass + " / 失败 " + fail);
@@ -76,11 +77,55 @@ public final class HostCandidatesTest {
         candidate("a", true, "默认包 1 字符必须入选");
         candidate("gyb", true, "默认包 3 字符必须入选");
         candidate("org.telegram.messenger.pp", true, "13.3 混淆名必须入选");
-        candidate("org.telegram.messenger.MessagesController", false, "18 字符超上限，不入候选池");
+        // 2026-12-04 根因修复（用户报「一个 fork 一个 fork 适配太累」）：
+        //   未混淆的 fork（Nagram / Turrit / Extera …）保留原始长名，
+        //   MessagesController 短名 18 字符。旧断言是 false —— 那条断言**正是 bug 的化石**：
+        //   它把「未混淆 fork 进不了候选池」写成了预期行为，于是自愈 0/9，
+        //   只能人工给每个 fork 补映射表。
+        //   实测：Nagram 13.0.2 (1254) 放开前自愈 0/9、放开后 9/9；
+        //        官方 13.4.2 同一套逻辑仍 9/9（无回归）。
+        candidate("org.telegram.messenger.MessagesController", true, "未混淆 fork 真名必须入选");
+        candidate("org.telegram.messenger.NotificationCenter", true, "未混淆 fork 真名必须入选");
+        candidate("org.telegram.messenger.SendMessagesHelper", true, "未混淆 fork 真名必须入选");
+        candidate("org.telegram.messenger.UserConfig", true, "未混淆 fork 真名必须入选");
+        // 但宿主自有包下的 UI / 音视频子包仍要排除（否则两万类全进来）
+        candidate("org.telegram.messenger.ui.SomeView", false, "messenger.ui 子包必须排除");
+        candidate("org.telegram.messenger.voip.VoIPService", false, "messenger.voip 子包必须排除");
         candidate("org.telegram.ui.ChatActivity", false, "UI 层必须排除");
         candidate("org.telegram.tgnet.TLRPC", false, "网络层必须排除");
         candidate("android.view.View", false, "Android 框架必须排除");
         candidate("com.example.Outer$Inner", false, "内部类必须排除");
+    }
+
+    /**
+     * ③''' 两条准入线（2026-12-04）。
+     *
+     * <p>不变量：候选池必须**同时**接受两种宿主形态，不能偏向任何一种：
+     * <ul>
+     *   <li>混淆宿主（R8）：业务类被搬到默认包、名字压成 1~4 字符；</li>
+     *   <li>未混淆 fork：业务类保留 {@code org.telegram.messenger.XxxYyy} 长名。</li>
+     * </ul>
+     *
+     * <p>为什么必须有这条：这两个形态此前是「用一个长度阈值同时管」的，
+     * 而那个阈值只对混淆产物成立。任何一方被挡住，用户侧就是
+     * 「换了客户端/更新了版本，模块就用不了」——这正是近期用户反馈的主因。
+     */
+    private static void twoAdmissionLanes() {
+        // 混淆宿主形态：默认包短名
+        candidate("o77", true, "混淆宿主 MC（13.4.2 实测）");
+        candidate("mi7", true, "混淆宿主 NC（13.4.2 实测）");
+        candidate("dc0", true, "混淆宿主 BC（13.4.2 实测）");
+        // 未混淆 fork 形态：长全名
+        candidate("org.telegram.messenger.MessagesController", true, "未混淆 fork MC（Nagram 实测）");
+        candidate("org.telegram.messenger.BaseController", true, "未混淆 fork BC（Nagram 实测）");
+        candidate("org.telegram.messenger.DialogObject", true, "未混淆 fork DO（Nagram 实测）");
+        // 命名空间谓词本身
+        check(HostLocator.isHostOwnNamespace("org.telegram.messenger.UserConfig"),
+                "isHostOwnNamespace：业务类为真");
+        check(!HostLocator.isHostOwnNamespace("org.telegram.messenger.ui.ChatActivity"),
+                "isHostOwnNamespace：ui 子包为假");
+        check(!HostLocator.isHostOwnNamespace("o77"),
+                "isHostOwnNamespace：默认包为假");
     }
 
     /** 断言真实准入谓词的结果。 */
