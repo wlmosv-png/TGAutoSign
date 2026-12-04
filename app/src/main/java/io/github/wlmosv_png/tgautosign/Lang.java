@@ -1344,6 +1344,10 @@ public final class Lang {
         EN.put("群组", "Groups");
         EN.put("频道", "Channels");
         EN.put("这里没有可选项", "Nothing to pick here");
+        EN.put("含诊断", "with diagnostics");
+        EN.put("不含诊断", "no diagnostics");
+        EN.put("该分类下没识别到，已显示全部会话（可直接挑，或输 @用户名）",
+               "Nothing matched this category, showing all chats (pick one, or type @username)");
         EN.put("没有匹配的会话。试试只输名字的一部分，或直接输 ID。",
                "No match. Try part of the name, or enter the ID directly.");
         EN.put("拿不到会话列表：先打开一次 TG 主界面再试",

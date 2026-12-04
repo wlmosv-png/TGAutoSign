@@ -478,6 +478,9 @@ def main():
         #   sendExternal—— 外部通知的日志前缀，只进 notify 日志
         #   shotBaseName—— 导出截图**文件名**基名，不进 UI（文件名不需要翻译）
         'mergeWords', 'foldKeyOf', 'sendExternal', 'shotBaseName',
+        # 2026-12-04 补：日志级别标签解析（[调试]/[成功]/[警告]/[错误] 是**磁盘格式**，
+        #   不是 UI 文案 —— 返回值只用于 isDiagNoise 判前缀，改了会认不出噪音行）
+        'stripLevelTag', 'isDiagNoise', 'logDayKey',
     }
     # 只要体内有 setText/toast/showDialog 等出口，或名字像 UI 文案的，就查
     for (mname, mbody) in _methods(src):

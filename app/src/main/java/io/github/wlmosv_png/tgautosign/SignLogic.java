@@ -754,6 +754,28 @@ public final class SignLogic {
      *   · 「已签到 N 次」这类历史统计 → NCOBJ_HISTORY（不作为本次成功证据，但也非本次冷却）
      *   · 都识别不出 → NCOBJ_UNKNOWN
      */
+    /**
+     * 该分句是否只是一行「统计／排行」数据（2026-12-04）。
+     *
+     * 判据：含统计类词 **且** 含数字。
+     *   典型：「累计注册天数: 13 天」「总人数 128」「排名 3」
+     *   反例：「累计签到失败，请重试」—— 没有数字 → 不判统计，仍走保守分支。
+     */
+    private static boolean looksLikeStatLine(String cflat) {
+        if (cflat == null || cflat.length() == 0) return false;
+        boolean stat = false;
+        for (String w : new String[]{"累计", "总数", "统计", "排名", "排行", "人数", "榜单"}) {
+            if (cflat.contains(w)) { stat = true; break; }
+        }
+        if (!stat) return false;
+        for (int i = 0; i < cflat.length(); i++) {
+            char ch = cflat.charAt(i);
+            if (ch >= '0' && ch <= '9') return true;
+            if (ch >= '\uff10' && ch <= '\uff19') return true;
+        }
+        return false;
+    }
+
     static int nonConclusionObject(String reply, String hitWord) {
         try {
             if (reply == null || reply.length() == 0) return NCOBJ_UNKNOWN;
@@ -787,7 +809,11 @@ public final class SignLogic {
             }
 
             if (!hasSign) {
-                // 分句里既无签到动作、也无其他业务词 → 对象省略/指代 → 保守
+                // 2026-12-04 修（真机实测「累计注册天数: 13 天」把签到结论吞掉）：
+                //   纯统计行（带数字的 累计/总数/统计/排名/人数/榜单）说的是历史，
+                //   不是「本次签到未完成」→ 判 NCOBJ_HISTORY，让后续 DUP/SUCCESS 有机会命中。
+                //   其余情况（对象省略／指代）仍保守返回 UNKNOWN。
+                if (looksLikeStatLine(cflat)) return NCOBJ_HISTORY;
                 return NCOBJ_UNKNOWN;
             }
 
@@ -3484,7 +3510,14 @@ public final class SignLogic {
      */
     public static boolean isStartupTrigger(String reason) {
         if (reason == null) return false;
-        return reason.contains("启动") || reason.contains("打开");
+        // 2026-12-04：把「切号」纳入上线语义。
+        //   事故（用户实测）：设了「上线就签到」，过 12 点切到另一个账号却不签，
+        //   一直等到 04:08 宿主被重启（reason=启动）才签上。
+        //   原因：切号的 reason 是「切号」，不含「启动/打开」→ startupTrigger=false
+        //   → catchupOnOpen 分支不生效 → 落到窗口判定 → 窗口外 QUEUE 到下一个窗口。
+        //   语义上「切到一个账号」就是「这个账号上线了」，理应立刻按上线策略处理。
+        //   仍然受 autoCooldownMs（10 分钟）保护，不会因频繁切号反复发消息。
+        return reason.contains("启动") || reason.contains("打开") || reason.contains("切号");
     }
 
     // ═══════════════════════════════════════════════════════════════

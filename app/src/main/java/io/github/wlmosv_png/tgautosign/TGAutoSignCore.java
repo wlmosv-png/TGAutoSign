@@ -120,6 +120,17 @@ public final class TGAutoSignCore {
     private final Object TLOCK = new Object();
     private final List<Map<String, Object>> targets = new ArrayList<>();
     private long lastTryTime = 0L;
+    /** 按账号的「上次真正开跑」时间戳（2026-12-04：修全局节流跨账号串扰）。 */
+    private final java.util.Map<Integer, Long> lastTryByAcc =
+            new java.util.concurrent.ConcurrentHashMap<Integer, Long>();
+    private long lastTryTimeOf(int acc) {
+        Long v = lastTryByAcc.get(Integer.valueOf(acc));
+        return v == null ? 0L : v.longValue();
+    }
+    private void lastTryTimeOfPut(int acc, long at) {
+        lastTryByAcc.put(Integer.valueOf(acc), Long.valueOf(at));
+        lastTryTime = at;   // 兼容旧诊断展示
+    }
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Set<String> pendingSigns = cs();
     /**
@@ -228,6 +239,10 @@ public final class TGAutoSignCore {
         }
     }
     private final List<LogLine> logBuffer = new ArrayList<LogLine>();
+    /** 诊断噪音专用缓冲（2026-12-04）：与业务日志分开存，避免互相挤占。 */
+    private final List<LogLine> diagBuffer = new ArrayList<LogLine>();
+    /** 日志页是否显示诊断噪音（默认关）。 */
+    private boolean logShowDiag = false;
     private final List<String> diskQueue = new ArrayList<String>();
     private long diskFlushAt = 0L;
     private int logFilter = LV_DEBUG;
@@ -2348,6 +2363,9 @@ public final class TGAutoSignCore {
         }, 10000L);
         schedulePoll();
         scheduleTickLoop();   // 心跳常驻：正常签到与补签都靠它兜底
+        // 2026-12-04：切号观察器 —— 让「切到另一个账号」在 20 秒内被发现，
+        //   而不是等 30/60 分钟一次的 schedulePoll（用户实测切号后拖到 04:08）。
+        startSwitchWatch();
         mainHandler.postDelayed(new Runnable(){ @Override public void run(){ try { syncNow(); } catch (Throwable ignored) {} } }, 12000L);
         jlogForce("=== TGAutoSign v" + UpdateChecker.VERSION_NAME + " (" + UpdateChecker.VERSION_CODE + ") 已加载 ===");
         String _hostPkg158 = safePkg();
@@ -3541,6 +3559,30 @@ public final class TGAutoSignCore {
                 String cx = ctxTag();
                 LogLine l = new LogLine(now, lv, String.valueOf(msg), cx);
                 Log.i(TAG, (cx.isEmpty() ? "" : "[" + cx + "] ") + msg);
+                // 2026-12-04：诊断噪音改存**独立**缓冲（diagBuffer），不挤占业务日志。
+                //   原实现共用 logBuffer（上限 1200 条），而 evt2 每分钟几十条 ——
+                //   十几分钟就能把真正的签到记录挤出内存，
+                //   用户打开日志页只剩机器串（「日志里没有签到记录」）。
+                //   现在：业务日志进 logBuffer；诊断噪音进 diagBuffer（上限 400）。
+                //   日志页默认只显示业务日志，点「含诊断」才合并显示。
+                if (isDiagNoise(String.valueOf(msg))) {
+                    synchronized (diagBuffer) {
+                        diagBuffer.add(l);
+                        while (diagBuffer.size() > 400) diagBuffer.remove(0);
+                    }
+                    if (diagDiskOn() && shouldPersist(lv, diskQueue.size(), now - diskFlushAt)) {
+                        diskQueue.add(l.flat());
+                    }
+                    if (diagDiskOn() && (diskQueue.size() >= 20 || now - diskFlushAt > 5000L)) {
+                        final List<String> batch = new ArrayList<String>(diskQueue);
+                        diskQueue.clear();
+                        diskFlushAt = now;
+                        final java.io.File dir = logDir();
+                        final String day = dayStr();
+                        LOG_IO.execute(new Runnable() { @Override public void run() { appendDisk(dir, day, batch); } });
+                    }
+                    return;
+                }
                 synchronized (logBuffer) {
                     logBuffer.add(l);
                     while (logBuffer.size() > 1200) logBuffer.remove(0);
@@ -3680,7 +3722,14 @@ public final class TGAutoSignCore {
             }
         }
 
-        /** 只保留最近 7 天的日志文件。 */
+        /** 只保留最近 7 天（按**日期**，不是按文件数）的日志文件。
+         *
+         * 2026-12-04 修（用户实测「历史日志不显示」）：
+         *   旧实现保留「最近 7 个文件」。而单日 512KB 就会滚出
+         *   run-YYYYMMDD.log / -1 / -2 / -3 四个文件 —— 7 个文件
+         *   连两天都不到，昨天以前的记录被静默删光，用户以为日志功能坏了。
+         *   现在按文件名里的日期分组，只保留最近 7 个**日期**。
+         */
         private static void pruneLogs(java.io.File dir) {
             try {
                 java.io.File[] fs = dir.listFiles();
@@ -3691,22 +3740,66 @@ public final class TGAutoSignCore {
                     if (f.isFile() && isLogFileName(n)) logs.add(f);
                 }
                 if (logs.size() <= 7) return;
-                java.util.Collections.sort(logs, new java.util.Comparator<java.io.File>() {
-                    @Override public int compare(java.io.File a, java.io.File b) {
-                        return a.getName().compareTo(b.getName());
-                    }
-                });
-                for (int i = 0; i + 7 < logs.size(); i++) {
-                    try { logs.get(i).delete(); } catch (Throwable ignored) {}
+                // 日期键：run-YYYYMMDD*.log → YYYYMMDD；run.log（旧命名）→ 最老
+                java.util.TreeSet<String> days = new java.util.TreeSet<String>();
+                for (java.io.File f : logs) {
+                    String d = logDayKey(f.getName());
+                    if (d != null) days.add(d);
+                }
+                if (days.size() <= KEEP_LOG_DAYS) return;
+                java.util.List<String> ordered = new java.util.ArrayList<String>(days);
+                java.util.HashSet<String> keep = new java.util.HashSet<String>();
+                for (int i = ordered.size() - KEEP_LOG_DAYS; i < ordered.size(); i++) {
+                    keep.add(ordered.get(i));
+                }
+                for (java.io.File f : logs) {
+                    String d = logDayKey(f.getName());
+                    if (d == null) continue;                 // run.log 旧命名：内容最老，随日期一起清
+                    if (keep.contains(d)) continue;
+                    try { f.delete(); } catch (Throwable ignored) {}
                 }
             } catch (Throwable ignored) {}
+        }
+
+        /** 保留天数（按日期，不按文件数）。 */
+        private static final int KEEP_LOG_DAYS = 7;
+
+        /** 从日志文件名取日期键（run-20261204-1.log → 20261204）；取不到返回 null。 */
+        private static String logDayKey(String name) {
+            if (name == null || !name.startsWith("run-")) return null;
+            String rest = name.substring(4);
+            if (rest.length() < 8) return null;
+            String d = rest.substring(0, 8);
+            for (int i = 0; i < 8; i++) {
+                char ch = d.charAt(i);
+                if (ch < '0' || ch > '9') return null;
+            }
+            return d;
         }
 
         /** 内存与落盘历史合并（按整行文本去重），供日志页与导出使用 */
         private List<LogLine> mergedLog(int max) {
             List<LogLine> out = new ArrayList<LogLine>();
+            // 2026-12-04：诊断噪音默认不进日志页/导出/诊断包。
+            //   它单日 2000+ 条，会把「最近 N 行」的预算吃光，
+            //   真正的签到记录因此读不进来（用户实测「日志里没有签到记录」）。
+            final boolean keepNoise = diagDiskOn();
             try {
-                synchronized (logBuffer) { out.addAll(logBuffer); }
+                synchronized (logBuffer) {
+                    for (LogLine _l : logBuffer) {
+                        if (!keepNoise && isDiagNoise(String.valueOf(_l.msg))) continue;
+                        out.add(_l);
+                    }
+                }
+                // 用户点了「含诊断」→ 把诊断缓冲也合并进来（按时间重排）
+                if (logShowDiag) {
+                    synchronized (diagBuffer) { out.addAll(diagBuffer); }
+                    java.util.Collections.sort(out, new java.util.Comparator<LogLine>() {
+                        @Override public int compare(LogLine a, LogLine b) {
+                            return a.ts < b.ts ? -1 : (a.ts > b.ts ? 1 : 0);
+                        }
+                    });
+                }
                 java.io.File dir = logDir();
                 if (dir != null && dir.isDirectory()) {
                     // 读全部日志文件：run.log（旧命名）+ run-YYYYMMDD.log + run-YYYYMMDD-N.log
@@ -3758,6 +3851,7 @@ public final class TGAutoSignCore {
                             if (t == null || t.trim().length() == 0) continue;
                             if (seen.contains(t)) continue;
                             seen.add(t);
+                            if (!keepNoise && isDiagNoise(stripLevelTag(t))) continue;
                             LogLine _pl = parseLogLine(t);
                             if (_pl == null) continue;
                             newestFirst.addFirst(_pl);
@@ -3770,6 +3864,25 @@ public final class TGAutoSignCore {
             } catch (Throwable ignored) {}
             while (out.size() > max) out.remove(0);
             return out;
+        }
+
+        /** 去掉行首时间戳与级别标签，只留正文（供 isDiagNoise 判前缀）。 */
+        private static String stripLevelTag(String flat) {
+            if (flat == null) return "";
+            String s = flat;
+            if (s.length() > 19) s = s.substring(19);
+            s = s.trim();
+            for (String tag : new String[]{"[调试]", "[成功]", "[警告]", "[错误]"}) {
+                if (s.startsWith(tag)) { s = s.substring(tag.length()).trim(); break; }
+            }
+            // 去掉 [账号1|#12|a0_2d04] 这类上下文前缀
+            if (s.startsWith("[")) {
+                int rb = s.indexOf(']');
+                if (rb > 0 && rb < 40 && s.substring(1, rb).indexOf('|') > 0) {
+                    s = s.substring(rb + 1).trim();
+                }
+            }
+            return s;
         }
 
         private static LogLine parseLogLine(String flat) {
@@ -3878,6 +3991,14 @@ public final class TGAutoSignCore {
                          + "，selectedAccount=" + lastRawAccount
                          + "，真实槽位=" + accountSlots().length + "个"
                          + "，宿主报数=" + activatedAccounts());
+                    // 2026-12-04（用户实测「过 12 点切号不自动签到」）：
+                    //   切号侦测原来只重载目标，**不触发任何签到检查** ——
+                    //   用户设的是「上线就签到」，但切过去的账号要等下一次心跳
+                    //   或宿主重启才会被看，实测拖到 04:08 才签上。
+                    //   现在切号后主动排一次「切号」上线检查（延迟 3 秒，
+                    //   让 loadTargetsLocked 与宿主切号状态都稳定）。
+                    //   仍受 autoCooldownMs 与 markEnqueueFor 双重去重。
+                    scheduleSwitchHook(cur);
                 }
                 return;
             }
@@ -3885,6 +4006,35 @@ public final class TGAutoSignCore {
             lastSyncMs = n0;
         } catch (Throwable ignored) {}
     }
+
+    /**
+     * 切号后主动排一次「上线」检查（2026-12-04）。
+     *
+     * 与 enqueueTry 的区别：这里**不**走 requestAutoSign 的 RUN_NOW 队列，
+     * 而是走 timerHook("切号") —— 让 decideTrigger 按用户真实设置判定
+     * （开了「打开就签到」才即时签；没开则照常按窗口/时刻表排队）。
+     */
+    private void scheduleSwitchHook(final int acc) {
+        try {
+            final long now = System.currentTimeMillis();
+            Long prev = switchHookAt.get(Integer.valueOf(acc));
+            if (prev != null && now - prev.longValue() < 30_000L) return;   // 30 秒去抖
+            switchHookAt.put(Integer.valueOf(acc), Long.valueOf(now));
+            mainHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    try {
+                        int cur = currentAccount();
+                        if (cur != acc) return;   // 3 秒内又切走了，本次作废
+                        timerHook("切号");
+                    } catch (Throwable t) { noteSwallowed("scheduleSwitchHook", t); }
+                }
+            }, 3000L);
+        } catch (Throwable t) { noteSwallowed("scheduleSwitchHook", t); }
+    }
+
+    /** 切号上线检查的去抖时间戳（按账号）。 */
+    private final java.util.Map<Integer, Long> switchHookAt =
+            new java.util.concurrent.ConcurrentHashMap<Integer, Long>();
 
     private List<Map<String, Object>> targetsSnapshot() {
         synchronized (TLOCK) { return new ArrayList<Map<String, Object>>(targets); }
@@ -5136,6 +5286,15 @@ public final class TGAutoSignCore {
                         String qq = q.getText().toString();
                         // onlyType 限制在 cat 层已带；这里再兜一层
                         java.util.List<PickEntry> res = PickEntry.filter(all, qq, catSel[0], 80);
+                        // 2026-12-04 修（用户报「从会话取机器人没有目标」）：
+                        //   分类过滤（尤其 onlyType=1 的「机器人」）在宿主认不出 bot 标记时
+                        //   会把整层滤空，用户就卡死在「这里没有可选项」，连手挑都做不到。
+                        //   现在：分类为空但总候选不为空 → 自动回退到「全部」，并说明原因。
+                        boolean fellBack = false;
+                        if (res.isEmpty() && !"all".equals(catSel[0]) && !all.isEmpty()) {
+                            res = PickEntry.filter(all, qq, "all", 80);
+                            fellBack = !res.isEmpty();
+                        }
                         if (res.isEmpty()) {
                             TextView none = new TextView(act);
                             none.setTextSize(Theme.TS_BODY);
@@ -5147,6 +5306,15 @@ public final class TGAutoSignCore {
                                     : Lang.tr("这里没有可选项"));
                             listBox.addView(none);
                             return;
+                        }
+                        if (fellBack) {
+                            TextView note = new TextView(act);
+                            note.setTextSize(Theme.TS_CAPTION);
+                            note.setTextColor(Theme.termMuted(act));
+                            note.setTypeface(Theme.text());
+                            note.setPadding(dp(10), dp(6), dp(10), dp(6));
+                            note.setText(Lang.tr("该分类下没识别到，已显示全部会话（可直接挑，或输 @用户名）"));
+                            listBox.addView(note);
                         }
                         for (PickEntry e : res) {
                             listBox.addView(pickRow(act, e, targetEd, titleEd));
@@ -5263,6 +5431,50 @@ public final class TGAutoSignCore {
      *
      * 全部走反射，失败静默跳过（某一层拿不到不影响其它层）。
      */
+    /**
+     * 按「值类型」定位 MessagesController 里那张 users 表（2026-12-04）。
+     *
+     * 为什么需要：13.4.2 的 MessagesController 上有 11 个 ConcurrentHashMap，
+     *   `users` 字段名被 R8 改写后，「按类型唯一」的结构定位恒歧义 → 恒 null，
+     *   而 getUsers() 在新版里根本不存在 → 候选池少掉整层内存数据。
+     *
+     * 判据：Map 字段 → 取前若干个非空值 → 值的类名含 TLRPC$User。
+     *   命中即用；多个命中或都不命中 → 返回 null（不猜）。
+     */
+    private Object findUserMapByValue(Object mc) {
+        if (mc == null) return null;
+        try {
+            java.lang.reflect.Field hit = null;
+            Class<?> c = mc.getClass();
+            while (c != null && c != Object.class) {
+                for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                    if (!java.util.Map.class.isAssignableFrom(f.getType())) continue;
+                    Object v;
+                    try {
+                        f.setAccessible(true);
+                        v = f.get(mc);
+                    } catch (Throwable t) { continue; }
+                    if (!(v instanceof java.util.Map)) continue;
+                    boolean looksUsers = false;
+                    int seen = 0;
+                    try {
+                        for (Object one : ((java.util.Map<?, ?>) v).values()) {
+                            if (one == null) continue;
+                            if (++seen > 5) break;
+                            if (one.getClass().getName().contains("TLRPC$User")) { looksUsers = true; break; }
+                        }
+                    } catch (Throwable ignored) {}
+                    if (!looksUsers) continue;
+                    if (hit != null) return null;      // 多个候选 → 不猜
+                    hit = f;
+                }
+                c = c.getSuperclass();
+            }
+            if (hit == null) return null;
+            try { hit.setAccessible(true); return hit.get(mc); } catch (Throwable t) { return null; }
+        } catch (Throwable t) { return null; }
+    }
+
     private java.util.List<PickEntry> collectPickCandidates() {
         final Map<Long, PickEntry> bag = PickEntry.newBag();
         final int account = currentAccount();
@@ -5301,6 +5513,39 @@ public final class TGAutoSignCore {
                                                    : usernameOf(mc, did, account);
                         String title = (u != null) ? userDisplayName(u)
                                                    : chatTitleFromCache(mc, did, account);
+                        // 2026-12-04 修（用户报「从会话取机器人没有目标」）：
+                        //   MessagesController.getUser(Long) 只查内存缓存，缓存里没有的
+                        //   私聊会返回 null → isBot 恒 false → 在「机器人」分类下被整条
+                        //   滤掉，面板显示「这里没有可选项」，看起来像功能坏了。
+                        //   这里补两级兜底：数据库再查一次 + @xxx_bot 形态判定。
+                        if (u != null && !isBot) {
+                            Object _b = getFieldValSafe(u, "bot");
+                            isBot = Boolean.TRUE.equals(_b);
+                        }
+                        if (!isBot && did > 0L) {
+                            Object _u2 = null;
+                            try {
+                                Object _ms = getMessagesStorage(account);
+                                if (_ms != null) {
+                                    _u2 = invoke(_ms, "getUser", new Class<?>[]{long.class},
+                                            new Object[]{Long.valueOf(did)});
+                                }
+                            } catch (Throwable ignored) {}
+                            if (_u2 != null) {
+                                if (Boolean.TRUE.equals(getFieldValSafe(_u2, "bot"))) isBot = true;
+                                if (uname == null || uname.length() == 0) {
+                                    uname = strOr(getFieldValSafe(_u2, "username"), "");
+                                }
+                                if (title == null || title.isEmpty()) {
+                                    String _t2 = userDisplayName(_u2);
+                                    if (_t2 != null && _t2.length() > 0) title = _t2;
+                                }
+                            }
+                        }
+                        if (!isBot && did > 0L && uname != null) {
+                            String _ul = uname.toLowerCase(java.util.Locale.US);
+                            if (_ul.endsWith("_bot") || _ul.endsWith("bot")) isBot = true;
+                        }
                         // 2026-10-24：取不到标题也**不再丢弃**。旧实现在这里 continue，
                         // 而私聊与新版会话常取不到标题 → 整层等于空（TG 13.1.1 实测）。
                         if (title == null || title.isEmpty()) {
@@ -5361,6 +5606,15 @@ public final class TGAutoSignCore {
                         if (lst instanceof java.util.Map) arr = lst;
                         else if (lst instanceof java.util.Collection) arr = lst;
                     } catch (Throwable ignored) {}
+                }
+                // 2026-12-04 新增（用户报「从会话取机器人没有目标」）：
+                //   13.4.2 的 MessagesController 上有 11 个 ConcurrentHashMap，
+                //   「按类型唯一」定位 users 恒歧义 → 恒 null；getUsers() 也不存在。
+                //   于是「数据库层=0 内存层=0」，候选只剩会话层，私聊 bot 极易漏。
+                //   这里按**值类型**定位：遍历 Map 字段，取第一个「值里装着 TLRPC$User」
+                //   的那个。只看前几个元素，代价可控；找不到就原样返回（不猜）。
+                if (!(arr instanceof Map)) {
+                    arr = findUserMapByValue(mc);
                 }
                 java.util.List<Object> _ulist = new java.util.ArrayList<Object>();
                 if (arr instanceof Map) _ulist.addAll(((Map<?, ?>) arr).values());
@@ -7446,9 +7700,69 @@ public final class TGAutoSignCore {
         } catch (Throwable t) { return false; }
     }
 
-    /** Diag 的输出通道（F1：走 WARN，保证落盘）。任何异常都在 Diag 内部被吞并计数。 */
+    /**
+     * Diag 的输出通道。
+     *
+     * 2026-12-04 修（用户实测「日志里没有签到记录 / 历史日志不显示」）：
+     *   原实现无条件 logw(line) —— 而 Diag 的 evt2 事件是**每条 update 一条**，
+     *   真机实测单日 2000+ 条、单个 512KB 分卷里八成是它；一天就把
+     *   「最多 7 个日志文件」的额度写满，于是前一天的历史被 pruneLogs 删掉，
+     *   用户既看不到签到记录，也看不到历史。
+     *
+     * 现在：诊断噪音默认只进内存（logd，不落盘），
+     *   需要深挖时在设置里打开 jmb_diag_disk 才写盘。
+     *   业务日志（签到成功/失败/跳过/触发）一律不受影响。
+     */
     public void diagLine(int lv, String line) {
-        try { logw(line); } catch (Throwable ignored) {}
+        try {
+            if (isDiagNoise(line) && !diagDiskOn()) { logd(line); return; }
+            logw(line);
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * 诊断噪音落盘开关（默认关）。
+     *
+     * 复用用户**已有**的「记录调试日志」开关（jmb_log_debug_disk）——
+     * 那个开关本来就是「我要深挖」的语义，不需要再给用户加一个新入口。
+     * 关着时：evt2 / probe / hook表 / 汇总块只进 logcat，不写盘、不进日志页。
+     */
+    private boolean diagDiskOn() {
+        try {
+            return prefs.getBoolean("jmb_diag_disk", false)
+                    || prefs.getBoolean("jmb_log_debug_disk", false);
+        } catch (Throwable t) { return false; }
+    }
+
+    /**
+     * 是否属于「诊断噪音」—— 只用于决定要不要落盘、要不要出现在日志页与导出里。
+     *
+     * 判据一律按**行首结构**，不按业务关键词，避免误伤真正的签到记录。
+     */
+    private static int countOf(String s, String sub) {
+        int c = 0, i = 0;
+        while ((i = s.indexOf(sub, i)) >= 0) { c++; i += sub.length(); }
+        return c;
+    }
+
+    static boolean isDiagNoise(String line) {
+        if (line == null || line.length() == 0) return false;
+        String s = line.trim();
+        if (s.startsWith("[evt2]")) return true;
+        if (s.startsWith("[probe]")) return true;
+        if (s.startsWith("hook表:")) return true;
+        if (s.startsWith("update类型:")) return true;
+        if (s.startsWith("丢弃原因:")) return true;
+        if (s.startsWith("限频抑制=")) return true;
+        if (s.startsWith("hook安装调用次数=")) return true;
+        // hook 表的每一行：形如 "A1 | processUpdateArray | ok | ok | 5 | X3 | OK | 18 | HOOK_FIRED"
+        // 判据：至少 5 个 " | " 分隔、且首段长度 ≤ 14（id 很短）。
+        // 业务行几乎不可能满足这个形态，避免误伤「签到成功 | 某目标」这类文案。
+        if (s.length() > 3 && s.charAt(0) != '[') {
+            int bar = s.indexOf(" | ");
+            if (bar > 0 && bar <= 14 && countOf(s, " | ") >= 5) return true;
+        }
+        return false;
     }
 
     /** F0：由入口调用，输出 Hook 生命周期表 + 周期汇总。 */
@@ -8579,8 +8893,13 @@ public final class TGAutoSignCore {
         }
         lastRound = null;
         long now = System.currentTimeMillis();
-        if (!force && !"进入窗口".equals(reason) && now - lastTryTime < THROTTLE_MS) {
-            logd("[" + reason + "] 节流内跳过");
+        // 2026-12-04 修（用户实测「过 12 点切到另一个账号不自动签到」）：
+        //   节流时间戳原来是**全局一个** lastTryTime —— 账号1 刚跑完一轮，
+        //   用户立刻切到账号2，60 秒内账号2 的触发被整条吞掉（连日志都只是 logd，
+        //   落不了盘，于是「什么都没发生」）。现在改成按账号各记一份。
+        long _lastTry = lastTryTimeOf(account);
+        if (!force && !"进入窗口".equals(reason) && now - _lastTry < THROTTLE_MS) {
+            logd("[" + reason + "] 节流内跳过（" + accountLabel(account) + "）");
             return 0;
         }
         if (account == currentAccount()) syncAccount();
@@ -8613,7 +8932,7 @@ public final class TGAutoSignCore {
             logw("[" + reason + "] 无网络，跳过，网络恢复后自动补");
             return 0;
         }
-        lastTryTime = now;
+        lastTryTimeOfPut(account, now);
         String prefix = accountPrefix(account);
         String today = todayStr();
         boolean promptToday = reason != null && (reason.startsWith("启动") || "网络恢复".equals(reason));
@@ -11351,6 +11670,14 @@ public final class TGAutoSignCore {
             logChip(act, chips, "全部", new Runnable() { @Override public void run() { logFilter = LV_DEBUG; logShowDebug = true; refreshLog(); } });
             logChip(act, chips, "只看重要", new Runnable() { @Override public void run() { logFilter = LV_WARN; logShowDebug = false; refreshLog(); } });
             logChip(act, chips, "只看错误", new Runnable() { @Override public void run() { logFilter = LV_ERR; logShowDebug = false; refreshLog(); } });
+            // 2026-12-04：诊断噪音（evt2 / probe / hook表 / 汇总块）默认不显示，
+            //   它单日 2000+ 条会把签到记录挤出去。需要深挖时点这里。
+            logChip(act, chips, logShowDiag ? "含诊断" : "不含诊断", "warn", Theme.termAmber(act),
+                    new Runnable() { @Override public void run() {
+                        logShowDiag = !logShowDiag;
+                        try { prefs.edit().putBoolean("jmb_show_diag", logShowDiag).apply(); } catch (Throwable ignored) {}
+                        showLog(act);
+                    } });
             logChip(act, chips, "回到最新", "chevron-u", Theme.termCyan(act), new Runnable() { @Override public void run() { jumpLogNewest(); } });
             final String[] targetNames = collectTargetNames();
             logChip(act, chips, logTarget.length() == 0 ? Lang.tr("目标：全部") : Lang.tf("目标：{0}", logTarget), "target", Theme.termAmber(act), new Runnable() { @Override public void run() {
@@ -11839,7 +12166,11 @@ public final class TGAutoSignCore {
                 int errs = 0, warns = 0;
                 String qq = logQuery.toLowerCase(Locale.US);
                 String tf = logTarget;
+                final boolean diagOn = diagDiskOn();
                 for (LogLine l : all) {
+                    // 2026-12-04：诊断噪音（evt2 / probe / hook表 / 汇总块）默认不上日志页。
+                    //   实测单日 2000+ 条，把真正的签到记录全挤出去了（用户报「日志没有签到记录」）。
+                    if (!diagOn && isDiagNoise(String.valueOf(l.msg))) continue;
                     if (l.lv == LV_ERR) errs++;
                     else if (l.lv == LV_WARN) warns++;
                     // 易懂档：**不按级别过滤**（2026-10-03 修"首页有、日志页没有"）。
@@ -16300,6 +16631,8 @@ public final class TGAutoSignCore {
         logPlainLoaded = true;
         try { logPlain = cfgBool("log_plain", true); } catch (Throwable ignored) {}
         logShowDebug = !logPlain;
+        // 2026-12-04：诊断噪音显示开关（默认关），随日志页一起恢复
+        try { logShowDiag = prefs.getBoolean("jmb_show_diag", false); } catch (Throwable ignored) {}
     }
 
     /** 内部机制类日志：只在详细档显示，易懂档直接隐去（用户无需关心） */
@@ -18691,6 +19024,37 @@ public final class TGAutoSignCore {
             try { sweepDue(); } catch (Throwable ignored) {}
             try { scheduleTimerPlan(); } catch (Throwable ignored) {}
         }
+    }
+
+    /**
+     * 轻量切号观察器（2026-12-04）。
+     *
+     * 事故（用户实测）：过了 12 点切到另一个账号，那个账号不自动签到，
+     *   一直拖到 04:08 宿主进程被重启才签上。
+     * 真因：切号侦测只挂在 schedulePoll 上，而它是 30 分钟（窗口内）/
+     *   60 分钟（窗口外）一次 —— 切号后最长要等一小时才被发现；
+     *   进程若中途被回收，那一整段就完全没人签。
+     *
+     * 这里加一条独立的高频**只读**观察：每 20 秒读一次 selectedAccount
+     * （一个静态 int 字段，代价可忽略），变了就走 syncAccount 的切号分支
+     * （重载目标 + 重载账号配置 + 触发一次「切号」上线检查）。
+     * 不做任何网络/磁盘/签到动作 —— 是否真签仍由 decideTrigger 决定，
+     * 所以不会因为「切号被更早发现」而多发消息。
+     */
+    private static final long SWITCH_WATCH_MS = 20_000L;
+    private boolean switchWatchOn = false;
+
+    private void startSwitchWatch() {
+        if (switchWatchOn) return;
+        switchWatchOn = true;
+        mainHandler.postDelayed(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (currentAccount() != lastAccount) syncAccount();
+                } catch (Throwable _eSw) { noteSwallowed("switchWatch", _eSw); }
+                mainHandler.postDelayed(this, SWITCH_WATCH_MS);
+            }
+        }, 5000L);
     }
 
     /** 三档心跳间隔：活跃 / 已签完 / 窗口外。 */
@@ -21292,17 +21656,34 @@ public final class TGAutoSignCore {
             // 2026-11-08：混淆宿主上方法名（getPeerDialogId → i5.o / i5.n）已改写，
             //   先走符号层按「static + 单参 + 返回 long」结构定位两个重载。
             java.util.List<java.lang.reflect.Method> pdCands = new java.util.ArrayList<java.lang.reflect.Method>();
+            // 2026-12-04 修（真机实测「候选数=0」）：
+            //   13.4.2 上方法名已被 R8 改成 n，按原名 "getPeerDialogId" 遍历 getDeclaredMethods
+            //   一个都找不到 → 候选数恒 0 → 只能靠最后的字段兜底（功能虽对，但白跑一趟）。
+            //   现在先走 HostSymbols 结构解析（static + 单参 + 返回 long，唯一命中才用）。
             try {
-                // 2026-11-08：**按实参类型挑重载** —— 之前两个重载都塞同一个对象，
-                // 必然有一个抛 IllegalArgumentException（日志里的"试 Peer 抛异常"）。
-                for (java.lang.reflect.Method cand : cls.getDeclaredMethods()) {
-                    if (!"getPeerDialogId".equals(cand.getName())) continue;
-                    if (cand.getParameterTypes().length != 1) continue;
-                    if (!java.lang.reflect.Modifier.isStatic(cand.getModifiers())) continue;
-                    if (!cand.getParameterTypes()[0].isInstance(peer)) continue;
-                    pdCands.add(cand);
+                Class<?> peerCls = classEx("org.telegram.tgnet.TLRPC$Peer");
+                java.lang.reflect.Method mPeer = HostSymbols.method(cls, "getPeerDialogId",
+                        new Class<?>[]{peerCls}, Boolean.TRUE);
+                // 2026-12-04：**必须**校验实参可赋值。Peer 与 InputPeer 是兄弟类型，
+                //   命令清理路径传的是 InputPeer → 直接 invoke 必抛 IllegalArgumentException。
+                if (mPeer != null && mPeer.getParameterTypes().length == 1
+                        && mPeer.getParameterTypes()[0].isInstance(peer)) {
+                    pdCands.add(mPeer);
                 }
             } catch (Throwable ignored) {}
+            if (pdCands.isEmpty()) {
+                try {
+                    // 2026-11-08：**按实参类型挑重载** —— 之前两个重载都塞同一个对象，
+                    //   必然有一个抛 IllegalArgumentException（日志里的"试 Peer 抛异常"）。
+                    for (java.lang.reflect.Method cand : cls.getDeclaredMethods()) {
+                        if (!"getPeerDialogId".equals(cand.getName())) continue;
+                        if (cand.getParameterTypes().length != 1) continue;
+                        if (!java.lang.reflect.Modifier.isStatic(cand.getModifiers())) continue;
+                        if (!cand.getParameterTypes()[0].isInstance(peer)) continue;
+                        pdCands.add(cand);
+                    }
+                } catch (Throwable ignored) {}
+            }
             int tried = 0;
             for (java.lang.reflect.Method mm : pdCands) {
                 tried++;
@@ -21331,16 +21712,33 @@ public final class TGAutoSignCore {
                     diagCmd("试 " + mm.getParameterTypes()[0].getSimpleName() + " 抛异常: " + t);
                 }
             }
-            diagCmd("DialogObject.getPeerDialogId 候选数=" + tried);
-            // 兜底：把 peer 的字段全打出来，看真实字段名
+            // 2026-12-04 降噪：候选数=0 与 peer 字段全量 dump 原来**每条命令都刷**，
+            //   而 peer 只有 TL_inputPeerUser / TL_inputPeerChannel / TL_inputPeerSelf 三种。
+            //   现在每个 peer 类只记一次；真要深挖时它们仍在（信息没丢）。
+            // 2026-12-04：InputPeer（TL_inputPeerUser/Channel）与 Peer 是兄弟类型，
+            //   DialogObject 只有 (Peer)->long 重载 —— 这种情况**本来**就该走字段兜底，
+            //   不是异常，也不该刷警告（真机实测每条命令都在提示「未解析到方法」）。
+            boolean _isInputPeer = false;
             try {
-                StringBuilder sb = new StringBuilder();
-                for (java.lang.reflect.Field f : peer.getClass().getFields()) {
-                    try { sb.append(f.getName()).append("=").append(f.get(peer)).append(" "); }
-                    catch (Throwable ignored) {}
-                }
-                diagCmd("peer 字段: " + sb);
+                Class<?> ip = classEx("org.telegram.tgnet.TLRPC$InputPeer");
+                _isInputPeer = ip != null && ip.isInstance(peer);
             } catch (Throwable ignored) {}
+            if (tried == 0 && !_isInputPeer) {
+                logOnce("pd0:" + peer.getClass().getName(), LV_WARN,
+                        "[命令清理] DialogObject.getPeerDialogId 未解析到方法（peer="
+                        + peer.getClass().getSimpleName() + "），走 peer 字段兜底");
+                if (!_isInputPeer) try {
+                    StringBuilder sb = new StringBuilder();
+                    for (java.lang.reflect.Field f : peer.getClass().getFields()) {
+                        String fn = f.getName();
+                        if (fn.startsWith("FLAG_")) continue;      // 30 个 FLAG 位纯噪音
+                        if ("constructor".equals(fn) || "access_hash".equals(fn)) continue;
+                        try { sb.append(fn).append("=").append(f.get(peer)).append(" "); }
+                        catch (Throwable ignored) {}
+                    }
+                    logOnce("pdf:" + peer.getClass().getName(), LV_WARN, "[命令清理] peer 字段: " + sb);
+                } catch (Throwable ignored) {}
+            }
             for (java.lang.reflect.Method mm : cls.getDeclaredMethods()) {
                 if (!"getPeerDialogId".equals(mm.getName())) continue;
                 if (mm.getParameterTypes().length != 1) continue;
@@ -22052,7 +22450,18 @@ public final class TGAutoSignCore {
 
     private void doExportLog(Activity act) {
             try {
-                List<LogLine> all = mergedLog(4000);
+                // 2026-12-04：导出优先取业务日志。
+                //   旧实现 mergedLog(4000) 的预算会被 evt2 诊断噪音吃掉八成，
+                //   导出的文件里几乎没有签到记录（用户实测）。
+                //   现在先读 12000 行、剔掉诊断噪音后再截断，保证签到记录一定在里面。
+                List<LogLine> rawAll = mergedLog(12000);
+                final boolean diagOn = diagDiskOn();
+                List<LogLine> all = new java.util.ArrayList<LogLine>();
+                for (LogLine l : rawAll) {
+                    if (!diagOn && isDiagNoise(String.valueOf(l.msg))) continue;
+                    all.add(l);
+                }
+                if (all.size() > 4000) all = new java.util.ArrayList<LogLine>(all.subList(all.size() - 4000, all.size()));
                 if (all.isEmpty()) { toast("暂无日志可导出"); return; }
                 // 2026-10-06 降噪：导出默认**不含 [调试]**。
                 // 实测原导出 2575 行里 825 行是 [调试]（32%），
