@@ -68,10 +68,11 @@ def main():
     # ── ① 带 account 参数的方法里注入全局镜像读取 ──
     def m1(t):
         # 在 sendWake(Object peer, int account) 里注入 WINDOW 读取
-        return t.replace(
-            'setFieldVal(req, "message", WAKE_CMD);',
-            'setFieldVal(req, "message", WAKE_CMD);\n        String _inj1 = WINDOW;',
-            1)
+        #   锚点用「按账号读唤醒命令」那一行（2026-12-06 整改后的稳定点）
+        anchor = 'setFieldVal(req, "message", cfgStrOf(account, "wake_cmd", ""));'
+        if anchor not in t:
+            anchor = 'setFieldVal(req, "message", WAKE_CMD);'
+        return t.replace(anchor, anchor + '\n        String _inj1 = WINDOW;', 1)
     case("①account 参数 + 全局镜像读取", m1, True, 'A')
 
     # ── ② 带 prefix 参数的方法里注入违规读取 ──

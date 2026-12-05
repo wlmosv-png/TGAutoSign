@@ -3198,7 +3198,7 @@ public final class TGAutoSignCore {
                     if (today.equals(prefs.getString(kLast(prefix, id), ""))) continue;   // 已签
                     // 「今日已放弃」必须按天判（2026-10-03）：缺日期检查时，
                     // 昨天用满重试的目标今天会被当成"已了结"，摘要提前发出。
-                    if (prefs.getInt(kRetry(prefix, id), 0) >= RETRY_LIMIT
+                    if (prefs.getInt(kRetry(prefix, id), 0) >= cfgIntOf(accountOfPrefix(prefix), "retry", 5)
                             && today.equals(prefs.getString(kRetryDay(prefix, id), ""))) continue;
                     // 发送次数已达上限：同样算"今天了结"（等用户处置，不再自动发）
                     if (isSendAttemptsExhausted(prefix, id)) continue;
@@ -3374,15 +3374,21 @@ public final class TGAutoSignCore {
      */
     private void maybePlaySignSound(int account, int kind) {
         try {
-            if (!SOUND_ON) return;
-            if (kind == SoundGate.KIND_ROUND_DONE && !SOUND_ON_ROUND) return;
+            // 2026-12-06 修（审计 C-3 升级，P1）：按 **account** 读音效配置。
+            //   A 关音效、B 开音效；停在 B 时 A 的目标签成功
+            //   → 读全局 SOUND_ON（B 的 true）→ A 也响；反之 A 该响却不响。
+            if (!cfgBoolOf(account, "sound", true)) return;
+            if (kind == SoundGate.KIND_ROUND_DONE
+                    && !cfgBoolOf(account, "sound_round", false)) return;
             final String day = todayStr();
             final String key = accountPrefix(account) + "sound_" + kind;
             if (day.equals(prefs.getString(key, ""))) return;              // ② 当天已响
             java.util.Calendar c = java.util.Calendar.getInstance();
             int nowMin = c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE);
             boolean silent = SignSound.isSilent(appContext);               // ④ 静音/勿扰
-            if (!SoundGate.allow(true, true, false, nowMin, SOUND_FROM, SOUND_TO, silent)) {
+            if (!SoundGate.allow(true, true, false, nowMin,
+                    cfgIntOf(account, "sound_from", 8 * 60),
+                    cfgIntOf(account, "sound_to", 23 * 60), silent)) {
                 // 2026-10-27：这条以前是 logd（默认不落盘）→ 用户"签到没声音"时完全查不到原因。
                 logw("[音效] 不响：" + (silent ? "静音/勿打扰" : "时段 " + SoundGate.fmtHM(nowMin) + " 之外")
                      + (SignSound.notificationVolumeZero(appContext) ? "；且通知音量为 0" : ""));
@@ -3394,9 +3400,10 @@ public final class TGAutoSignCore {
                 SOUND_PLAYED.remove(token);
                 return;
             }
-            SignSound.play(appContext, SOUND_STYLE);
+            final int _sStyle = cfgIntOf(account, "sound_style", SoundGate.STYLE_GLASS);
+            SignSound.play(appContext, _sStyle);
             logw("[音效] 签到提示音（" + (kind == SoundGate.KIND_FIRST_SIGN ? "首次签成功" : "全部签完")
-                 + "·" + SoundGate.styleName(SOUND_STYLE) + "）账号" + accountLabel(account));
+                 + "·" + SoundGate.styleName(_sStyle) + "）账号" + accountLabel(account));
         } catch (Throwable t) { noteSwallowed("maybePlaySignSound", t); }
     }
 
@@ -3411,7 +3418,8 @@ public final class TGAutoSignCore {
             // 真机排障用：能一眼看出「这次为什么没发」以及读到的开关值。
             logOnce("savedmsg_guard:" + todayStr() + ":" + account,
                     LV_WARN, "[收藏夹] 账号" + accountLabel(account)
-                    + " 发送被拦截（收藏夹开关=false 通知总开关=" + NOTIFY_ON + "）");
+                    + " 发送被拦截（收藏夹开关=false 通知总开关="
+                    + cfgBoolOf(account, "notify", true) + "）");
             return;
         }
         try {
@@ -3440,7 +3448,7 @@ public final class TGAutoSignCore {
                 .putString(prefix + "fail_laststamp_" + id, today)
                 .putInt(prefix + "fail_streak_" + id, streak)
                 .apply();
-            if (streak < FAIL_ALERT_DAYS) return;
+            if (streak < cfgIntOf(account, "fail_alert_days", 3)) return;   // 2026-12-06 按账号读
             String ak = prefix + "fail_alert_" + id;
             if (today.equals(prefs.getString(ak, ""))) return;
             prefs.edit().putString(ak, today).apply();
@@ -3480,7 +3488,8 @@ public final class TGAutoSignCore {
                 // 同上：账号级开关值变化时留痕，供真机验收核对「读到的是谁的值」。
                 logOnce("savedmsg_off:" + todayStr() + ":" + acc + ":" + savedMsgOnFor(acc),
                         LV_WARN, "[收藏夹] 账号" + accountLabel(acc) + " 摘要不发送（收藏夹开关="
-                        + savedMsgOnFor(acc) + " 通知总开关=" + NOTIFY_ON + "）");
+                        + savedMsgOnFor(acc) + " 通知总开关="
+                        + cfgBoolOf(acc, "notify", true) + "）");
                 return;
             }
             final String nk = "jmb_notified_" + acc;
@@ -3508,7 +3517,8 @@ public final class TGAutoSignCore {
 
     private void notifySummary(final int acc) {
         try {
-            if (!NOTIFY_ON) return;
+            // 2026-12-06 修：按 **acc** 读通知开关（旧代码读全局镜像）。
+            if (!cfgBoolOf(acc, "notify", true)) return;
             String prefix = accountPrefix(acc);
             List<Map<String, Object>> list = new ArrayList<>();
             loadTargetsInto(prefix, list);
@@ -3533,7 +3543,7 @@ public final class TGAutoSignCore {
                 else if (!isSnoozed(prefix, id)) auto.add(Lang.tf("{0}（待签）", nm));
             }
             int bad = needYou.size() + auto.size();
-            if (NOTIFY_FAIL_ONLY && bad == 0) return;
+            if (cfgBoolOf(acc, "notify_fail_only", false) && bad == 0) return;
 
             StringBuilder sb = new StringBuilder();
             sb.append(Lang.tf("TGAutoSign 每日摘要 · {0}", accountLabel(acc))).append("\n");
@@ -4773,7 +4783,11 @@ public final class TGAutoSignCore {
         Class<?> sendCls = classEx("org.telegram.tgnet.TLRPC$TL_messages_sendMessage");
         Object req = newTlObject(sendCls);
         setFieldVal(req, "peer", peer);
-        setFieldVal(req, "message", WAKE_CMD);
+        // 2026-12-06 修（审计 C-4，P1）：按**该账号**的唤醒命令发送。
+        //   事故：A 配 /start、B 配 /menu；停在 B 时为 A 发送 → 实际发 /menu
+        //   → A 的 bot 不认 → 拿不到回调按钮 → 当天签不上，且日志看不出原因
+        //   （命令确实发出去了，只是内容属于另一个账号）。
+        setFieldVal(req, "message", cfgStrOf(account, "wake_cmd", ""));
         setFieldVal(req, "random_id", random.nextLong());
         Object cm = staticInvoke(classEx("org.telegram.tgnet.ConnectionsManager"), "getInstance",
             new Class<?>[]{int.class}, new Object[]{account});
@@ -6520,7 +6534,7 @@ public final class TGAutoSignCore {
             final String _rdDay = prefs.getString(kRetryDay(_pp, _eid0), "");
             final int _retries0 = todayStr().equals(_rdDay)
                     ? prefs.getInt(kRetry(_pp, _eid0), 0) : 0;
-            final boolean _giveUp = _retries0 >= RETRY_LIMIT;
+            final boolean _giveUp = _retries0 >= cfgIntOf(accountOfPrefix(_pp), "retry", 5);
             final boolean _backoff = System.currentTimeMillis()
                     < prefs.getLong(kRetryAt(_pp, _eid0), 0L);
             boolean _needsAction = isPendingConfirm(_pp, _eid0)
@@ -7492,7 +7506,10 @@ public final class TGAutoSignCore {
         // 有七八个 return 全是 logd（默认不落盘）→ 事后完全无从下手。
         // 现在：只要文本沾点签到味（含任意关键词），无论最终学没学都落盘一行并去重。
         // 闲聊不触发，不刷屏。
-        if (!AUTO_LEARN_NET || !LEARN_ENABLED) return;
+        // 2026-12-06 修（审计 C-6，P1）：按 **account** 读学习开关。
+        //   事故：A 配「关键词=签到」、B 留空；停在 B 时为 A 学习
+        //   → 用 B 的空关键词（= 全收）→ 把 A 的无关消息学成签到目标。
+        if (!cfgBoolOf(account, "autolearn_net", true) || !LEARN_ENABLED) return;
         if (text == null) return;
         if (did == 0) return;   // 群 ID 是负数，合法
         // ── 2026-10-16：模块自己刚发的文本，绝不能再被自己学一遍 ──
@@ -7533,8 +7550,10 @@ public final class TGAutoSignCore {
         if (isBotPre && isBotBlocked(did)) { if (_kb) jlog("[候选] uid=" + did + " msg=" + t + "（命中「排除的 bot」，不自动添加）"); return; }
         String exHit = excludeHit(t);
         if (exHit != null) { if (_kb) jlog("[候选] uid=" + did + " msg=" + t + "（命中排除规则「" + exHit + "」，不自动添加）"); return; }
-        if (LEARN_KEYWORDS != null && LEARN_KEYWORDS.trim().length() > 0) {
-            String[] kws = LEARN_KEYWORDS.split(",");
+        // 2026-12-06：关键词同样按 account 读（审计 C-6）
+        final String _kws = cfgStrOf(account, "keywords", "");
+        if (_kws != null && _kws.trim().length() > 0) {
+            String[] kws = _kws.split(",");
             boolean matched = false;
             for (String kw : kws) {
                 if (kw.trim().length() > 0 && t.toLowerCase().contains(kw.trim().toLowerCase())) {
@@ -7569,7 +7588,7 @@ public final class TGAutoSignCore {
             if (_kb) jlog("[候选] uid=" + did + " msg=" + t + "（非bot，不自动添加）");
             return;
         }
-        if (AUTO_LEARN_NET_CONFIRM) {
+        if (cfgBoolOf(account, "autolearn_net_confirm", true)) {   // 2026-12-06 按账号读
             // 2026-10-19：处理待添加期间**暂停入池**。
             // 否则用户边忽略边有新候选冒进来（「忽略几个又出来几个」）。
             // 判定链照常跑，只是不往待添加里塞 —— 等用户关掉待添加框再恢复。
@@ -8078,7 +8097,11 @@ public final class TGAutoSignCore {
                 synchronized (panelHitBusy){ panelHitBusy.remove(did); }
                 try {
                     String prefix=accountPrefix(fAcc);
-                    if (!inWindow() && !inMissBackTime()) { logOnce("panelwin_out2:" + did, LV_DEBUG, "[面板事件] " + did + " 窗口外且非补签时段，跳过补签"); return; }
+                    // 2026-12-06 修（审计 C-5，P1）：窗口/补签一律按 **fAcc** 判定。
+                    //   事故：A 定时开、B 定时关；停在 B 时 A 的 bot 推新面板
+                    //   → 旧代码用当前 UI 账号(B)的窗口判定 → 走「非定时」分支
+                    //   → 绕过 A 的时刻表提前签；反之 A 会永远签不上。
+                    if (!inWindowOf(fAcc) && !inMissBackTimeOf(fAcc)) { logOnce("panelwin_out2:" + did, LV_DEBUG, "[面板事件] " + did + " 窗口外且非补签时段，跳过补签"); return; }
                     List<Map<String, Object>> list=new ArrayList<>();
                     loadTargetsInto(prefix, list);
                     for (Map<String, Object> m:list){
@@ -8086,13 +8109,14 @@ public final class TGAutoSignCore {
                         String id=entryId(m);
                         if (todayStr().equals(prefs.getString(prefix+"last_"+id, ""))) continue;
                         // 定时模式下收口到时刻表：计划时刻未到不签；已过点且未开补签也不签
-                        if (TIMER_ENABLED) {
+                        // 2026-12-06：改按 fAcc 判定（审计 C-5）
+                        if (timerOf(fAcc)) {
                             int planMin = timerPlanMin(prefix, id);
                             java.util.Calendar cc = java.util.Calendar.getInstance();
                             int nowMin = cc.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cc.get(java.util.Calendar.MINUTE);
                             if (planMin < 0) { logd("[面板事件] "+did+" 定时模式无计划时刻，跳过"); break; }
                             if (planMin > nowMin) { logd("[面板事件] "+did+" 定时模式计划 "+String.format("%02d:%02d", planMin/60, planMin%60)+" 未到，交给时刻表"); break; }
-                            if (!MISS_BACK) { logd("[面板事件] "+did+" 定时模式已过点且未开补签，跳过"); break; }
+                            if (!missBackOf(fAcc)) { logd("[面板事件] "+did+" 定时模式已过点且未开补签，跳过"); break; }
                             logd("[面板事件] "+did+" 定时模式已过点，开启补签：立即补");
                             sendSign(m, fAcc);
                             break;
@@ -8486,7 +8510,8 @@ public final class TGAutoSignCore {
                                             return null;
                                         }
                                         // 重发 2 次仍失效 → 真有问题的按钮
-                                        prefs.edit().putInt(kRetry(fPrefix, fId), RETRY_LIMIT)
+                                        prefs.edit().putInt(kRetry(fPrefix, fId),
+                                                cfgIntOf(ctx.account, "retry", 5))
                                              .putString(kRetryDay(fPrefix, fId), todayStr()).apply();
                                         loge("按钮反复失效（第 " + _rt + " 次，" + errText + "）：已停止重试 " + fId);
                                         // 三步各自独立 try：任一步抛异常都不能让状态卡在「已发出」。
@@ -8526,7 +8551,8 @@ public final class TGAutoSignCore {
                                     // 保留 kRetry=RETRY_LIMIT 表示不再自动试，但 kLast 必须为空，
                                     // 否则界面把失败当成功，用户只能去翻日志。
                                     prefs.edit().remove(kLast(fPrefix, fId))
-                                         .putInt(kRetry(fPrefix, fId), RETRY_LIMIT)
+                                         .putInt(kRetry(fPrefix, fId),
+                                                 cfgIntOf(ctx.account, "retry", 5))
                                          .putString(kRetryDay(fPrefix, fId), todayStr()).apply();
                                     loge("签到永久失败 " + dialogId + " : " + errText + "（今日放弃）");
                                     noteFailStreak(fAccount, fPrefix, fId, dialogId, errText);
@@ -8809,7 +8835,8 @@ public final class TGAutoSignCore {
                                     } else if (_v == SignLogic.V_FAILED) {
                                         prefs.edit().remove(kLast(fPrefix, fId))
                                              .putInt(kRetry(fPrefix, fId), Math.min(
-                                                     prefs.getInt(kRetry(fPrefix, fId), 0) + 1, RETRY_LIMIT))
+                                                     prefs.getInt(kRetry(fPrefix, fId), 0) + 1,
+                                                     cfgIntOf(ctx.account, "retry", 5)))
                                              .putString(kRetryDay(fPrefix, fId), todayStr()).apply();
                                         loge("【就地对答】" + fId + " 返回命中失败词「" + _hit + "」→ 未签成功: " + clip(ans, 40));
                                         noteFailStreak(fAccount, fPrefix, fId, fDialogId, "返回: " + clip(ans, 40));
@@ -8843,7 +8870,9 @@ public final class TGAutoSignCore {
                                 // 请求成功 != 签到成功；这里绝不再计入成功统计。
                                 // 若 callback answer 本身包含明确结果，上面的就地判定已经记账；否则等待 update。
                                 // 定时模式：签到成功立即推进下一个目标（原来等 30 分钟轮询，有滞后）
-                                if (TIMER_ENABLED) { mainHandler.post(new Runnable(){ @Override public void run(){ try { kickSchedule(); } catch (Throwable _e17) { noteSwallowed("sendSign", _e17); } } }); }
+                                // 2026-12-06 修（审计 C-7）：本方法已持有 ctx，必须按 ctx.account 判定。
+                                //   旧代码读全局 TIMER_ENABLED —— 同一方法里身份分裂。
+                                if (timerOf(ctx.account)) { mainHandler.post(new Runnable(){ @Override public void run(){ try { kickSchedule(); } catch (Throwable _e17) { noteSwallowed("sendSign", _e17); } } }); }
                                 mainHandler.post(new Runnable(){ @Override public void run(){ try { syncNow(); } catch (Throwable _e18) { noteSwallowed("sendSign", _e18); } } });
                                 setCtxTrace("");
                             }
@@ -9028,7 +9057,8 @@ public final class TGAutoSignCore {
                 gate.signedToday = today.equals(prefs.getString(kLast(prefix, id), ""));
                 gate.inFlight = isPendingFresh(prefix, id);
                 gate.sentPendingFresh = isSentPendingFresh(prefix, id);
-                gate.retryExhausted = retries >= RETRY_LIMIT;
+                // 2026-12-06 修（审计 C-1，P1）：按**该批次账号**的上限判定。
+                gate.retryExhausted = retries >= cfgIntOf(account, "retry", 5);
                 gate.inBackoff = now < prefs.getLong(kRetryAt(prefix, id), 0L);
                 gate.disabled = isBotBlocked(entryDid(m)) || isSnoozed(prefix, id) || isFrozen(prefix, id)
                         || isDailyBlocked(prefix, id) || isPermanentFailedToday(prefix, id);
@@ -9057,8 +9087,10 @@ public final class TGAutoSignCore {
                     }
                     continue;
                 }
-                if (!force && dailyUsed(account) >= DAILY_CAP) {
-                    logw("[" + reason + "] " + accountLabel(account) + " 今日动作已达上限 " + DAILY_CAP + "，本轮停止");
+                // 2026-12-06 修（审计 C-2）：DAILY_CAP 按账号读取。
+                final int _cap = cfgIntOf(account, "daycap", 60);
+                if (!force && dailyUsed(account) >= _cap) {
+                    logw("[" + reason + "] " + accountLabel(account) + " 今日动作已达上限 " + _cap + "，本轮停止");
                     break;
                 }
                 todo.add(m);
@@ -9261,7 +9293,7 @@ public final class TGAutoSignCore {
                 if (state < 0) {
                     String rdDay = prefs.getString(kRetryDay(prefix, id), "");
                     int retries = todayStr().equals(rdDay) ? prefs.getInt(kRetry(prefix, id), 0) : 0;
-                    if (retries >= RETRY_LIMIT) {
+                    if (retries >= cfgIntOf(accountOfPrefix(prefix), "retry", 5)) {
                         state = RS_SENDFAIL;
                         note = Lang.tf("今日重试已用尽（{0} 次），可手动重试或忽略", retries);
                     } else if (System.currentTimeMillis() < prefs.getLong(kRetryAt(prefix, id), 0L)) {
@@ -9699,7 +9731,8 @@ public final class TGAutoSignCore {
                 int seen = prefs.getInt(dkey, 0);
                 if (seen > 0 && !todayStr().equals(prefs.getString(dkey + "_d", ""))) seen = 0;
 
-                if (cur >= RETRY_LIMIT) {   // 已达上限：不再排重试，明确标注今日放弃
+                final int _rlim = cfgIntOf(account, "retry", 5);
+                if (cur >= _rlim) {   // 已达上限：不再排重试，明确标注今日放弃
                     prefs.edit().putLong(kRetryAt(prefix, id), 0L).apply();
                     logw(why + "：" + targetTitle(entryDid(entry)) + " · " + accountLabel(account)
                             + " · 今日已试 " + cur + " 次达上限，今日不再重试"
@@ -9714,10 +9747,10 @@ public final class TGAutoSignCore {
                 prefs.edit().putInt(dkey, seen + 1).putString(dkey + "_d", todayStr()).apply();
                 if (seen < 2) {
                     logw(why + "：" + targetTitle(entryDid(entry)) + " · " + accountLabel(account)
-                            + " · 第 " + (cur + 1) + "/" + RETRY_LIMIT + " 次，" + (wait / 60000L) + " 分钟后再试");
+                            + " · 第 " + (cur + 1) + "/" + _rlim + " 次，" + (wait / 60000L) + " 分钟后再试");
                 } else {
                     logd("（已折叠）" + why + " · " + targetTitle(entryDid(entry))
-                            + " · 第 " + (cur + 1) + "/" + RETRY_LIMIT + " 次");
+                            + " · 第 " + (cur + 1) + "/" + _rlim + " 次");
                 }
             } catch (Throwable t) { logd("记录失败状态异常: " + t); }
         }
@@ -9951,7 +9984,7 @@ public final class TGAutoSignCore {
         /* 跨天重置（2026-09-30）：昨天撞上限的，今天不算"已放弃" */
         String _rd = prefs.getString(kRetryDay(prefix, id), "");
         int retries = today.equals(_rd) ? prefs.getInt(kRetry(prefix, id), 0) : 0;
-        if (retries >= RETRY_LIMIT) return Lang.tr("已放弃");
+        if (retries >= cfgIntOf(accountOfPrefix(prefix), "retry", 5)) return Lang.tr("已放弃");
         long retryAt = prefs.getLong(kRetryAt(prefix, id), 0);
         if (System.currentTimeMillis() < retryAt) return Lang.tr("退避中");
         // 「已发出、正在等结果」：以前没有这个状态，请求发出后仍显示"待签" ——
@@ -17711,7 +17744,8 @@ public final class TGAutoSignCore {
             // 重试计数**按天**判定（2026-10-03 修）：原先不查 retry_day_，
             // 昨天的计数在今天仍算"已用尽"，会让本方法错误地拒绝转换。
             // 同文件 skipScheduling 早就带了日期检查，这里当时漏了。
-            boolean retryExhausted = prefs.getInt(kRetry(prefix, id), 0) >= RETRY_LIMIT
+            boolean retryExhausted = prefs.getInt(kRetry(prefix, id), 0)
+                    >= cfgIntOf(accountOfPrefix(prefix), "retry", 5)
                     && todayStr().equals(prefs.getString(kRetryDay(prefix, id), ""));
             boolean sentToday = stateStore.isOptimisticToday(prefix, id);
             int attempts = sendAttemptsToday(prefix, id);
@@ -17848,7 +17882,9 @@ public final class TGAutoSignCore {
             String cur = prefs.getString(Keys.okWordsGlobal(), "");
             String merged = mergeWords(cur, new String[]{word});
             prefs.edit().putString(Keys.okWordsGlobal(), merged).commit();
-            if (!JUDGE_USE_CUSTOM) {
+            // 2026-12-06 修：按该目标所属账号判定（prefix 已带账号）。
+            //   旧代码读全局 JUDGE_USE_CUSTOM —— 账号 A 的开关状态决定账号 B 是否被自动打开。
+            if (!cfgBoolOf(accountOfPrefix(prefix), "judge_custom", false)) {
                 JUDGE_USE_CUSTOM = true;
                 { android.content.SharedPreferences.Editor _e=prefs.edit(); putCfg(_e,"judge_custom",true); _e.commit(); }
             }
@@ -17877,7 +17913,7 @@ public final class TGAutoSignCore {
             //（实测 21:53:45 确认，21:54:17 照发，21:54:35 又 timeout）。
             prefs.edit()
                  .remove(kPendingConfirm(prefix, id))
-                 .putInt(kRetry(prefix, id), RETRY_LIMIT)
+                 .putInt(kRetry(prefix, id), cfgIntOf(accountOfPrefix(prefix), "retry", 5))
                  .putString(kRetryDay(prefix, id), todayStr())
                  .remove(kRetryAt(prefix, id))
                  .putString(prefix + "pendcfm_note_" + id, todayStr() + "|用户确认已签")
@@ -17973,7 +18009,7 @@ public final class TGAutoSignCore {
     private void pendConfirmIgnoreToday(String prefix, String id, long did) {
         try {
             prefs.edit().remove(kPendingConfirm(prefix, id))
-                 .putInt(kRetry(prefix, id), RETRY_LIMIT)      // = 今日放弃，不再自动试
+                 .putInt(kRetry(prefix, id), cfgIntOf(accountOfPrefix(prefix), "retry", 5))      // = 今日放弃，不再自动试
                  .putString(kRetryDay(prefix, id), todayStr())
                  .putString(prefix + "pendcfm_note_" + id, todayStr() + "|用户忽略今天")
                  .apply();
@@ -18030,7 +18066,7 @@ public final class TGAutoSignCore {
             // 今日重试已用尽：与 SignLogic.decideSign 的非 manual 分支同义。
             // 缺这一条时，「忽略今天 / 确认已签」写的 RETRY_LIMIT 拦不住补签通道 ——
             // sweepDue 会照样排任务（用户实测：点完忽略今天又冒出补签排期）。
-            if (prefs.getInt(kRetry(prefix, id), 0) >= RETRY_LIMIT
+            if (prefs.getInt(kRetry(prefix, id), 0) >= cfgIntOf(accountOfPrefix(prefix), "retry", 5)
                     && todayStr().equals(prefs.getString(kRetryDay(prefix, id), ""))) return true;
             // 当日发送次数已达硬上限：不再排期，避免"排一次→发送被拒→再排"空转
             //（2026-10-03）。sendSign 里还有同一道闸，这里只是提前收敛、少刷日志。
@@ -18463,7 +18499,7 @@ public final class TGAutoSignCore {
     /** 指定账号的摘要是否可发：账号收藏夹开关 ∧ 通知总开关（保持既有产品语义）。 */
     private boolean canSendSavedSummaryFor(int account) {
         return io.github.wlmosv_png.tgautosign.savedmsg.SavedMsgPolicy
-                .canSendSummary(prefsFlags, account, NOTIFY_ON);
+                .canSendSummary(prefsFlags, account, cfgBoolOf(account, "notify", true));
     }
 
     /**
@@ -19137,7 +19173,7 @@ public final class TGAutoSignCore {
                     if (System.currentTimeMillis() < retryAt) continue;
                     // 重试计数按天判（2026-10-03 修）：原先不查 retry_day_，
                     // 昨天用满的计数会让今天的补签直接不排 —— 少签一天且无提示。
-                    if (prefs.getInt(kRetry(prefix, id), 0) >= RETRY_LIMIT
+                    if (prefs.getInt(kRetry(prefix, id), 0) >= cfgIntOf(_schedAcc, "retry", 5)
                             && todayStr().equals(prefs.getString(kRetryDay(prefix, id), ""))) continue;
                     // 发送次数已达上限：今天不再补，等用户处置（与 sendSign 同一道闸）
                     if (isSendAttemptsExhausted(prefix, id)) continue;
@@ -20053,7 +20089,11 @@ public final class TGAutoSignCore {
                     try {
                         int m = cur[0];
                         big.setText(String.format("%02d:%02d", m / 60, m % 60));
-                        int[] rm = SignLogic.resolveSignMinute(m, SignLogic.windowRangeAny(WINDOW));
+                        // 2026-12-06 修：按该 sheet 的 prefix 所属账号的窗口夹取。
+                        //   旧代码用全局 WINDOW —— 给 A 设 08:00 时预览的
+                        //   「实际会在 XX:XX 执行」是错的（A/B 窗口可能不同）。
+                        int[] rm = SignLogic.resolveSignMinute(m,
+                                SignLogic.windowRangeAny(cfgStrOf(accountOfPrefix(prefix), "window", "")));
                         if (rm[1] == 1) {
                             preview.setText(Lang.tf("超出时间窗口，实际会在 {0} 执行", hhmm(rm[0])));
                             preview.setTextColor(Theme.termAmber(act));
@@ -20245,7 +20285,8 @@ public final class TGAutoSignCore {
                         prefs.edit().putInt(Keys.signAt(prefix, id), cur[0]).apply();
                         // 2026-10-22：立刻把今天这条计划改掉并重挂任务，
                         // 否则当天仍按旧时刻走（用户实测「设了没生效」）。
-                        int[] rm = SignLogic.resolveSignMinute(cur[0], SignLogic.windowRangeAny(WINDOW));
+                        int[] rm = SignLogic.resolveSignMinute(cur[0],
+                                SignLogic.windowRangeAny(cfgStrOf(accountOfPrefix(prefix), "window", "")));
                         boolean patched = patchPlanMinute(prefix, id, rm[0]);
                         try { kickSchedule(); } catch (Throwable ignored) {}
                         if (patched) toast(Lang.tf("已设为每天 {0}，今日计划已更新", hhmm(cur[0])));
@@ -23520,7 +23561,8 @@ public final class TGAutoSignCore {
     private void deleteOwnSentMessage(final int account, final String prefix,
                                       final String tid, final long dialogId) {
         try {
-            if (!DEL_AFTER_SIGN) return;
+            // 2026-12-06 修：按该账号读「签到成功后删除指令」开关。
+            if (!cfgBoolOf(account, "del_after_sign", false)) return;
             final int sentId = (int) numLong(prefix + "msg_id_" + tid, 0L);
             if (sentId <= 0) return;
             // 只删私聊 / 群聊里「我们发的」这类，交给 TG 自己判定权限；
@@ -25202,7 +25244,9 @@ public final class TGAutoSignCore {
             boolean blocked = bumpFailsToday(prefix, id, false);
             prefs.edit().remove(kLast(prefix, id))
                  .remove(Keys.signedAt(prefix, id))
-                 .putInt(kRetry(prefix, id), blocked ? RETRY_LIMIT : Math.min(cur + 1, RETRY_LIMIT))
+                 .putInt(kRetry(prefix, id),
+                         blocked ? cfgIntOf(accountOfPrefix(prefix), "retry", 5)
+                                 : Math.min(cur + 1, cfgIntOf(accountOfPrefix(prefix), "retry", 5)))
                  .putLong(kRetryAt(prefix, id), System.currentTimeMillis() + backoffDelay(Math.max(cur, 1)))
                  .putString(kRetryDay(prefix, id), todayStr()).commit();
             noteFailStreak(accountOfPrefix(prefix), prefix, id, did, why);
@@ -26382,7 +26426,7 @@ public final class TGAutoSignCore {
                                 // 只清 last_ 会留下「有签到时刻却没签」的撕裂态，
                                 // 界面上就是"明明成功了却要你手动确认"（用户实测踩到）。
                                 .remove(Keys.signedAt(prefix, id))
-                                .putInt(kRetry(prefix, id), blocked ? RETRY_LIMIT : cur + 1)
+                                .putInt(kRetry(prefix, id), blocked ? cfgIntOf(accountOfPrefix(prefix), "retry", 5) : cur + 1)
                                 .putLong(kRetryAt(prefix, id), System.currentTimeMillis() + backoffDelay(Math.max(cur, 1)))
                                 .putString(kRetryDay(prefix, id), todayStr())
                                 .commit();
@@ -26449,7 +26493,8 @@ public final class TGAutoSignCore {
                                 clearSendAttempts(prefix, id);
                                 prefs.edit().remove(kLast(prefix, id))
                                      .remove(Keys.signedAt(prefix, id))
-                                     .putInt(kRetry(prefix, id), blocked ? RETRY_LIMIT : cur + 1)
+                                     .putInt(kRetry(prefix, id),
+                                             blocked ? cfgIntOf(accountOfPrefix(prefix), "retry", 5) : cur + 1)
                                      .putLong(kRetryAt(prefix, id),
                                               System.currentTimeMillis() + backoffDelay(Math.max(cur, 1)))
                                      .putString(kRetryDay(prefix, id), todayStr()).commit();
@@ -26512,7 +26557,8 @@ public final class TGAutoSignCore {
                                         boolean blockedP = bumpFailsToday(prefix, pid, false);
                                         clearSendAttempts(prefix, pid);
                                         prefs.edit().remove(kLast(prefix, pid))
-                                             .putInt(kRetry(prefix, pid), blockedP ? RETRY_LIMIT : curP + 1)
+                                             .putInt(kRetry(prefix, pid),
+                                                     blockedP ? cfgIntOf(accountOfPrefix(prefix), "retry", 5) : curP + 1)
                                              .putLong(kRetryAt(prefix, pid),
                                                       System.currentTimeMillis() + backoffDelay(Math.max(curP, 1)))
                                              .putString(kRetryDay(prefix, pid), todayStr()).commit();

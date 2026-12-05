@@ -285,12 +285,13 @@ if [ "${TGAS_SKIP_ACCT_ISOLATION:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/check-acco
   echo "== 账号配置隔离 G11（反假阳性自测）=="
   python3 "$TGAS_SRC/tools/check-account-isolation.py" --selftest || {
     echo "FATAL: G11 反假阳性自测失败（门禁本身不可信）" >&2; exit 1; }
-  echo "== 账号配置隔离 G11（存量扫描）=="
-  # 2026-12-06：本轮只建门禁，不修 C-1~C-7（用户明确要求）。
-  #   故此处用 --baseline：打印全部违规、不阻断构建。
-  #   待 C-1~C-7 整改完成后，把 --baseline 去掉即变成硬门禁。
-  python3 "$TGAS_SRC/tools/check-account-isolation.py" --baseline || {
-    echo "FATAL: G11 扫描失败（脚本自身异常）" >&2; exit 1; }
+  echo "== 账号配置隔离 G11（硬门禁）=="
+  # 2026-12-06：40 处存量已全部整改（40 → 0），此处转为**硬门禁**。
+  #   任何新引入的「已拿到账号身份却读全局镜像」都会立刻让构建失败。
+  #   规则见 tools/check-account-isolation.py 头注释；豁免只有 6 个方法，
+  #   每个都在 EXEMPT_METHODS 里写明了理由与源码位置。
+  python3 "$TGAS_SRC/tools/check-account-isolation.py" || {
+    echo "FATAL: 账号配置隔离 G11 未通过（临时跳过：TGAS_SKIP_ACCT_ISOLATION=1）" >&2; exit 1; }
 fi
 
 # ── 写 last_ 的依据门禁（2026-10-23 新增，事故驱动）──
