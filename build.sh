@@ -129,6 +129,37 @@ if [ "${TGAS_SKIP_JUDGESET:-0}" != 1 ]; then
   fi
 fi
 
+# ── 账号配置快照单测（2026-12-06 新增，架构整改第一步）──
+# 为什么必须有：审计确认 7 项 DIRECT、G11 扫描 40 处，全部是
+#   「方法已拿到账号身份，却读全局配置镜像字段」——镜像字段的值
+#   = 最后一次 reloadAccountConfig 时那个账号的配置。
+#   根治方案是 AccountConfig 不可变快照：任务创建时绑定，执行时只读快照。
+#   本测试锁定快照的四条不变式：
+#     ① 账号隔离：A、B 配置完全不同，各读各的；
+#     ② 不可变：快照构造后底层数据再变，已构造的快照不变；
+#     ③ 回退链：acc{N}_cfg_* → jmb_* → 代码默认，与 cfgXxx 完全一致；
+#     ④ 调度指纹只含影响排期的字段（改主题不该触发重排）。
+# 纯 JVM（Map 实现 Reader），不依赖 Android。
+# 跳过：TGAS_SKIP_ACCTCFG=1
+if [ "${TGAS_SKIP_ACCTCFG:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/tests/AccountConfigTest.java" ]; then
+  echo "== 账号配置快照单测 =="
+  _acls="${TMPDIR:-/tmp}/tgas-acls-$$"
+  rm -rf "$_acls"; mkdir -p "$_acls"
+  _asrc="$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign"
+  if javac -nowarn -encoding UTF-8 -d "$_acls" \
+        "$_asrc/AccountConfig.java" "$_asrc/SoundGate.java" \
+        "$TGAS_SRC/tools/tests/AccountConfigTest.java" 2>&1; then
+    if ! java -cp "$_acls" io.github.wlmosv_png.tgautosign.AccountConfigTest; then
+      rm -rf "$_acls"
+      echo "FATAL: 账号配置快照单测失败（临时跳过：TGAS_SKIP_ACCTCFG=1）" >&2; exit 1
+    fi
+    rm -rf "$_acls"
+  else
+    rm -rf "$_acls"
+    echo "FATAL: 账号配置快照单测编译失败（临时跳过：TGAS_SKIP_ACCTCFG=1）" >&2; exit 1
+  fi
+fi
+
 # ── 跨天状态泄漏 / 判定词顺序 单测（2026-11-12 P0，事故驱动）──
 # 事故：① 回复尾部带「📝 使用说明」→ 整条判「回复判不出」
 #        （真机 7999853294 / 8353929739，prefs 里 last_unk_ 有原始回复）；

@@ -2288,17 +2288,9 @@ public final class TGAutoSignCore {
             BUTTON_LEARN_CONFIRM = cfgBool("btn_confirm", BUTTON_LEARN_CONFIRM);
             DEL_AFTER_SIGN = cfgBool("del_after_sign", false);
             LEARN_FORCE = cfgStr("learn_force", "");
-            LEARN_BLOCKED_DIDS.clear();
-            try {
-                String bd = prefs.getString(kBlockedDids(), "");
-                if (bd != null && bd.trim().length() > 0) {
-                    for (String one : bd.split(",")) {
-                        String t = one.trim();
-                        if (t.length() == 0) continue;
-                        try { LEARN_BLOCKED_DIDS.add(Long.parseLong(t)); } catch (Throwable ignored) {}
-                    }
-                }
-            } catch (Throwable ignored) {}
+            // 2026-12-06：统一走 reloadBlockedDids()（账号级优先 → 全局兜底）。
+            //   旧实现这里直接读全局 kBlockedDids()，与设置页写入的账号级键不一致。
+            reloadBlockedDids();
             RETRY_LIMIT = cfgInt("retry", RETRY_LIMIT);
             WAKE_CMD = cfgStr("wake_cmd", "");
             WINDOW = cfgStr("window", "");
@@ -2573,12 +2565,65 @@ public final class TGAutoSignCore {
             SORT_MODE = cfgStr("sort", SORT_MODE);
             TITLE_FX = cfgInt("fx", TITLE_FX);
             logPlain = cfgBool("log_plain", logPlain);
+            // ── 2026-12-06 P1 修复：补装载 SOUND 五键 ──
+            //   事故：这 5 个键**按账号写入**（设置页 putCfg(ed,"sound",...) →
+            //   acc{N}_cfg_sound*），但 reloadAccountConfig 从来不读它们 ——
+            //   只有 start() 在进程启动时读一次当前账号。
+            //   于是切号后 SOUND_* 仍是上一个账号的内存值，且永久不自愈。
+            //   用户视角：在账号 B 改了音效，切回账号 A 后发现 A 也变了；
+            //   或者 A 明明关了音效，切号后又在响。
+            //   现在与 start() 用同一套 cfgXxx（天然账号级，键名完全一致）。
+            SOUND_ON = cfgBool("sound", SOUND_ON);
+            SOUND_ON_ROUND = cfgBool("sound_round", SOUND_ON_ROUND);
+            SOUND_STYLE = cfgInt("sound_style", SOUND_STYLE);
+            SOUND_FROM = cfgInt("sound_from", SOUND_FROM);
+            SOUND_TO = cfgInt("sound_to", SOUND_TO);
+            // ── 2026-12-06 P1 修复：排除列表随账号重载 ──
+            //   事故：设置页 putCfg(ed,"blocked_dids",...) 写的是 acc{N}_cfg_blocked_dids，
+            //   而所有读取都走 kBlockedDids()（全局 jmb_blocked_dids）——
+            //   账号级键是死键，排除列表实际全局共享。
+            //   现在改为「账号级优先 → 全局兜底」，老用户数据不丢。
+            reloadBlockedDids();
             Theme.mode = THEME_MODE;
             logd("[配置] 已按账号重载: window=" + (WINDOW == null || WINDOW.isEmpty() ? "不限" : WINDOW)
                  + " timer=" + TIMER_ENABLED + " gap=" + GAP_MIN + " missback=" + MISS_BACK
                  + " theme=" + THEME_MODE + " btnConfirm=" + BUTTON_LEARN_CONFIRM
                  + " autolearn=" + AUTO_LEARN);
         } catch (Throwable t) { noteSwallowed("reloadAccountConfig", t); }
+    }
+
+    /**
+     * 装载「排除的 bot」列表（2026-12-06 新增）。
+     *
+     * 读取顺序：acc{N}_cfg_blocked_dids → jmb_blocked_dids（全局兜底）→ 空。
+     *
+     * 为什么要重写：设置页保存时 putCfg(ed,"blocked_dids",...) 写的是**账号级**键
+     *   （acc{N}_cfg_blocked_dids），而装载侧一直只读全局 jmb_blocked_dids ——
+     *   账号级键写了从来没人读，等于死键。
+     *   于是「在账号 A 排除某 bot」对账号 B 同样生效（或反之），
+     *   与「一个账号一份配置」的设计目标直接冲突。
+     *
+     * 保留全局兜底：老用户的历史数据在 jmb_blocked_dids 里，不能丢。
+     * 不主动删除全局键（无法区分「老数据」与「新用户显式设置」）。
+     */
+    private void reloadBlockedDids() {
+        try {
+            LEARN_BLOCKED_DIDS.clear();
+            String bd = null;
+            try {
+                String accKey = accountPrefix() + "cfg_blocked_dids";
+                if (prefs.contains(accKey)) bd = prefs.getString(accKey, "");
+            } catch (Throwable ignored) {}
+            if (bd == null || bd.trim().length() == 0) {
+                try { bd = prefs.getString(kBlockedDids(), ""); } catch (Throwable ignored) {}
+            }
+            if (bd == null || bd.trim().length() == 0) return;
+            for (String one : bd.split(",")) {
+                String t = one.trim();
+                if (t.length() == 0) continue;
+                try { LEARN_BLOCKED_DIDS.add(Long.parseLong(t)); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable t) { noteSwallowed("reloadBlockedDids", t); }
     }
 
     private String accountPrefix() { return "acc" + currentAccount() + "_"; }

@@ -340,22 +340,58 @@ public final class AccountManager {
     public String prefix(int account) { return "acc" + account + "_"; }
 
     /** 带账户上下文的不可变快照。异步任务**必须**持有它。 */
+    /**
+     * 账号上下文（不可变）。
+     *
+     * <p>2026-12-06 扩展：新增 {@link #config} —— 该账号的**配置快照**。
+     *
+     * <p><b>为什么必须加</b>：审计确认 7 项 DIRECT、G11 扫描出 40 处，
+     * 全部是「方法已拿到账号身份，却读全局配置镜像字段」——
+     * 因为旧 Ctx 只钉了「数据写到哪个分区」，没钉「用哪份配置判定」。
+     * 于是后台任务在执行时读到的配置可能属于另一个账号。
+     *
+     * <p><b>为什么可空</b>：全项目 {@code ctxOf} 有 10+ 调用点、
+     * {@code capture} 若干处，一次性改成必填会牵连
+     * sendSign / armTask / trySignAllFor 等核心路径，风险过高。
+     * 可空 + 渐进迁移是刻意选择：
+     * <ul>
+     *   <li>{@code config == null} → 行为与旧版完全一致（零回归）；</li>
+     *   <li>调用方用 {@code ctxOfWithConfig} 显式绑定时，任务内可只读快照。</li>
+     * </ul>
+     */
     public static final class Ctx {
         public final int account;
         public final String prefix;
         public final long capturedAt;
         public final String reason;   // 谁发起的（排障用）
+        /** 该账号的配置快照；null = 未绑定（调用方按旧逻辑自行取配置）。 */
+        public final AccountConfig config;
 
         Ctx(int account, String prefix, String reason) {
+            this(account, prefix, reason, null);
+        }
+
+        Ctx(int account, String prefix, String reason, AccountConfig config) {
             this.account = account;
             this.prefix = prefix;
             this.capturedAt = System.currentTimeMillis();
             this.reason = reason == null ? "" : reason;
+            this.config = config;
         }
-        @Override public String toString() { return "Ctx(acc" + account + ", from=" + reason + ")"; }
+
+        /** 配置快照；未绑定时返回 null（调用方需回退旧逻辑）。 */
+        public AccountConfig configOrNull() { return config; }
+
+        /** 是否已绑定配置快照。 */
+        public boolean hasConfig() { return config != null; }
+
+        @Override public String toString() {
+            return "Ctx(acc" + account + ", from=" + reason
+                    + (config == null ? ", cfg=unbound" : ", cfg=bound") + ")";
+        }
     }
 
-    /** 捕获当前账号上下文。*/
+    /** 捕获当前账号上下文（不绑配置，兼容旧行为）。*/
     public Ctx capture(String reason) {
         int a = current();
         return new Ctx(a, prefix(a), reason);
@@ -364,5 +400,21 @@ public final class AccountManager {
     /** 用指定账号构造上下文（调用方已知账号时优先用这个）。 */
     public Ctx ctxOf(int account, String reason) {
         return new Ctx(account, prefix(account), reason);
+    }
+
+    /**
+     * 用指定账号 + 配置快照构造上下文（2026-12-06 新增）。
+     *
+     * <p>后台任务应优先用这个 —— 它在创建时刻就把「账号 + 配置」一起钉死，
+     * 执行时不再依赖 {@code currentAccount()} 或全局镜像字段。
+     */
+    public Ctx ctxOfWithConfig(int account, String reason, AccountConfig cfg) {
+        return new Ctx(account, prefix(account), reason, cfg);
+    }
+
+    /** 捕获当前账号 + 配置快照。 */
+    public Ctx captureWithConfig(String reason, AccountConfig cfg) {
+        int a = current();
+        return new Ctx(a, prefix(a), reason, cfg);
     }
 }
