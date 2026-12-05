@@ -7492,8 +7492,19 @@ public final class TGAutoSignCore {
      *   不该拦住"用户手动加目标"。
      */
     private void learnTarget(long dialogId, String text, boolean userExplicit) {
+        learnTarget(dialogId, text, userExplicit, currentAccount());
+    }
 
-        syncAccount();
+    /**
+     * 指定账号下学习目标（2026-12-06）。
+     *
+     * 为什么必须加：learnFromNetwork(did, text, account) 末尾调用
+     * `learnTarget(did, t)` —— 后者内部 syncAccount() + currentAccount() +
+     * accountPrefix()，会把 **A 的消息学成 B 的目标**（落在 B 的分区）。
+     */
+    private void learnTarget(long dialogId, String text, boolean userExplicit, final int account) {
+
+        if (account == currentAccount()) syncAccount();
 
         if (!LEARN_ENABLED && !userExplicit) return;
         // 2026-10-04：需确认时先入待添加池，绝不直接写目标。
@@ -7501,7 +7512,7 @@ public final class TGAutoSignCore {
         // 2026-10-09：userExplicit（手动填的）跳过这道闸 —— 见上面的方法注释。
         if (!userExplicit && System.currentTimeMillis() > learnBypassUntil
                 && buttonLearnNeedsConfirm(dialogId, text, null, panelContext(dialogId))) {
-            if (pendingConfirmAdd(currentAccount(), dialogId, text)) {
+            if (pendingConfirmAdd(account, dialogId, text)) {
                 jlog("【按钮学习·待确认】uid=" + dialogId + " -> " + text + "（未确认，暂不加入）");
             }
             return;
@@ -7511,21 +7522,21 @@ public final class TGAutoSignCore {
             logd("忽略无效 dialogId=0");
             return;
         }
-        if (findTextEntry(dialogId, String.valueOf(text)) != null) {
+        if (findTextEntry(dialogId, String.valueOf(text), account) != null) {
             logd("目标 " + dialogId + " 已加过相同指令，跳过");
             return;
         }
         Map<String, Object> m = new HashMap<>();
-        m.put("id", nextEntryId(dialogId, KIND_TEXT));
+        m.put("id", nextEntryId(dialogId, KIND_TEXT, account));
         m.put("did", dialogId);
         m.put("text", String.valueOf(text));
         m.put("kind", KIND_TEXT);
         if (dialogId < 0) {   // 群 / 频道：记下类型与群名，发送时走 chat 支路
             m.put("peerKind", "chat");
-            String ct = chatTitle(dialogId, currentAccount());
+            String ct = chatTitle(dialogId, account);
             if (ct != null) m.put("title", ct);
         }
-        String prefix = accountPrefix();
+        String prefix = accountPrefix(account);
         persistEntry(prefix, m);
         addTargetEntry(m);
         logs("【自动学习】新目标 " + dialogId + " -> " + text);
@@ -7747,7 +7758,7 @@ public final class TGAutoSignCore {
             }
             return;
         }
-        learnTarget(did, t);
+        learnTarget(did, t, false, account);
         jlog("【网络层自动学习】新目标 " + did + " -> " + t);
     }
 
