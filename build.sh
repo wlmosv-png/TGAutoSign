@@ -237,6 +237,31 @@ if [ "${TGAS_SKIP_WIRING:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/check-wiring.py" ]
     echo "FATAL: 有孤儿方法或菜单项没派发（临时跳过：TGAS_SKIP_WIRING=1）" >&2; exit 1; }
 fi
 
+# ── 账号配置隔离门禁 G11（2026-12-06 新增，审计驱动）──
+# 事故背景：ACCOUNT-ISOLATION-AUDIT.md 确认 7 项 DIRECT —— 全是「方法已拿到账号身份
+#   （签名带 account / prefix / Ctx），却去读全局配置镜像字段」。
+#   镜像字段的值 = 最后一次 reloadAccountConfig() 时那个账号的配置，
+#   而该函数全文件只有 1 个调用点（syncAccount 的切号分支内）。
+#   于是「账号已知、却用另一个账号的配置判定」：给 A 发 B 的唤醒命令、
+#   面板补签绕过时刻表、重试阈值用错账号……
+# 规则：G11-A 带账号参数的方法不得裸读镜像字段；
+#       G11-B 异步任务体不得用 currentAccount() 当身份来源（切号守卫除外）；
+#       G11-C 带账号参数的方法不得调隐式 cfgXxx( 访问器。
+# 反假阳性 + 注入回归：python3 tools/check-account-isolation.py --selftest
+# 当前存量：40 条（见 ACCOUNT-ISOLATION-AUDIT.md，待后续逐条整改）
+# 跳过：TGAS_SKIP_ACCT_ISOLATION=1
+if [ "${TGAS_SKIP_ACCT_ISOLATION:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/check-account-isolation.py" ]; then
+  echo "== 账号配置隔离 G11（反假阳性自测）=="
+  python3 "$TGAS_SRC/tools/check-account-isolation.py" --selftest || {
+    echo "FATAL: G11 反假阳性自测失败（门禁本身不可信）" >&2; exit 1; }
+  echo "== 账号配置隔离 G11（存量扫描）=="
+  # 2026-12-06：本轮只建门禁，不修 C-1~C-7（用户明确要求）。
+  #   故此处用 --baseline：打印全部违规、不阻断构建。
+  #   待 C-1~C-7 整改完成后，把 --baseline 去掉即变成硬门禁。
+  python3 "$TGAS_SRC/tools/check-account-isolation.py" --baseline || {
+    echo "FATAL: G11 扫描失败（脚本自身异常）" >&2; exit 1; }
+fi
+
 # ── 写 last_ 的依据门禁（2026-10-23 新增，事故驱动）──
 # 事故：hook 打在 TL_messages_sendMessage 的**请求对象**上，早于网络往返与 bot 回复，
 #   于是「命令一发出」就写 last_（界面直接显示已签）。实测 10-17~10-22 每天
