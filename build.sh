@@ -153,6 +153,22 @@ if [ "${TGAS_SKIP_ACCTCFG:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/tests/AccountConf
       rm -rf "$_acls"
       echo "FATAL: 账号配置快照单测失败（临时跳过：TGAS_SKIP_ACCTCFG=1）" >&2; exit 1
     fi
+    # 多账号隔离回归（2026-12-06）：8 类场景 65 项断言
+    #   覆盖：不同配置 / 并发任务 / 执行期切号 / 延迟任务 / 单账号修改 /
+    #         重启恢复 / 任务取消 / 异步身份传播
+    if [ -f "$TGAS_SRC/tools/tests/AccountIsolationTest.java" ]; then
+      if javac -nowarn -encoding UTF-8 -d "$_acls" \
+            "$_asrc/AccountConfig.java" "$_asrc/SoundGate.java" \
+            "$TGAS_SRC/tools/tests/AccountIsolationTest.java" 2>&1; then
+        if ! java -cp "$_acls" io.github.wlmosv_png.tgautosign.AccountIsolationTest; then
+          rm -rf "$_acls"
+          echo "FATAL: 多账号隔离回归失败（临时跳过：TGAS_SKIP_ACCTCFG=1）" >&2; exit 1
+        fi
+      else
+        rm -rf "$_acls"
+        echo "FATAL: 多账号隔离回归编译失败" >&2; exit 1
+      fi
+    fi
     rm -rf "$_acls"
   else
     rm -rf "$_acls"
