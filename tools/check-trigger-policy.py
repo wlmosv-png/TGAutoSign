@@ -40,6 +40,9 @@ G5 scheduleTickLoop 内不得出现裸 `if (TIMER_ENABLED)` 分支（须逐账�
 G6 enqueueTry 的去重键必须带账号维度（不得只用全局 enqueueAt）。
 G7 requestAutoSign 的同一分支不得双重去重（markEnqueueFor 紧跟 enqueueTryFor）。
 G8 armTask 执行体必须按任务持有的账号 Ctx 判定（不得读全局 TIMER_ENABLED/inWindow()）。
+G9 scheduleTimerPlan / sweepDue 必须遍历全部账号（accountSlots），
+   不得以 currentAccount() 作为「是否调度」的准入门 —— 否则定时账号
+   不在前台时永远饿死（2026-12-06 用户实测「切号后签两个就停」）。
 
 反假阳性
 --------
@@ -412,6 +415,37 @@ def check(core_path):
                     % cond.strip()[:60], arm_ln + arm[:off].count('\n'))
                 break
 
+    # ── G9（2026-12-06）：定时调度不得只按 currentAccount ──
+    # 事故：scheduleTimerPlan / sweepDue 开头都是
+    #   `final int _cur = currentAccount(); if (!timerOf(_cur)) return;`
+    # 而心跳里又是 `if (_hbAcc == currentAccount()) kickSchedule(); continue;`
+    # → 定时账号不在前台时永远不被调度。
+    # 真机：账号1（定时开，35 目标已签 32）+ 账号2（定时关），
+    #   用户停在账号2 → 账号1 剩余目标两小时零动作（用户报「签两个就停」）。
+    for mname in ('scheduleTimerPlan', 'sweepDue'):
+        body, ln = pick(code, mname)
+        if body is None:
+            add('G9', '未找到方法 %s（识别逻辑需更新，不能静默通过）' % mname, 0)
+            continue
+        # 判据必须落在**本方法体内**：
+        #   只要本方法没有遍历 accountSlots()，就说明它仍在「只处理当前账号」。
+        #   （不能因为「代码别处有 accountSlots()」或「存在 XxxFor 单账号版本」就放行 ——
+        #    那正是回归注入测试抓不到漏洞的原因：注入后全局仍有 accountSlots()，
+        #    旧判据照样绿。2026-12-06 自检发现并收紧。）
+        if 'accountSlots()' in body:
+            continue
+        add('G9', '%s 方法体内未遍历 accountSlots() —— '
+                  '定时账号不在前台时会永远不被调度' % mname, ln)
+
+    # G9b：心跳里定时分支不得再限定「等于当前账号」
+    for cond, blk, off in iter_if_blocks(tick):
+        if 'timerOf' not in cond:
+            continue
+        if 'currentAccount()' in blk and 'kickSchedule()' in blk:
+            add('G9b', '心跳的定时分支仍限定 currentAccount() 才 kickSchedule '
+                       '→ 非前台账号的定时目标永不推进',
+                tick_ln + tick[:off].count('\n'))
+
     return fails, notes
 
 
@@ -631,7 +665,7 @@ def main():
         print('')
         print('触发链门禁：%d 条违规' % len(fails))
         return 1
-    print('触发链门禁：全部通过（G1~G8）')
+    print('触发链门禁：全部通过（G1~G9）')
     return 0
 
 

@@ -8998,7 +8998,18 @@ public final class TGAutoSignCore {
                 if (skip != SignLogic.SKIP_NONE) {
                     if (skip == SignLogic.SKIP_ALREADY_SIGNED) signed++;
                     else busy++;
-                    logd("[" + reason + "] " + dialogId + " 跳过（" + SignLogic.skipLabel(skip) + "）");
+                    // 2026-12-06：跳过原因分级落盘（详见上方说明）。
+                    String _skipWhy = SignLogic.skipLabel(skip);
+                    boolean _quiet = (skip == SignLogic.SKIP_ALREADY_SIGNED
+                            || skip == SignLogic.SKIP_IN_FLIGHT
+                            || skip == SignLogic.SKIP_SENT_PENDING);
+                    if (_quiet) {
+                        logd("[" + reason + "] " + dialogId + " 跳过（" + _skipWhy + "）");
+                    } else {
+                        // 只在原因变化时记一条：同一目标每轮心跳都刷同样的原因没有信息量
+                        logOnce("skipwhy:" + prefix + id + ":" + skip, LV_WARN,
+                                "[" + reason + "] " + dialogId + " 未签到：" + _skipWhy);
+                    }
                     continue;
                 }
                 if (!force && dailyUsed(account) >= DAILY_CAP) {
@@ -9044,7 +9055,9 @@ public final class TGAutoSignCore {
         String sm = actvN == 0 ? accountLabel(account) + "：还没有签到目标（切到该账号，去 bot 会话点一下按钮或发一次指令）"
                 : accountLabel(account) + "：目标 " + actvN + " · 已签 " + signed + " · 待重试 " + busy + " · 本轮发出 " + fired;
         lastRound = sm;
-        if (total > 0) jlog("[" + reason + "] " + sm);
+        // 2026-12-06：摘要必须落盘（LV_INFO 会被 5 秒采样丢掉，
+        //   实测用户整份日志里一行摘要都没有，于是「签了几个」全靠猜）。
+        if (total > 0) jlogForce("[" + reason + "] " + sm);
         if (promptToday && total > 0 && signed == total) {
             String pd = "";
             try { pd = prefs.getString("jmb_prompt_day", ""); } catch (Throwable _e20) { noteSwallowed("trySignAllFor", _e20); }
@@ -16480,31 +16493,63 @@ public final class TGAutoSignCore {
         return SignLogic.windowRangeOf(w);
     }
 
-    private final Runnable windowWakeRunnable = new Runnable() {
-        @Override public void run() {
-            try { trySignAll("进入窗口", false); } catch (Throwable ignored) {}
-            scheduleWindowWake();
-        }
-    };
+    // 2026-12-06：旧的全局 windowWakeRunnable 已删除 ——
+    //   它按**全局** WINDOW 算唤醒时刻，多账号窗口不同时必错。
+    //   现由 scheduleWindowWakeFor(acc) 按账号各排一个闹钟。
+
+    /**
+     * 窗口进入时刻的精确唤醒（2026-12-06 改为**按账号**）。
+     *
+     * 事故：旧实现读全局 WINDOW / TIMER_ENABLED ——
+     *   多账号窗口不同时（真机：账号1 07:40 起、账号2 05:35 起），
+     *   唤醒时刻只按「当前账号」算，另一个账号的「进入窗口」永远不会准时触发，
+     *   只能等 15 分钟一次的心跳去发现。用户看到的就是「那个账号一直不动」。
+     *
+     * 现在：每个账号一个闹钟，各自用自己的 windowRangeAny / timerOf。
+     */
+    private final java.util.Map<Integer, Runnable> windowWakeByAcc =
+            new java.util.concurrent.ConcurrentHashMap<Integer, Runnable>();
 
     private void scheduleWindowWake() {
+        // 兼容旧调用点：一次性把所有账号的闹钟都排好
+        for (int _wa : accountSlots()) {
+            try { scheduleWindowWakeFor(_wa); } catch (Throwable t) {
+                noteSwallowed("scheduleWindowWake(" + _wa + ")", t);
+            }
+        }
+    }
+
+    private void scheduleWindowWakeFor(final int acc) {
         try {
-            int[] r = windowRange();
-            if (r == null) { mainHandler.removeCallbacks(windowWakeRunnable); return; }
+            int[] r = SignLogic.windowRangeAny(cfgStrOf(acc, "window", ""));
+            Runnable old = windowWakeByAcc.get(Integer.valueOf(acc));
+            if (old != null) { mainHandler.removeCallbacks(old); windowWakeByAcc.remove(Integer.valueOf(acc)); }
+            if (r == null) return;
             java.util.Calendar c = java.util.Calendar.getInstance();
-            int nowSec = c.get(java.util.Calendar.HOUR_OF_DAY) * 3600 + c.get(java.util.Calendar.MINUTE) * 60 + c.get(java.util.Calendar.SECOND);
+            int nowSec = c.get(java.util.Calendar.HOUR_OF_DAY) * 3600
+                    + c.get(java.util.Calendar.MINUTE) * 60 + c.get(java.util.Calendar.SECOND);
             int startSec = r[0] * 60;
             int endSec = r[1] * 60;
             if (nowSec >= startSec && nowSec <= endSec) {
-                mainHandler.removeCallbacks(windowWakeRunnable);
-                if (TIMER_ENABLED) { kickSchedule(); } else { enqueueTry("进入窗口"); }
+                // 已在窗口内：立刻推一次该账号的调度
+                try {
+                    if (timerOf(acc)) { kickSchedule(); }
+                    else { enqueueTryFor(acc, "进入窗口"); }
+                } catch (Throwable ignored) {}
                 return;
             }
-            long delay = nowSec < startSec ? (long) (startSec - nowSec) * 1000L : (long) (24 * 3600 - nowSec + startSec) * 1000L;
+            long delay = nowSec < startSec
+                    ? (long) (startSec - nowSec) * 1000L
+                    : (long) (24 * 3600 - nowSec + startSec) * 1000L;
             delay += (long) (Math.random() * 2L * 60L * 1000L);
-            mainHandler.removeCallbacks(windowWakeRunnable);
-            mainHandler.postDelayed(windowWakeRunnable, delay);
-        } catch (Throwable ignored) {}
+            Runnable rw = new Runnable() {
+                @Override public void run() {
+                    try { scheduleWindowWakeFor(acc); } catch (Throwable ignored) {}
+                }
+            };
+            windowWakeByAcc.put(Integer.valueOf(acc), rw);
+            mainHandler.postDelayed(rw, delay);
+        } catch (Throwable t) { noteSwallowed("scheduleWindowWakeFor", t); }
     }
 
     // ---------------- 定时签到：当日时刻表（v1.5.4） ----------------
@@ -18802,8 +18847,41 @@ public final class TGAutoSignCore {
     }
 
     /** 精确排期：把下一个「未到点」的目标排到它的计划时刻。只负责准时；后台被压制由 sweepDue 兜底。 */
-    private Runnable pendingTimerFire = null;   // 待触发的精确到点任务
-    private Runnable pendingSweep = null;       // 待触发的巡检查道任务
+    // 2026-12-06：从「全局单槽位」改为「按账号分槽」。
+    //   单槽位物理上只能挂一个账号的一个任务，而 scheduleTimerPlan / sweepDue
+    //   又只处理 currentAccount() —— 于是「定时开 + 非当前账号」永远饿死。
+    //   真机：账号1（定时开）停在账号2 时，剩余 3 个目标两小时零动作。
+    private final java.util.Map<Integer, Runnable> pendingTimerFireByAcc =
+            new java.util.concurrent.ConcurrentHashMap<Integer, Runnable>();
+    private final java.util.Map<Integer, Runnable> pendingSweepByAcc =
+            new java.util.concurrent.ConcurrentHashMap<Integer, Runnable>();
+
+    /** 兼容旧诊断代码：任一账号有待发的任务。 */
+    private boolean hasPendingTimerFire() { return !pendingTimerFireByAcc.isEmpty(); }
+    private boolean hasPendingSweep() { return !pendingSweepByAcc.isEmpty(); }
+    private boolean hasPendingTimerFire(int acc) {
+        return pendingTimerFireByAcc.get(Integer.valueOf(acc)) != null;
+    }
+    private boolean hasPendingSweep(int acc) {
+        return pendingSweepByAcc.get(Integer.valueOf(acc)) != null;
+    }
+
+    /**
+     * 取消某账号挂着的待发任务（2026-12-06，配合按账号分槽）。
+     *
+     * 用于「检测到切号」与「账号被停用」这类场景：
+     * 只清该账号的槽位，**不碰别的账号** ——
+     * 旧实现是全局单槽位，切号时一句 removeCallbacks 会把另一个账号
+     * 已经排好的精确任务一起清掉，那个账号当天就再也等不到调度。
+     */
+    private void clearPendingFor(int acc) {
+        try {
+            Runnable a = pendingTimerFireByAcc.remove(Integer.valueOf(acc));
+            if (a != null) mainHandler.removeCallbacks(a);
+            Runnable b = pendingSweepByAcc.remove(Integer.valueOf(acc));
+            if (b != null) mainHandler.removeCallbacks(b);
+        } catch (Throwable t) { noteSwallowed("clearPendingFor", t); }
+    }
 
     // ════════════════════════════════════════════════════════════════
     //  调度区（Refactor 1.6.1 · 步骤 7）
@@ -18832,16 +18910,23 @@ public final class TGAutoSignCore {
     // ════════════════════════════════════════════════════════════════
 
     private void scheduleTimerPlan() {
+        // 2026-12-06：遍历**全部**账号，不再只处理 currentAccount()。
+        //   定时账号即便不在前台，也必须按自己的时刻表推进（见上方分槽说明）。
+        for (int _pa3 : accountSlots()) {
+            if (!timerOf(_pa3)) continue;
+            if (!isAccountEnabled(_pa3)) continue;
+            try { scheduleTimerPlanFor(_pa3); } catch (Throwable t) {
+                noteSwallowed("scheduleTimerPlan(" + _pa3 + ")", t);
+            }
+        }
+    }
+
+    /** 单账号的精确排期（原 scheduleTimerPlan 主体，账号由参数钉死）。 */
+    private void scheduleTimerPlanFor(final int _schedAcc) {
         try {
-            // M5：同上，按本账号现读配置
-            final int _curPlanAcc = currentAccount();
-            if (!timerOf(_curPlanAcc)) return;
-            if (!inWindowOf(_curPlanAcc)) return;   // 未到点目标只在窗口内，窗口外交给 sweepDue 补
-            if (pendingTimerFire != null) return;
-            final int _schedAcc = currentAccount();
-            // 同 sweepDue：停用账号不排精确任务。
-            if (!isAccountEnabled(_schedAcc)) return;
-            String prefix = accountPrefix();
+            if (!inWindowOf(_schedAcc)) return;   // 未到点目标只在窗口内，窗口外交给 sweepDue 补
+            if (hasPendingTimerFire(_schedAcc)) return;
+            String prefix = accountPrefix(_schedAcc);
             // 先做状态归位：把"已发出但久无结论"的转「待确认」，
             // 否则它们会被 skipScheduling 当作"在途"一直跳过、或过期后被当"没发过"重发。
             // 遍历全部槽位（不读 currentAccount）：其它账号的在途目标同样需要归位。
@@ -18878,26 +18963,28 @@ public final class TGAutoSignCore {
      * 后台被 Doze/冻结压制过，进程一恢复也能马上把该签的签上。
      */
     private void sweepDue() {
+        // 2026-12-06：遍历**全部**账号（同 scheduleTimerPlan 的理由）。
+        //   状态归位只做一次（放在外面），避免每个账号重复遍历全部槽位。
         try {
-            // M5：现读**本账号**配置，不再用启动时装载的全局快照
-            //（否则切号后仍按上一个账号的模式/窗口巡检）。
-            final int _curAcc = currentAccount();
-            if (!timerOf(_curAcc)) return;
+            for (int _pa : accountSlots()) promoteSilentToPendingAll(accountPrefix(_pa));
+        } catch (Throwable _eP2) { noteSwallowed("sweepDue-promote", _eP2); }
+        for (int _pa4 : accountSlots()) {
+            if (!timerOf(_pa4)) continue;
+            if (!isAccountEnabled(_pa4)) continue;
+            try { sweepDueFor(_pa4); } catch (Throwable t) {
+                noteSwallowed("sweepDue(" + _pa4 + ")", t);
+            }
+        }
+    }
+
+    /** 单账号的到点巡检（原 sweepDue 主体，账号由参数钉死）。 */
+    private void sweepDueFor(final int _curAcc) {
+        try {
             boolean win = inWindowOf(_curAcc);
             boolean mb = inMissBackTimeOf(_curAcc);
             if (!win && !mb) return;
-            if (pendingSweep != null) return;
-            // 状态归位：把「已发出但久无结论」的转「待确认」。
-            //
-            // 为什么必须放在这里（2026-09-30 用户实测「补签一直在补」）：
-            //   唯一原本的调用点在 scheduleTimerPlan，而它开头就是
-            //   `if (!inWindow()) return;` —— 补签时段（窗口外）**根本走不到**，
-            //   于是群聊/无 bot 的目标永远停在「已发出」，sent_at_ 过期后被当成
-            //   "没发过"重新排期 → 又超时 → 无限补签。
-            //   归位成「待确认」后，skipScheduling 会拦住它，等用户处置。
-            for (int _pa : accountSlots()) {
-                promoteSilentToPendingAll(accountPrefix(_pa));
-            }
+            if (hasPendingSweep(_curAcc)) return;
+            // 状态归位已提到 sweepDue() 里统一做一次（2026-12-06），此处不再重复。
             // P8（2026-10-30）：复用上面那份快照，不再二次取号 ——
             // 原实现前面用 _curAcc 判窗口/补签、后面又用 _schedAcc 排任务，
             // 两次调用之间若发生切号，会出现「按账号 A 判定、给账号 B 排任务」的不一致。
@@ -18905,7 +18992,7 @@ public final class TGAutoSignCore {
             // 停用账号不排任务。sendSign 仍会兜住（那里是唯一权威），
             // 但提前返回可以少一轮「排任务→被拒」的空转与日志噪音。
             if (!isAccountEnabled(_schedAcc)) return;
-            String prefix = accountPrefix();
+            String prefix = accountPrefix(_schedAcc);
             ensureTimerPlan(prefix);
             List<Map<String, Object>> plan = timerPlan(prefix);
             java.util.Calendar c = java.util.Calendar.getInstance();
@@ -18994,7 +19081,7 @@ public final class TGAutoSignCore {
         Runnable r = new Runnable() {
             @Override public void run() {
                 try {
-                    if (sweep) pendingSweep = null; else pendingTimerFire = null;
+                    if (sweep) pendingSweepByAcc.remove(Integer.valueOf(ctx.account)); else pendingTimerFireByAcc.remove(Integer.valueOf(ctx.account));
                     // P1（2026-10-30）：本任务在 armTask 时已锁定账号 Ctx，
                     // 判定必须用**该账号**的配置读。原来读全局 TIMER_ENABLED / inWindow()，
                     // 一旦在「排任务 → 执行」之间切换了账号，任务会被另一个账号的配置误杀
@@ -19024,11 +19111,11 @@ public final class TGAutoSignCore {
         //（同一目标重复签到），而且旧任务执行时会把引用清成 null，
         // 让调度器以为"没有待发任务"从而再排一个 —— 任务会越滚越多。
         if (sweep) {
-            if (pendingSweep != null) { mainHandler.removeCallbacks(pendingSweep); pendingSweep = null; }
-            pendingSweep = r;
+            Runnable old = pendingSweepByAcc.put(Integer.valueOf(acc), r);
+            if (old != null) { mainHandler.removeCallbacks(old); }
         } else {
-            if (pendingTimerFire != null) { mainHandler.removeCallbacks(pendingTimerFire); pendingTimerFire = null; }
-            pendingTimerFire = r;
+            Runnable old = pendingTimerFireByAcc.put(Integer.valueOf(acc), r);
+            if (old != null) { mainHandler.removeCallbacks(old); }
         }
         mainHandler.postDelayed(r, delayMs);
         jlog(tag);
@@ -19158,9 +19245,14 @@ public final class TGAutoSignCore {
                     for (int _hbAcc : accountSlots()) {
                         if (!isAccountEnabled(_hbAcc)) continue;
                         if (timerOf(_hbAcc)) {
-                            // 时刻表以当前账号为准（ensureTimerPlan 按当前 prefix 生成）；
-                            // 其余账号在切号后由 schedulePoll 重载并重排。
-                            if (_hbAcc == currentAccount()) kickSchedule();
+                            // 2026-12-06 修（用户实测「切号后签两个就停」的最后一环）：
+                            //   原来只有 `if (_hbAcc == currentAccount()) kickSchedule();`
+                            //   —— 定时账号**不在前台时永远不被调度**。
+                            //   真机：账号1（定时开，35 目标已签 32）+ 账号2（定时关），
+                            //   用户停在账号2 → 账号1 剩余目标两小时零动作。
+                            //   现在 scheduleTimerPlan / sweepDue 都已按账号遍历，
+                            //   kickSchedule() 一次就能推进全部定时账号。
+                            kickSchedule();
                             continue;
                         }
                         // 非定时模式：窗口内主动巡检；窗口外**也要巡检**（2026-12-06）。
@@ -19197,8 +19289,10 @@ public final class TGAutoSignCore {
                         StringBuilder _hb = new StringBuilder();
                         for (int _a : accountSlots()) {
                             if (_hb.length() > 0) _hb.append("，");
-                            _hb.append(accountLabel(_a)).append('=')
-                               .append(countUnsignedToday(accountPrefix(_a))).append(" 未签");
+                            int _un = countUnsignedToday(accountPrefix(_a));
+                            int _aw = countAwaitingUser(accountPrefix(_a));
+                            _hb.append(accountLabel(_a)).append('=').append(_un).append(" 未签");
+                            if (_aw > 0) _hb.append(" / ").append(_aw).append(" 待处置");
                         }
                         logw("[心跳] 巡检中（间隔 " + (nextTickInterval() / 60000L) + " 分钟）："
                              + (_hb.length() == 0 ? "无账号" : _hb.toString()));
@@ -20096,7 +20190,18 @@ public final class TGAutoSignCore {
         return SignLogic.isStartupTrigger(reason);
     }
 
-    /** 今天还没签的目标数（不含冻结/排除）。 */
+    /**
+     * 今天还没签的目标数。
+     *
+     * 2026-12-06 修（口径统一）：必须与 accountHasUnsigned 同源。
+     *
+     * 旧实现只排除「冻结／顺延」，而决定是否动作的 accountHasUnsigned
+     * 还排除「今日熔断／待确认」。于是「待确认」的目标被算进「未签」，
+     * 用户看到「账号1=3 未签」却一条动作都没有 —— 看起来就是「签两个就停了」。
+     * 真机上这就是用户 2026-12-06 反馈的直接成因。
+     *
+     * 现在两边共用同一个判定：只有「今天真能签、且还没签」的才算未签。
+     */
     private int countUnsignedToday(String prefix) {
         try {
             java.util.List<Map<String, Object>> list = new java.util.ArrayList<Map<String, Object>>();
@@ -20108,7 +20213,34 @@ public final class TGAutoSignCore {
                 if (today.equals(prefs.getString(kLast(prefix, id), ""))) continue;
                 if (isFrozen(prefix, id)) continue;
                 if (isSnoozed(prefix, id)) continue;
+                if (isDailyBlocked(prefix, id) || isPermanentFailedToday(prefix, id)) continue;
+                if (isPendingConfirm(prefix, id)) continue;
                 n++;
+            }
+            return n;
+        } catch (Throwable t) { return 0; }
+    }
+
+    /**
+     * 「今天需要用户处置」的目标数（待确认／今日熔断）。
+     *
+     * 2026-12-06 新增：与 countUnsignedToday 分开统计。
+     * 这些目标不会被自动重发，但用户必须知道它们卡着 ——
+     * 否则界面「目标 26 · 已签 23」看起来像少了 3 个，实际是「3 个在等你处置」。
+     */
+    private int countAwaitingUser(String prefix) {
+        try {
+            java.util.List<Map<String, Object>> list = new java.util.ArrayList<Map<String, Object>>();
+            loadTargetsInto(prefix, list);
+            String today = todayStr();
+            int n = 0;
+            for (Map<String, Object> m : list) {
+                String id = entryId(m);
+                if (today.equals(prefs.getString(kLast(prefix, id), ""))) continue;
+                if (isFrozen(prefix, id)) continue;
+                if (isSnoozed(prefix, id)) continue;
+                if (isDailyBlocked(prefix, id) || isPermanentFailedToday(prefix, id)
+                        || isPendingConfirm(prefix, id)) n++;
             }
             return n;
         } catch (Throwable t) { return 0; }
@@ -22412,8 +22544,8 @@ public final class TGAutoSignCore {
               .append("  间隔=").append(_tick / 60000L).append(" 分钟")
               .append(_tick == TICK_OFFHOURS_MS ? "（窗口外·省电）"
                       : _tick == TICK_IDLE_MS ? "（窗口内·已签完）" : "（窗口内·有未签）")
-              .append("  心跳待发: ").append(pendingSweep != null ? "有" : "无")
-              .append("  排期待发: ").append(pendingTimerFire != null ? "有" : "无").append("\n");
+              .append("  心跳待发: ").append(hasPendingSweep() ? "有" : "无")
+              .append("  排期待发: ").append(hasPendingTimerFire() ? "有" : "无").append("\n");
             sb.append("静默异常: ").append(swallowedCount.get()).append(" 次\n");
             sb.append("学习开关: 按钮=").append(AUTO_LEARN ? "开" : "关")
               .append("  网络=").append(AUTO_LEARN_NET ? "开" : "关")
@@ -22613,8 +22745,9 @@ public final class TGAutoSignCore {
                     loadTargets();
                     // 账号切换：挂着的定时任务属于上一个账号，必须取消，否则会拿错账号的时刻表触发
                     try {
-                        if (pendingTimerFire != null) { mainHandler.removeCallbacks(pendingTimerFire); pendingTimerFire = null; }
-                        if (pendingSweep != null) { mainHandler.removeCallbacks(pendingSweep); pendingSweep = null; }
+                        // 2026-12-06：只取消**该账号**的槽位，别把别的账号的排期一起清掉。
+                        clearPendingFor(prev);
+
                     } catch (Throwable _e26) { noteSwallowed("schedulePoll", _e26); }
                     jlog("检测到账号切换 acc" + prev + " -> acc" + lastAccount + "，已重载目标并重置定时任务");
                     try { kickSchedule(); } catch (Throwable _e27) { noteSwallowed("schedulePoll", _e27); }
