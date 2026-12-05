@@ -7001,7 +7001,9 @@ public final class TGAutoSignCore {
             mainHandler.postDelayed(new Runnable(){ @Override public void run(){
                 try {
                     boolean stillWaiting;
-                    synchronized (waitingPanel) { stillWaiting = waitingPanel.containsKey(id); }
+                    synchronized (waitingPanel) {
+                        stillWaiting = waitingPanel.containsKey(accountPrefix(account) + id);
+                    }
                     if (!stillWaiting) return;   // 面板已到并已触发
                     // 仍在等：保留等待状态（迟到的面板照样能命中）。
                     logd("[" + id + "] 面板还没来（该 bot 推面板较慢，实测 34 秒~2 分钟）…继续等");
@@ -7014,7 +7016,11 @@ public final class TGAutoSignCore {
             mainHandler.postDelayed(new Runnable(){ @Override public void run(){
                 try {
                     boolean dropped;
-                    synchronized (waitingPanel) { dropped = waitingPanel.remove(id) != null; waitingPanelDeadline.remove(id); }
+                    synchronized (waitingPanel) {
+                        final String _wpk = accountPrefix(account) + id;
+                        dropped = waitingPanel.remove(_wpk) != null;
+                        waitingPanelDeadline.remove(_wpk);
+                    }
                     if (dropped) {
                         logw("[" + id + "] 等面板总超时（" + (PANEL_TOTAL_MS / 1000L)
                              + " 秒），本次放弃并交回重试；若该 bot 面板来得很慢，建议改用「文本指令」目标");
@@ -7130,7 +7136,9 @@ public final class TGAutoSignCore {
     private void testEntry(String id){
         Map<String,Object> m=findEntryById(id);
         if (m==null){ toast("目标不存在"); return; }
-        wakeFired.remove(id);
+        // 2026-12-06 修（G13）：wakeFired 的 key 已改为 prefix + id，
+        //   这里同步（否则「手动测试」清不掉前置命令的已发标记 → 被当「已发过」跳过）。
+        wakeFired.remove(accountPrefix() + id);
         jlog("【测试】手动验证 id="+id+" did="+entryDid(m)+" kind="+entryKind(m)+" 前置="+cbPres(m));
         // 手动测试是用户明确要发：清掉同一 bot 的串行闸与待确认标记，否则会被
         //「该对话已有签到在途」挡掉（实测：连点两次都被拦，看着像功能没反应）。
@@ -7813,7 +7821,8 @@ public final class TGAutoSignCore {
     private boolean recvLogAllowed(long did) {
         try {
             long now = System.currentTimeMillis();
-            String k = String.valueOf(did);
+            // 2026-12-06 修（G13）：key 带账号（同 bot 在两账号会互相压掉诊断日志）
+            String k = accountPrefix() + did;
             Long prev = _evtRecvAt.get(k);
             if (prev != null && now - prev.longValue() < 30000L) return false;
             _evtRecvAt.put(k, Long.valueOf(now));
@@ -8371,7 +8380,8 @@ public final class TGAutoSignCore {
             }
         }
         final List<String> pres = cbPres(entry);
-        if (KIND_CB.equals(kind) && !pres.isEmpty() && !wakeFired.contains(id)) {
+        // 2026-12-06 修：key 带账号前缀（原来用裸 id，同 bot 跨账号会互相挡住）
+        if (KIND_CB.equals(kind) && !pres.isEmpty() && !wakeFired.contains(prefix + id)) {
             // 缓存优先（1.6.1）：面板**事件**可能早就发生过了 —— bot 在发起签到之前就推过
             // 带按钮的消息（实测 2026-09-24：22:05:43 缓存 msg=21833，22:06:04 才发起）。
             // 这时若仍"等面板事件"，等于等一个已过去的事件，只能拖到总超时。
@@ -8384,14 +8394,20 @@ public final class TGAutoSignCore {
             if (cacheHit) {
                 jlog("[" + id + "] 缓存里已有新鲜面板，跳过前置命令，直接点按钮");
             } else {
-                wakeFired.add(id);
+                wakeFired.add(prefix + id);
                 mainHandler.postDelayed(new Runnable() {
-                    @Override public void run() { wakeFired.remove(id); }
+                    @Override public void run() { wakeFired.remove(prefix + id); }
                 }, 45000L);
                 // 发前置命令前就建立「等面板」状态，面板事件一到立即命中（不因递归延时错过）
+                // 2026-12-06 修（G13）：key 带账号前缀。
+                //   原来用裸 entryId，而 entryId 形如 "<did>_1" —— 同一 bot 在两个账号
+                //   都加过目标就是相同 id。A 的等待条目会被 B 的 put 覆盖
+                //   → A 永远等不到面板 → 该目标当天签不上。
+                //   （value 里本来就存了 acc，说明作者本意就是要区分账号，只是 key 漏了。）
+                final String _wpKey = accountPrefix(account) + id;
                 synchronized (waitingPanel) {
-                    waitingPanel.put(id, new long[]{dialogId, account});
-                    waitingPanelDeadline.put(id, System.currentTimeMillis() + PANEL_WAIT_MS);
+                    waitingPanel.put(_wpKey, new long[]{dialogId, account});
+                    waitingPanelDeadline.put(_wpKey, System.currentTimeMillis() + PANEL_WAIT_MS);
                 }
                 jlog("[" + id + "] 前置命令将发送，先进入等面板状态（did=" + dialogId + "）");
                 sendPreAndResign(entry, account, peer, pres, 0);
@@ -8561,7 +8577,7 @@ public final class TGAutoSignCore {
                                     //   · 实测 8439387373 在 10:42 被熔断，当天 12:09 仍签上了 ——
                                     //     证明它并非"确定性拒绝"。
                                     // 正确做法：看**面板新鲜度**，三分类处置。
-                                    boolean triedPres = wakeFired.contains(fId);
+                                    boolean triedPres = wakeFired.contains(fPrefix + fId);   // 2026-12-06 带账号
                                     boolean _pFresh = isPanelFresh(fDialogId, 90L * 1000L);
                                     if (_pFresh) {
                                         // 面板是新的 → 用最新 msg_id 重发一次（这才是 MESSAGE_ID_INVALID 的解法）
@@ -8599,7 +8615,7 @@ public final class TGAutoSignCore {
                                     // 面板没就绪 → **不发必然失败的请求**，等新消息推过来
                                     // （3788 行注释已说明这个做法，这里保持一致）
                                     if (!triedPres && fPres != null && !fPres.isEmpty()) {
-                                        wakeFired.add(fId);
+                                        wakeFired.add(fPrefix + fId);   // 2026-12-06 带账号
                                         mainHandler.postDelayed(new Runnable(){ @Override public void run(){
                                             try { sendPreAndResign(fEntry, fAccount, fPeer, fPres, 0); } catch (Throwable _e14) { noteSwallowed("sendSign", _e14); }
                                         } }, 5000L);
@@ -17721,7 +17737,10 @@ public final class TGAutoSignCore {
     private void clearPendingRequest(String prefix, String id) {
         try {
             // pendingSigns 是 volatile Map，GUI 线程写入
-            if (pendingSigns != null) pendingSigns.remove(id);
+            // 2026-12-06 修（G13）：写入点用 `prefix + id`，这里却用裸 id
+            //   → 条目永远删不掉 → 该目标被「请求在途」永久拦住
+            //   → **手动重试永远被拒**（用户看到「点了没反应」）。
+            if (pendingSigns != null) pendingSigns.remove(prefix + id);
         } catch (Throwable t) { noteSwallowed("clearPendingRequest", t); }
     }
     private void clearPendingConfirm(String prefix, String id) {
@@ -25083,7 +25102,10 @@ public final class TGAutoSignCore {
                         try {
                             long u = ((Number) fUid).longValue();
                             String t = String.valueOf(fMsg);
-                            String key = u + "|" + t;
+                            // 2026-12-06 修：key 带账号前缀。
+                            //   原来用 "did|text"，同一 bot 在两账号 did 相同 → 500ms 内第二条被当重复跳过；
+                            //   且「任一信号到达就整体 clear()」会把另一账号的去重项一起清掉 → 去重失效。
+                            String key = accountPrefix(hookAccount) + "|" + u + "|" + t;
                             long nowMs = System.currentTimeMillis();
                             if (nowMs - lastSeenClean > 500L) { seenSignals.clear(); lastSeenClean = nowMs; }
                             if (seenSignals.contains(key)) {
@@ -26130,7 +26152,11 @@ public final class TGAutoSignCore {
             // 同一条回复只判一次（TG 多源重复投递，实测重复 2~4 次）
             Object midObj = getFieldValSafe(msg, "id");
             int midForDedup = midObj instanceof Number ? ((Number) midObj).intValue() : 0;
-            if (verdictDup("reply:" + did + ":" + midForDedup + ":" + replyText.hashCode())) {
+            // 2026-12-06 修（G13）：key 带账号前缀。
+            //   原来 "reply:did:mid:hash" —— 同一 bot 在两个账号、同一条消息 id
+            //   → B 的判定被当成 A 的重复丢弃 → 漏判 → 该目标当天不记账。
+            if (verdictDup(accountPrefix(ctrlAcc) + "reply:" + did + ":"
+                    + midForDedup + ":" + replyText.hashCode())) {
                 logd("[回复判定] 重复投递，跳过（mid=" + midForDedup + "）");
                 continue;   // 跳过本条重复，批内后续继续判
             }

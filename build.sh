@@ -335,6 +335,29 @@ if [ "${TGAS_SKIP_HOOKVIS:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/check-hook-visibi
     echo "FATAL: G12 注入回归失败（门禁本身不可信）" >&2; exit 1; }
 fi
 
+# ── 进程内集合 key 门禁 G13（2026-12-06 新增，Map/Set 专项审计驱动）──
+# 事故：两轮共发现 4 处「进程内 Map/Set 的 key 不含账号维度」：
+#   · signEnterAt/signEnterCount（递归熔断）用裸 id → 跨账号误熔断
+#   · selfCbKey 的账号维度修复从未生效（死代码，调用点没切）
+#   · wakeFired 用裸 id → 同 bot 跨账号互相挡住前置命令
+#   · seenSignals key "did|text" → 同 bot 跨账号去重失效
+#   · waitingPanel key 用 entryId（value 里带 acc，说明本意就要分账号）
+#   · pendingSigns.remove(id) 与写入点 prefix+id 不一致 → 条目永不释放
+# 规则：String 为 key 的进程内集合，key 表达式必须含账号标识（含简单变量追踪）。
+# 反假阳性：python3 tools/check-map-key-scope.py --selftest
+# 跳过：TGAS_SKIP_MAPKEY=1
+if [ "${TGAS_SKIP_MAPKEY:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/check-map-key-scope.py" ]; then
+  echo "== 进程内集合 key G13（反假阳性自测）=="
+  python3 "$TGAS_SRC/tools/check-map-key-scope.py" --selftest || {
+    echo "FATAL: G13 反假阳性自测失败" >&2; exit 1; }
+  echo "== 进程内集合 key G13 =="
+  python3 "$TGAS_SRC/tools/check-map-key-scope.py" || {
+    echo "FATAL: G13 未通过（临时跳过：TGAS_SKIP_MAPKEY=1）" >&2; exit 1; }
+  echo "== 进程内集合 key G13（注入回归）=="
+  python3 "$TGAS_SRC/tools/test-map-key-scope-injection.py" || {
+    echo "FATAL: G13 注入回归失败（门禁本身不可信）" >&2; exit 1; }
+fi
+
 # ── 写 last_ 的依据门禁（2026-10-23 新增，事故驱动）──
 # 事故：hook 打在 TL_messages_sendMessage 的**请求对象**上，早于网络往返与 bot 回复，
 #   于是「命令一发出」就写 last_（界面直接显示已签）。实测 10-17~10-22 每天
