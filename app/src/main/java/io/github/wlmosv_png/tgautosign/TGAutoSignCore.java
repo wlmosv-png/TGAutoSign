@@ -8922,7 +8922,22 @@ public final class TGAutoSignCore {
                 return 0;
             }
             if (_dec == SignLogic.T_SKIP) {
-                logw("[" + reason + "] 窗口外（当前 " + nowHM() + "），按策略跳过（无事可做/冷却中）");
+                // 2026-12-06：不再把「已签完」和「冷却中」糊成一句。
+                //   用户实测：日志只写「按策略跳过（无事可做／冷却中）」，
+                //   而当时其实还有 24 个未签目标、纯粹是冷却在拦 ——
+                //   看日志只会以为模块认为他签完了，无从排查。
+                String _why;
+                if (!_tc.pendingToday) {
+                    _why = "今天的目标都已处理完（已签/在途/待确认）";
+                } else if (_tc.autoCooldownMs > 0L && _tc.sinceLastAutoCheckMs >= 0L
+                        && _tc.sinceLastAutoCheckMs < _tc.autoCooldownMs) {
+                    long _leftMs = _tc.autoCooldownMs - _tc.sinceLastAutoCheckMs;
+                    _why = "自动检查冷却中，还剩 " + (_leftMs / 60000L) + " 分 "
+                            + ((_leftMs / 1000L) % 60L) + " 秒（还有未签目标，冷却后会继续）";
+                } else {
+                    _why = "无事可做";
+                }
+                logw("[" + reason + "] 窗口外（当前 " + nowHM() + "），本次跳过：" + _why);
                 return 0;
             }
             logw("[" + reason + "] 窗口外（当前 " + nowHM() + "），按策略执行（"
@@ -8933,6 +8948,9 @@ public final class TGAutoSignCore {
             return 0;
         }
         lastTryTimeOfPut(account, now);
+        // 2026-12-06：本批次确实要开跑了 —— 这里才写「自动检查」冷却时间戳。
+        //   与「入队时刻」解耦：入队后进程被杀不会占用冷却额度。
+        markAutoCheck(account);
         String prefix = accountPrefix(account);
         String today = todayStr();
         boolean promptToday = reason != null && (reason.startsWith("启动") || "网络恢复".equals(reason));
@@ -19079,6 +19097,8 @@ public final class TGAutoSignCore {
     private boolean tickLoopOn = false;
 
     private volatile long _diagSummaryAt = 0L;
+    /** 心跳存活日志的上次输出时刻（2026-12-06）。 */
+    private volatile long _lastHbLogAt = 0L;
 
     /** F0：周期输出 Hook 生命周期表 + update 直方图 + 丢弃计数 + 限频抑制量。 */
     private void diagTick() {
@@ -19143,8 +19163,18 @@ public final class TGAutoSignCore {
                             if (_hbAcc == currentAccount()) kickSchedule();
                             continue;
                         }
-                        // 非定时模式：按**本账号**窗口判定，窗口内才主动巡检
-                        if (!inWindowOf(_hbAcc)) continue;
+                        // 非定时模式：窗口内主动巡检；窗口外**也要巡检**（2026-12-06）。
+                        //
+                        // 事故：这里原来只有 `if (!inWindowOf(_hbAcc)) continue;` ——
+                        //   窗口外永不巡检。用户「定时关 + 上线即签」，切号后一批 26 个
+                        //   刚发出 2 个，宿主进程被回收；重启后冷却把触发全挡了，
+                        //   而心跳在窗口外又不巡检 → 剩下 24 个目标再无任何机会被签，
+                        //   直到第二天窗口开启。用户原话「签了两个就不签了」。
+                        //
+                        //   decideTrigger 在「窗口外 + 定时关」时本来就返回 T_RUN_NOW
+                        //   （用户语义：任何时间上线都该试），心跳不该在它前面再拦一刀。
+                        //   重复发送由 markEnqueueFor(90s) + auto_check 冷却(10min)
+                        //   + 逐目标 decideSign 三层拦住；且仍只在有未签目标时才排。
                         if (!accountHasUnsigned(_hbAcc)) continue;
                         final int fAcc = _hbAcc;
                         // 走带去重的排期（原来直调 trySignAllFor，没有去重；
@@ -19156,6 +19186,26 @@ public final class TGAutoSignCore {
                         }
                     }
                 } catch (Throwable _e25) { noteSwallowed("scheduleTickLoop", _e25); }
+                // 2026-12-06：心跳存活可见性。
+                //   心跳每轮都跑，但只在「真要排一次签到」时才写日志；
+                //   今天目标处理完后日志就彻底静默，用户会以为模块停了。
+                //   这里每轮记一条 logd（不落盘），每 30 分钟强写一条 logw（必落盘）。
+                try {
+                    long _nowHb = System.currentTimeMillis();
+                    if (_nowHb - _lastHbLogAt >= 30L * 60 * 1000L) {
+                        _lastHbLogAt = _nowHb;
+                        StringBuilder _hb = new StringBuilder();
+                        for (int _a : accountSlots()) {
+                            if (_hb.length() > 0) _hb.append("，");
+                            _hb.append(accountLabel(_a)).append('=')
+                               .append(countUnsignedToday(accountPrefix(_a))).append(" 未签");
+                        }
+                        logw("[心跳] 巡检中（间隔 " + (nextTickInterval() / 60000L) + " 分钟）："
+                             + (_hb.length() == 0 ? "无账号" : _hb.toString()));
+                    } else {
+                        logd("[心跳] 巡检（静默）");
+                    }
+                } catch (Throwable _eHb) { noteSwallowed("tick-hb-log", _eHb); }
                 // 自适应间隔：窗口内且有未签目标才保持高频，其余场景大幅降频，
                 // 避免整夜每 45 秒唤醒一次（耗电/发热的常见来源）。
                 long base = nextTickInterval();
@@ -19728,7 +19778,8 @@ public final class TGAutoSignCore {
 
                 case SignLogic.T_RUN_LATE:
                     if (!markEnqueueFor(acc)) { logd("[触发] " + reason + " 本账号已有待执行任务，合并"); return; }
-                    markAutoCheck(acc);
+                    // 2026-12-06：冷却时间戳改到批次结束时写（见 default 分支注释）。
+                    //   markAutoCheck 不在这里 —— 否则「排上队但还没跑」就把冷却占掉了。
                     logw("[触发] src=" + reason + " acc=" + acc + " zone=" + zone
                          + " decision=RUN_LATE（补签，1~5 分钟后触发）");
                     mainHandler.postDelayed(new Runnable() { @Override public void run() {
@@ -19739,7 +19790,14 @@ public final class TGAutoSignCore {
                     return;
 
                 default:   // T_RUN_NOW
-                    markAutoCheck(acc);
+                    // 2026-12-06 修（用户实测「切号后签两个就停」）：
+                    //   这里原来调 markAutoCheck(acc) —— 在**入队那一刻**就写冷却时间戳。
+                    //   而 26 个目标的批量是 3~10 秒逐个发的，中途宿主进程被回收/重启，
+                    //   新进程读到的 sinceLastAutoCheckMs 只有几十秒 → decideTrigger
+                    //   直接 T_SKIP → 剩 24 个目标被锁 10 分钟，日志只有一句
+                    //   「按策略跳过（无事可做／冷却中）」，用户看不到任何签到记录。
+                    //   现在改由 trySignAllFor 在**批次结束**时写：进程中途死掉就不写，
+                    //   下次触发仍能 RUN_NOW 自动续跑。
                     // 去重交给 enqueueTryFor 内部的账号维度 90 秒合并。
                     // ⚠️ 此处**不得**再调 markEnqueueFor：刚标记过的话，
                     // enqueueTryFor 内部的 markEnqueueFor 会立刻返回 false → 任务永不排入。

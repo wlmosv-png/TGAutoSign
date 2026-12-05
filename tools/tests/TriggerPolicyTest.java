@@ -61,6 +61,7 @@ public final class TriggerPolicyTest {
         multiAccountIsolation();
         startupCatchup();
         cycleDedupe();
+        cooldownMustNotBeConsumedOnEnqueue();   // 2026-12-06 事故驱动
 
         System.out.println("----------------------------------------");
         System.out.println("通过 " + passed + " / 失败 " + failed.size());
@@ -891,6 +892,81 @@ public final class TriggerPolicyTest {
         tru("J18·isLooseActionOnly 认『签到』", SignLogic.isLooseActionOnly("签到"));
         tru("J19·isLooseActionOnly 不认『签到成功』", !SignLogic.isLooseActionOnly("签到成功"));
         tru("J20·hasExplicitSuccessPhrase 认『签到成功』", SignLogic.hasExplicitSuccessPhrase("签到成功"));
+    }
+
+    /**
+     * 冷却时间戳**不得**在「入队那一刻」被占用（2026-12-06 真机事故）。
+     *
+     * <p><b>事故</b>（Telegram 13.4.4 / 74071，run-20261206.log）：
+     * <pre>
+     *   01:44:04 [账号2] 账号跟随 acc3 … 26 个目标
+     *   01:44:04 [触发] src=TG活动 acc=3 decision=RUN_NOW
+     *   01:44:04 [evt] send taskId=-3416983542_1   ← 第 1 个
+     *   01:44:10 [evt] send taskId=1958575532_1    ← 第 2 个
+     *   01:44:13 进程重启（TG 刚更新完）
+     *   之后每一条都是「按策略跳过（无事可做／冷却中）」→ 再无任何发送
+     * </pre>
+     * 26 个目标只发出 2 个，剩 24 个被锁 10 分钟。
+     * 根因：{@code markAutoCheck} 写在**入队时**，而不是「这一轮真跑完」时；
+     * 进程被杀后新进程读到的 {@code sinceLastAutoCheckMs} 只有几十秒
+     * → {@code decideTrigger} 第一分支看到冷却未到 → T_SKIP。
+     *
+     * <p>本测试锁住三条不变量：
+     * <ol>
+     *   <li>冷却窗口内（刚入队就被杀）→ 决策必须是 SKIP —— 这是既有语义，不能改；<\/li>
+     *   <li>把冷却时间戳清成「从没查过」（等价于「入队没写」）→ 必须 RUN_NOW
+     *       —— 这正是修复后进程被杀再重启的情形；<\/li>
+     *   <li>「有固定时刻未到」且冷却未到时 → 也是 SKIP（这是另一条独立闸，别混淆）。<\/li>
+     * <\/ol>
+     */
+    private static void cooldownMustNotBeConsumedOnEnqueue() {
+        // ① 冷却 30 秒内（= 旧行为下进程被杀后新进程看到的状态）→ SKIP
+        SignLogic.TriggerCtx c1 = new SignLogic.TriggerCtx();
+        c1.timerEnabled = false;
+        c1.missBackOn = false;
+        c1.windowAny = W_0535_1937;
+        c1.missDeadlineMin = 1440;
+        c1.nowMin = 104;                 // 01:44
+        c1.startupTrigger = true;        // 切号也算上线
+        c1.catchupOnOpen = true;         // 「上线就签到」
+        c1.pendingToday = true;          // 还有 24 个未签
+        c1.sinceLastAutoCheckMs = 30_000L;
+        c1.autoCooldownMs = 600_000L;
+        c1.earliestPlanMin = -1;
+        eq("K1·冷却 30 秒内 → SKIP（既有语义不变）",
+                Integer.valueOf(SignLogic.decideTrigger(c1)), Integer.valueOf(SignLogic.T_SKIP));
+
+        // ② 清成「从没查过」= 修复后「入队没写冷却」的效果 → RUN_NOW（能续跑）
+        SignLogic.TriggerCtx c2 = new SignLogic.TriggerCtx();
+        c2.timerEnabled = false;
+        c2.missBackOn = false;
+        c2.windowAny = W_0535_1937;
+        c2.missDeadlineMin = 1440;
+        c2.nowMin = 104;
+        c2.startupTrigger = true;
+        c2.catchupOnOpen = true;
+        c2.pendingToday = true;
+        c2.sinceLastAutoCheckMs = -1L;   // 从没查过
+        c2.autoCooldownMs = 600_000L;
+        c2.earliestPlanMin = -1;
+        eq("K2·入队未占用冷却 → RUN_NOW（进程被杀后可续跑）",
+                Integer.valueOf(SignLogic.decideTrigger(c2)), Integer.valueOf(SignLogic.T_RUN_NOW));
+
+        // ③ 有固定时刻未到 → 与冷却无关的另一条闸，仍是 SKIP
+        SignLogic.TriggerCtx c3 = new SignLogic.TriggerCtx();
+        c3.timerEnabled = false;
+        c3.missBackOn = false;
+        c3.windowAny = W_0535_1937;
+        c3.missDeadlineMin = 1440;
+        c3.nowMin = 104;
+        c3.startupTrigger = true;
+        c3.catchupOnOpen = true;
+        c3.pendingToday = true;
+        c3.sinceLastAutoCheckMs = 30_000L;
+        c3.autoCooldownMs = 600_000L;
+        c3.earliestPlanMin = 340;        // 05:40 有目标
+        eq("K3·固定时刻未到 + 冷却未到 → SKIP（两条独立闸）",
+                Integer.valueOf(SignLogic.decideTrigger(c3)), Integer.valueOf(SignLogic.T_SKIP));
     }
 
     // ═══════════════ 断言助手 ═══════════════
