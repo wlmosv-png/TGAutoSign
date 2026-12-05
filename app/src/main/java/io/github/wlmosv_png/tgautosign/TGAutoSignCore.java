@@ -7487,12 +7487,21 @@ public final class TGAutoSignCore {
     }
 
     /** 文本是否命中任一签到关键词（不含其它任何闸）。用于诊断日志降噪。 */
-    private boolean keywordHit(String t) {
+    /**
+     * 文本是否命中学习关键词（2026-12-06 改为按账号）。
+     *
+     * G11-E 抓到的隐式身份分裂：本方法签名无账号参数，
+     * 唯一调用方 learnFromNetwork(did, text, int account) 却带账号 ——
+     * 于是「A 配关键词、B 留空」时，停在 B 为 A 学习会用 B 的关键词。
+     * 现在把账号显式传进来。
+     */
+    private boolean keywordHit(String t, int account) {
         try {
             if (t == null || t.length() == 0) return false;
             String low = t.toLowerCase(java.util.Locale.US);
-            if (LEARN_KEYWORDS == null || LEARN_KEYWORDS.trim().length() == 0) return false;
-            for (String kw : LEARN_KEYWORDS.split(",")) {
+            final String _kw = cfgStrOf(account, "keywords", "");
+            if (_kw == null || _kw.trim().length() == 0) return false;
+            for (String kw : _kw.split(",")) {
                 String k = kw.trim().toLowerCase(java.util.Locale.US);
                 if (k.length() > 0 && low.contains(k)) return true;
             }
@@ -7523,7 +7532,7 @@ public final class TGAutoSignCore {
             return;
         }
         String t = String.valueOf(text).trim();
-        final boolean _kb = keywordHit(t);
+        final boolean _kb = keywordHit(t, account);
         if (_kb) logOnce("cand:" + did + ":" + t, LV_DEBUG, "[候选] did=" + did + " text=" + t);
         if (t.length() == 0 || t.length() > 20) return;
         // ── 2026-10-07 群聊加严 ──

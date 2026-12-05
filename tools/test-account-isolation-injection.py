@@ -30,7 +30,7 @@ def run_gate(path):
     m = re.search(r'账号配置隔离门禁：(\d+) 条违规', out)
     n = int(m.group(1)) if m else 0
     hits = {}
-    for r in ('A', 'B', 'C'):
+    for r in ('A', 'B', 'C', 'D', 'E'):
         mm = re.search(r'G11-%s=(\d+)' % r, out)
         hits[r] = int(mm.group(1)) if mm else 0
     return p.returncode, out, n, hits
@@ -144,6 +144,26 @@ def main():
         fatal = '[FATAL]' in out
         results.append(("⑦门禁规则被移除", 0, r.returncode, fatal, out))
         print("%-40s 期望 FATAL  %s" % ("⑦门禁规则被移除", "PASS" if fatal else "FAIL"))
+
+    # ── ⑧ G11-D：注入「putCfg 写了但 reload 不装载」──
+    def m8(t):
+        # 在设置页 putCfg 里加一个 reload 不装载的键
+        return t.replace(
+            'putCfg(ed, "sound", SOUND_ON);',
+            'putCfg(ed, "sound", SOUND_ON);\n                    putCfg(ed, "_audit_probe_key", 1);',
+            1)
+    case("⑧写而不装载(G11-D)", m8, True, 'D')
+
+    # ── ⑨ G11-E：注入「无账号参数但只在账号上下文被调用」的读镜像方法 ──
+    def m9(t):
+        # 新增一个只被 sendSign 调用、无账号参数、读镜像字段的方法
+        return t.replace(
+            'private void sendWake(Object peer, int account) throws Exception {',
+            'private String _probeE() { return WAKE_CMD; }\n'
+            '    private void sendWake(Object peer, int account) throws Exception {\n'
+            '        String _x9 = _probeE();',
+            1)
+    case("⑨隐式账号上下文(G11-E)", m9, True, 'E')
 
     # ── 汇总 ──
     print()

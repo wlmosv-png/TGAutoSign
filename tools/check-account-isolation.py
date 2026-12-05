@@ -34,6 +34,14 @@ G11-B  异步任务闭包内不得重新调用 currentAccount() 作为身份来�
 G11-C  配置访问器调用必须带**显式账号实参**；禁止 cfgBool("...") /
        cfgStr("...") / cfgInt("...") 这种「隐式当前账号」形式出现在
        签名已带账号参数的方法里。
+G11-D  账号级配置「写了但 reload 不装载」—— 设置页 putCfg 写入
+       acc{N}_cfg_<name>，而 reloadAccountConfig() 从不 cfgXxx("<name>")
+       → 切号后内存残留上一个账号的值，且永久不自愈。
+       事故：SOUND 五键（2026-12-06，G11 首次发现）。
+G11-E  方法签名**不含**账号参数，却在账号上下文中被调用（只被带账号参数的
+       方法调用），且方法体读镜像字段 → 隐式身份分裂。
+       事故：cbPres(Map) 在 sendSign(entry, ctx, ...) 内读 WAKE_CMD。
+       保守判据：只报「唯一调用方都带账号参数」且方法名不含 UI 前缀的。
 
 字段自动发现
 ------------
@@ -304,6 +312,19 @@ def discover_mirror_fields(clean):
 #
 # 类别 ②：**切号守卫** —— 异步任务里读 currentAccount() 是为了「发现用户切号就作废本次」。
 #   这是**主动防漂移**，语义与「用 currentAccount 当身份来源」相反。
+# G11-D 豁免：确实「只写不读」的键（必须写明理由）。
+EXEMPT_UNLOADED = {
+    # 纯 UI 偏好：不进 reloadAccountConfig，但也不需要 ——
+    # 读取处直接走 cfgBool("log_plain") / cfgStr("theme_style") 等，
+    # 每次用时现读，不存在「切号后残留」问题。
+    'theme_style': '按需现读（Theme.styleFromKey），无内存镜像',
+    'log_plain': '按需现读（loadLogPlainOnce），无内存镜像',
+    'blocked_dids': '已在 reloadAccountConfig 内通过 reloadBlockedDids() 装载（间接）',
+    'fallback': '已在 reloadAccountConfig 装载（FALLBACK）',
+    'learn_force': '已在 reloadAccountConfig 装载（LEARN_FORCE）',
+    'fx': '已在 reloadAccountConfig 装载（TITLE_FX）',
+}
+
 EXEMPT_METHODS = {
     # ── 类别 ①：访问器自身（prefix 为空时回退全局镜像，设计内）──
     'judgeCustomOn':      '访问器自身：prefix 为空时回退 JUDGE_USE_CUSTOM（L21578）',
@@ -487,12 +508,102 @@ def check(core_path, verbose=False):
         notes.append('豁免命中：' + ', '.join(
             '%s(%d)' % (k, v) for k, v in sorted(exempt_used.items())))
 
+    # ── G11-D：账号级配置「写了但 reload 不装载」──
+    #
+    # 事故（2026-12-06，G11 首次发现）：设置页 putCfg(ed,"sound",...) 写的是
+    #   acc{N}_cfg_sound（确实按账号），但 reloadAccountConfig 里 grep -c sound = 0
+    #   → 切号后内存仍残留上一个账号的值，且永久不自愈（只有 start() 读一次）。
+    d_hits = 0
+    try:
+        put_keys = set(re.findall(r'putCfg\(\s*ed\s*,\s*"([a-z0-9_]+)"', clean))
+        reload_body = ''
+        for (sig, body, soff, boff) in iter_methods(clean):
+            if 'reloadAccountConfig' in sig:
+                reload_body = clean[boff:boff + len(body)]
+                break
+        if reload_body:
+            loaded = set(re.findall(
+                r'cfg(?:Bool|Str|Int)\("([a-z0-9_]+)"', reload_body))
+            # 也在 reload 内找 cfgBoolOf/StrOf/IntOf 的直接键名（少数写法）
+            loaded |= set(re.findall(
+                r'cfg(?:Bool|Str|Int)Of\([^,]+,\s*"([a-z0-9_]+)"', reload_body))
+            missing = sorted(put_keys - loaded)
+            for k in missing:
+                if k in EXEMPT_UNLOADED:
+                    notes.append('G11-D 豁免：%s（%s）' % (k, EXEMPT_UNLOADED[k]))
+                    continue
+                fails.append('[G11-D] FAIL 配置键 "%s" 有账号级写入（putCfg）'
+                             '但 reloadAccountConfig 不装载 —— 切号后内存残留上一个账号的值' % k)
+                d_hits += 1
+    except Exception:
+        pass
+
+    # ── G11-E：无账号参数、但在账号上下文中被调用的方法读镜像字段 ──
+    #
+    # 事故：cbPres(Map) 签名无账号参数 → G11-A 不触发；但它在
+    #   sendSign(entry, Ctx ctx, ...) 内被调用并读 WAKE_CMD。
+    # 保守判据（只报高置信度）：
+    #   · 签名不含账号参数
+    #   · 方法体读镜像字段
+    #   · 该方法的所有调用点都在「带账号参数的方法」里
+    #   · 方法名不含 UI 前缀（UI 读当前账号是合理的）
+    e_hits = 0
+    try:
+        UI_PREFIX = ('show', 'build', 'dialog', 'toast', 'menu', 'render',
+                     'update', 'refresh', 'apply', 'sync', 'migrate', 'start',
+                     'reload', 'notify', 'send')
+        # 建「方法名 → 是否带账号参数」
+        acct_methods = set()
+        for (sig, body, soff, boff) in iter_methods(clean):
+            if _has_account_param(sig):
+                acct_methods.add(_method_name(sig))
+        # 建「方法名 → 所有调用方方法名」
+        callers = {}
+        for (sig, body, soff, boff) in iter_methods(clean):
+            caller = _method_name(sig)
+            body_nostr = strip_strings(clean[boff:boff + len(body)])
+            for m in re.finditer(r'(?<![\w.])([A-Za-z_$][\w$]*)\s*\(', body_nostr):
+                callee = m.group(1)
+                if callee == caller:
+                    continue
+                callers.setdefault(callee, set()).add(caller)
+        for (sig, body, soff, boff) in iter_methods(clean):
+            if _has_account_param(sig):
+                continue
+            name = _method_name(sig)
+            if name in EXEMPT_METHODS:
+                continue
+            if any(name.startswith(p) for p in UI_PREFIX):
+                continue
+            body_clean = clean[boff:boff + len(body)]
+            body_nostr = strip_strings(body_clean)
+            hits = _bare_field_reads(body_nostr, fields)
+            if not hits:
+                continue
+            cs = callers.get(name)
+            if not cs:
+                continue
+            # 只有当**所有**调用方都带账号参数时，才算「必然在账号上下文中执行」
+            if not cs.issubset(acct_methods):
+                continue
+            base_line = _line_of(clean, soff)
+            for (f, off) in hits[:10]:
+                ln = base_line + body_clean.count('\n', 0, off)
+                fails.append('[G11-E] FAIL:%d %s() 无账号参数，但只被账号方法 %s 调用，'
+                             '却裸读镜像字段 %s（隐式身份分裂）'
+                             % (ln, name, sorted(cs)[:3], f))
+                e_hits += 1
+    except Exception:
+        pass
+
     stats = {
         'fields': len(fields),
         'declared': len(declared),
         'a': a_hits,
         'b': b_hits,
         'c': c_hits,
+        'd': d_hits,
+        'e': e_hits,
     }
     return (fails, notes, stats)
 
@@ -727,8 +838,9 @@ def main():
     for n in notes:
         print(n)
     if stats:
-        print('规则命中：G11-A=%d  G11-B=%d  G11-C=%d'
-              % (stats.get('a', 0), stats.get('b', 0), stats.get('c', 0)))
+        print('规则命中：G11-A=%d  G11-B=%d  G11-C=%d  G11-D=%d  G11-E=%d'
+              % (stats.get('a', 0), stats.get('b', 0), stats.get('c', 0),
+                 stats.get('d', 0), stats.get('e', 0)))
     if fails:
         print('')
         for f in fails:
@@ -739,7 +851,7 @@ def main():
             print('（--baseline 模式：仅列出，不返回失败）')
             return 0
         return 1
-    print('账号配置隔离门禁：全部通过（G11-A/B/C）')
+    print('账号配置隔离门禁：全部通过（G11-A/B/C/D/E）')
     return 0
 
 
