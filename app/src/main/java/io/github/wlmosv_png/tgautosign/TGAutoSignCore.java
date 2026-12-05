@@ -2333,6 +2333,19 @@ public final class TGAutoSignCore {
             MISS_DEADLINE = cfgInt("missdead", 23 * 60);
             SORT_MODE = cfgStr("sort", "unsigned");
             TITLE_FX = cfgInt("fx", 0);
+            // 2026-12-06：启动装载也打一条（logw 必落盘）。
+            //   真机验证账号隔离时发现：reloadAccountConfig 只在**切号**时触发，
+            //   启动走的是 start()，而它原来一行配置摘要都不打 ——
+            //   于是「开机后到底读到了哪个账号的哪份配置」在日志里完全看不到。
+            //   这条与 reloadAccountConfig 末尾那条同格式，便于对照。
+            try {
+                logw("[配置] 启动装载: acc" + currentAccount() + " window="
+                     + (WINDOW == null || WINDOW.isEmpty() ? "不限" : WINDOW)
+                     + " timer=" + TIMER_ENABLED + " gap=" + GAP_MIN
+                     + " missback=" + MISS_BACK + " retry=" + RETRY_LIMIT
+                     + " daycap=" + DAILY_CAP + " wake=" + WAKE_CMD
+                     + " sound=" + SOUND_ON + "/" + SOUND_STYLE);
+            } catch (Throwable ignored) {}
             if (prefs.contains(kExtKind())) EXTERNAL_KIND = prefs.getInt(kExtKind(), 0);
             if (prefs.contains(kExtUrl())) EXTERNAL_URL = prefs.getString(kExtUrl(), "");
             if (prefs.contains(kBackupAuto())) BACKUP_AUTO = prefs.getBoolean(kBackupAuto(), false);
@@ -2600,7 +2613,12 @@ public final class TGAutoSignCore {
             //   现在改为「账号级优先 → 全局兜底」，老用户数据不丢。
             reloadBlockedDids();
             Theme.mode = THEME_MODE;
-            logd("[配置] 已按账号重载: window=" + (WINDOW == null || WINDOW.isEmpty() ? "不限" : WINDOW)
+            // 2026-12-06：升到 logw（必落盘）。
+            //   真机验证账号隔离时发现：这条是 logd，默认不落盘 ——
+            //   于是「切号后到底读到了哪个账号的配置」在日志里**完全看不到**，
+            //   只能靠 prefs 反推。而它正是排「串号」最关键的一行。
+            //   只在切号时触发（低频），不会刷屏。
+            logw("[配置] 已按账号重载: window=" + (WINDOW == null || WINDOW.isEmpty() ? "不限" : WINDOW)
                  + " timer=" + TIMER_ENABLED + " gap=" + GAP_MIN + " missback=" + MISS_BACK
                  + " theme=" + THEME_MODE + " btnConfirm=" + BUTTON_LEARN_CONFIRM
                  + " autolearn=" + AUTO_LEARN);
