@@ -2982,6 +2982,49 @@ public final class TGAutoSignCore {
     }
 
     /** 该真实索引是否是一个合法槽位。 */
+    /**
+     * 该账号槽位在执行时刻是否**仍然有效**（2026-12-06 新增）。
+     *
+     * <p>为什么需要：{@code armTask} 在创建时用 Ctx 钉死了账号索引，
+     * 这解决了「切号漂移」，但没解决「槽位消失 / 槽位被复用」：
+     * <ul>
+     *   <li>用户登出该账号 → 槽位不在 accountSlots() 里 → 任务不该再执行；</li>
+     *   <li>登出后在**同一索引**登录另一个账号 → 槽位索引相同、身份不同
+     *       → 旧任务会带着 A 的配置去操作 B，是真实的串号路径。</li>
+     * </ul>
+     *
+     * <p>本方法只回答「槽位还在不在」。防「槽位复用」需要比对 selfId，
+     * 见 {@link #isSlotIdentityIntact(int, long)}。
+     */
+    private boolean isSlotStillValid(int acc) {
+        try {
+            if (acc < 0) return false;
+            for (int s : accountSlots()) {
+                if (s == acc) return true;
+            }
+        } catch (Throwable t) { noteSwallowed("isSlotStillValid", t); }
+        return false;
+    }
+
+    /**
+     * 该槽位的**身份**是否与排任务时一致（2026-12-06 新增）。
+     *
+     * <p>判据：槽位仍在，且当前 selfId 与排任务时记录的 selfId 相同。
+     * <p>{@code expectSelfId <= 0} 表示排任务时没取到 selfId —— 此时退化为
+     * 只校验槽位存在（不能因为取不到 id 就把任务全丢掉）。
+     */
+    private boolean isSlotIdentityIntact(int acc, long expectSelfId) {
+        if (!isSlotStillValid(acc)) return false;
+        if (expectSelfId <= 0L) return true;
+        try {
+            long cur = accountSelfId(acc);
+            return cur <= 0L || cur == expectSelfId;
+        } catch (Throwable t) {
+            noteSwallowed("isSlotIdentityIntact", t);
+            return true;   // 取不到就放行，宁可漏拦也不误杀
+        }
+    }
+
     private boolean slotIsValid(int slot) {
         if (slot < 0) return false;
         for (int s : accountSlots()) {
@@ -19220,10 +19263,25 @@ public final class TGAutoSignCore {
         // 执行时只用它，**完全不读 currentAccount()**（原来的"执行时校验"保留，
         // 用于发现"用户切号了"这种需要放弃的场景，但不再依赖它来取前缀）。
         final AccountManager.Ctx ctx = accountManager.ctxOf(acc, "armTask");
+        // 2026-12-06：排任务时记下该槽位的 selfId，用于执行前防「槽位复用」。
+        //   取不到（>0 才算拿到）时退化为只校验槽位存在。
+        final long _expectSelfId = accountSelfId(acc);
         Runnable r = new Runnable() {
             @Override public void run() {
                 try {
                     if (sweep) pendingSweepByAcc.remove(Integer.valueOf(ctx.account)); else pendingTimerFireByAcc.remove(Integer.valueOf(ctx.account));
+                    // 2026-12-06：**执行前**校验账号槽位仍有效、且身份未变。
+                    //   场景：20:00 排 20:30 的任务，20:10 用户登出了该账号
+                    //   （或在同一索引换了另一个账号）—— 旧实现照常执行，
+                    //   会用 A 的配置去操作 B 的账号（真实串号路径）。
+                    //   这里丢弃任务并落盘一条 WARN，便于排障。
+                    if (!isSlotIdentityIntact(ctx.account, _expectSelfId)) {
+                        logw("[定时] 丢弃任务：账号" + (ctx.account + 1)
+                                + " 槽位已失效或身份已变（排任务时 selfId=" + _expectSelfId
+                                + "，当前=" + accountSelfId(ctx.account) + "）"
+                                + " 目标=" + fm.get("id"));
+                        return;
+                    }
                     // P1（2026-10-30）：本任务在 armTask 时已锁定账号 Ctx，
                     // 判定必须用**该账号**的配置读。原来读全局 TIMER_ENABLED / inWindow()，
                     // 一旦在「排任务 → 执行」之间切换了账号，任务会被另一个账号的配置误杀
