@@ -294,6 +294,31 @@ if [ "${TGAS_SKIP_ACCT_ISOLATION:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/check-acco
     echo "FATAL: 账号配置隔离 G11 未通过（临时跳过：TGAS_SKIP_ACCT_ISOLATION=1）" >&2; exit 1; }
 fi
 
+# ── Hook 可见性门禁 G12（2026-12-06 新增，本轮审查驱动）──
+# 事故：hookBotButtonEnterView 的三个候选类全用 `catch (Throwable ignored) {}` 吞掉，
+#   全失败时**一点痕迹都没有** —— 无 Diag 记录、无日志、/jmb 自检面板里
+#   这条链根本不出现（不是 FAIL，是"不存在"）。
+#   真机 13.4.2 上 ChatActivity 已被 R8 改名 → 三个候选全 ClassNotFound
+#   → 用户「点 bot 按钮没反应，模块像没装」。
+#   而「按钮学习」是回调按钮型签到的唯一学习入口 —— 静默失效 = 永远加不进目标。
+# 规则：
+#   G12-1 每个 hook* 方法必须有 Diag.hookInstall/hookTarget（豁免仅 2 项，已注明理由）
+#   G12-2 禁止「try 块无 Diag 无日志 + catch 空」的完全静默
+#         （Hook 回调体内保护 CORE.*/chain.* 的 catch 合法豁免 —— 宿主回调抛异常会崩 TG）
+# 反假阳性：python3 tools/check-hook-visibility.py --selftest
+# 跳过：TGAS_SKIP_HOOKVIS=1
+if [ "${TGAS_SKIP_HOOKVIS:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/check-hook-visibility.py" ]; then
+  echo "== Hook 可见性 G12（反假阳性自测）=="
+  python3 "$TGAS_SRC/tools/check-hook-visibility.py" --selftest || {
+    echo "FATAL: G12 反假阳性自测失败（门禁本身不可信）" >&2; exit 1; }
+  echo "== Hook 可见性 G12 =="
+  python3 "$TGAS_SRC/tools/check-hook-visibility.py" || {
+    echo "FATAL: Hook 可见性 G12 未通过（临时跳过：TGAS_SKIP_HOOKVIS=1）" >&2; exit 1; }
+  echo "== Hook 可见性 G12（注入回归）=="
+  python3 "$TGAS_SRC/tools/test-hook-visibility-injection.py" || {
+    echo "FATAL: G12 注入回归失败（门禁本身不可信）" >&2; exit 1; }
+fi
+
 # ── 写 last_ 的依据门禁（2026-10-23 新增，事故驱动）──
 # 事故：hook 打在 TL_messages_sendMessage 的**请求对象**上，早于网络往返与 bot 回复，
 #   于是「命令一发出」就写 last_（界面直接显示已签）。实测 10-17~10-22 每天

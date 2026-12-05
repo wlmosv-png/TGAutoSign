@@ -311,9 +311,47 @@ public final class TGAutoSignEntry extends XposedModule {
                 "org.telegram.ui.ChatActivity$ChatMessageCellDelegate",
                 "org.telegram.ui.ChatActivity",
         };
+        // 2026-12-06 修（Hook 静默失效）：原实现三个候选全用
+        //   `catch (Throwable ignored) {}` 吞掉 —— 全失败时**一点痕迹都没有**：
+        //   无 Diag 记录、无日志、/jmb 自检面板里这条链根本不出现（不是 FAIL，是"不存在"）。
+        //   真机 13.4.2 上 ChatActivity 已被 R8 改名，三个候选全 ClassNotFound，
+        //   用户看到的就是「点 bot 按钮没反应，模块像没装」。
+        //   而「按钮学习」是回调按钮型签到的唯一学习入口 —— 静默失效 = 永远加不进目标。
+        int okN = 0, failN = 0;
+        StringBuilder why = new StringBuilder();
         for (String cn : classNames) {
-            try { hookBotButtonInClass(loadClass(cn)); } catch (Throwable ignored) {}
+            try {
+                hookBotButtonInClass(loadClass(cn));
+                okN++;
+            } catch (Throwable t) {
+                failN++;
+                if (why.length() > 0) why.append("; ");
+                why.append(simpleName(cn)).append(": ").append(t.getClass().getSimpleName());
+            }
         }
+        try {
+            Diag.hookTarget("UI_button", "ChatActivityEnterView/ChatActivity", okN > 0, okN > 0,
+                    classNames.length, okN > 0 ? ("ok=" + okN) : "-");
+            if (okN == 0) {
+                Diag.hookInstall("UI_button", "ChatActivityEnterView/ChatActivity", false,
+                        "全部 " + classNames.length + " 个候选类都装不上（" + why + "）");
+                logError("锚点 UI_button 全部候选失败（" + classNames.length + " 个）：" + why
+                        + " —— 按钮学习入口不可用，回调按钮型签到将无法自动学习", null);
+            } else {
+                Diag.hookInstall("UI_button", "ChatActivityEnterView/ChatActivity", true, null);
+                if (failN > 0) {
+                    logInfo("锚点 UI_button 部分候选可用：成功 " + okN + " / 失败 " + failN
+                            + "（" + why + "）");
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /** 取类的短名（含内部类 $ 后的部分），用于日志。 */
+    private static String simpleName(String fqn) {
+        if (fqn == null) return "?";
+        int i = Math.max(fqn.lastIndexOf('.'), fqn.lastIndexOf('$'));
+        return i < 0 ? fqn : fqn.substring(i + 1);
     }
 
     private void hookBotButtonInClass(Class<?> cls) {
@@ -468,6 +506,17 @@ public final class TGAutoSignEntry extends XposedModule {
         }
         if (total > 0) logInfo("hooked ChatMessageCellDelegate.didPressBotButton（匹配 " + total + " 个方法）");
         else logInfo("气泡按钮回调类未命中（该宿主走 EnterView / 网络层兜底，不视为错误）");
+        // 2026-12-06：补 Diag 记录 —— 原来这条链在 /jmb 自检面板里**完全不出现**，
+        //   用户排障时看不到「它到底挂没挂上」。
+        //   注意：未命中**不视为错误**（官方版向来走 EnterView / 网络层兜底），
+        //   所以 installed 记为 false 但 err 写明「该宿主无此方法（正常）」，
+        //   与 hookDidReceiveNewMessages 对 B_impl 的处理口径一致。
+        try {
+            Diag.hookTarget("UI_cell", "ChatMessageCellDelegate.didPressBotButton",
+                    total > 0, total > 0, total, total > 0 ? ("hooked=" + total) : "-");
+            Diag.hookInstall("UI_cell", "ChatMessageCellDelegate.didPressBotButton", total > 0,
+                    total > 0 ? null : "该宿主无此方法（走 EnterView/网络层兜底，正常）");
+        } catch (Throwable ignored) {}
     }
 
     /** 尝试挂一个候选类；返回挂上的方法数（类不存在或无可挂方法返回 0，不报错）。 */
