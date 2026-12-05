@@ -282,7 +282,20 @@ public final class TGAutoSignCore {
     private TextView logStat;
 
     private final Random random = new Random();
-    private int DAILY_CAP = 60;                  // 每账号每日动作上限（防风控），/jmb 设置里可改
+    /**
+     * 每账号每日动作上限（防风控）。
+     *
+     * <p>2026-12-06 定论：**这是账号级配置**，不是全局。
+     * <ul>
+     *   <li>计数侧 {@code dailyUsed(account)} 早已按账号（{@code acc{N}_daycap_n}）</li>
+     *   <li>本字段只是「当前账号的值」，供设置页显示</li>
+     *   <li>业务判定一律用 {@code cfgIntOf(account, "daycap", 60)}</li>
+     * </ul>
+     * 历史：它曾长期是全局单值且无任何写入点（恒 60）——
+     * 与按账号计数叠加后「恰好正确」，但一旦加设置项就会串扰。
+     * 现在补上了账号级写入键，名副其实。
+     */
+    private int DAILY_CAP = 60;
     private volatile long lastPaceAt = 0L;        // 连发节奏锁（jitter 用）
     private String WAKE_CMD = "";
     private String WINDOW = "";
@@ -2564,6 +2577,8 @@ public final class TGAutoSignCore {
             NOTIFY_ALL_ACCOUNTS = cfgBool("notify_all_acc", NOTIFY_ALL_ACCOUNTS);
             SORT_MODE = cfgStr("sort", SORT_MODE);
             TITLE_FX = cfgInt("fx", TITLE_FX);
+            // 2026-12-06：DAILY_CAP 账号化（见字段注释的定论）
+            DAILY_CAP = cfgInt("daycap", DAILY_CAP);
             logPlain = cfgBool("log_plain", logPlain);
             // ── 2026-12-06 P1 修复：补装载 SOUND 五键 ──
             //   事故：这 5 个键**按账号写入**（设置页 putCfg(ed,"sound",...) →
@@ -18657,7 +18672,22 @@ public final class TGAutoSignCore {
         try {
             int[] slots = accountSlots();
             int n = slots.length;
-            String[] keys = {"window", "timer", "gap", "missback", "missdead"};
+            // 2026-12-06：从 5 键扩到全部「有全局 jmb_* 对应」的账号级键。
+            //   守卫 `if (snap.containsKey(accKey)) continue;` 保持不变 ——
+            //   只补缺失、绝不覆盖用户现有值，因此扩展是安全的。
+            //   不含 sound*：它们的全局值可能是别的账号写的，迁移会传播错误值；
+            //   本轮已通过 reload 装载修好账号级读取，保持回退链即可。
+            String[] keys = {
+                    "window", "timer", "gap", "missback", "missdead",
+                    "retry", "daycap", "wake_cmd", "keywords", "exclude",
+                    "theme", "theme_style", "cal_style", "sort", "fx",
+                    "autolearn", "autolearn_net", "autolearn_net_confirm",
+                    "skip_nav", "btn_confirm", "del_after_sign",
+                    "loose", "judge", "judge_custom",
+                    "catchup_on_open", "notify", "notify_fail_only",
+                    "notify_all_acc", "saved_msg", "fallback", "learn_force",
+                    "log_plain",
+            };
             android.content.SharedPreferences.Editor ed = null;
             // 2026-10-13 性能：原实现在内层循环里 prefs.getAll()（每账号×每键一次全表复制）。
             // 提到循环外取一次快照。
@@ -21601,6 +21631,7 @@ public final class TGAutoSignCore {
                     // 读取端（start() / reloadAccountConfig）同样走 cfgX，两端一致。
                     putCfg(ed, "keywords", LEARN_KEYWORDS);
                     putCfg(ed, "retry", RETRY_LIMIT);
+                    putCfg(ed, "daycap", DAILY_CAP);   // 2026-12-06：DAILY_CAP 账号级
                     putCfg(ed, "wake_cmd", WAKE_CMD);
                     putCfg(ed, "theme", THEME_MODE);
                     putCfg(ed, "theme_style", Theme.styleKey());
