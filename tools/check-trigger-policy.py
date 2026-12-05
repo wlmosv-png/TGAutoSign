@@ -43,6 +43,9 @@ G8 armTask 执行体必须按任务持有的账号 Ctx 判定（不得读全局 
 G9 scheduleTimerPlan / sweepDue 必须遍历全部账号（accountSlots），
    不得以 currentAccount() 作为「是否调度」的准入门 —— 否则定时账号
    不在前台时永远饿死（2026-12-06 用户实测「切号后签两个就停」）。
+G10 ensureTimerPlan / timerPlan 必须自带 timerOf 守门 —— 定时关时
+    既不生成时刻表、也读不到时刻表（2026-12-06 用户实测
+    「定时签到是关着的，竟然也有签到时间」）。
 
 反假阳性
 --------
@@ -446,6 +449,21 @@ def check(core_path):
                        '→ 非前台账号的定时目标永不推进',
                 tick_ln + tick[:off].count('\n'))
 
+    # ── G10（2026-12-06）：时刻表的生成与读取都必须自带 timer 守门 ──
+    # 事故：ensureTimerPlan 从不检查 timer 开关，也不看账号窗口 ——
+    #   只要有人调它（补签列表 / 今日计划这两个 UI 入口都没守），
+    #   就会真的写一张时刻表进 prefs，界面于是显示"签到时间"，而定时是关的。
+    # 判据：两个方法体内都必须出现 timerOf( —— 表示它们自己守门，
+    #   而不是指望每个调用点都记得守（事实证明确实记不住）。
+    for mname in ('ensureTimerPlan', 'timerPlan'):
+        body, ln = pick(code, mname)
+        if body is None:
+            add('G10', '未找到方法 %s（识别逻辑需更新，不能静默通过）' % mname, 0)
+            continue
+        if 'timerOf(' in body:
+            continue
+        add('G10', '%s 方法体内没有 timerOf( 守门 —— 定时关时仍会生成/读到时刻表' % mname, ln)
+
     return fails, notes
 
 
@@ -665,7 +683,7 @@ def main():
         print('')
         print('触发链门禁：%d 条违规' % len(fails))
         return 1
-    print('触发链门禁：全部通过（G1~G9）')
+    print('触发链门禁：全部通过（G1~G10）')
     return 0
 
 

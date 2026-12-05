@@ -16324,16 +16324,20 @@ public final class TGAutoSignCore {
      * 窗口开始之前不算错过（还没到该签的时间）。
      */
     private boolean inMissBackTime() {
-        if (!MISS_BACK) return false;
+        // 2026-12-06：改为**显式按当前账号**读取，不再依赖启动时装载的全局字段。
+        //   语义没变（仍是"当前账号"），但不再受 reloadAccountConfig 的时机影响 ——
+        //   切号后哪怕这一瞬还没重载，读到的也是新账号的真值。
+        final int _acc = currentAccount();
+        if (!missBackOf(_acc)) return false;
         java.util.Calendar c = java.util.Calendar.getInstance();
         int n = c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE);
         // 用支持跨天的解析：以前这里走 windowRange()，而它对跨天窗口（如 22:00-02:00）
         // 返回 null → start 退化成 0 → MISS_DEADLINE >= 0 恒成立 → 判成"全天都是补签时段"。
         // 同文件里的 inWindow() 早就换成了 windowRangeAny，这里当时漏改。
         // 现在直接委托 SignLogic.inMissBackTime（纯函数、有单测覆盖），消除双实现。
-        int[] any = SignLogic.windowRangeAny(WINDOW);
+        int[] any = windowAnyOf(_acc);
         int[] r = any != null ? new int[]{any[0], any[1]} : null;
-        return SignLogic.inMissBackTime(n, r, MISS_DEADLINE, true);
+        return SignLogic.inMissBackTime(n, r, missDeadlineOf(_acc), true);
     }
 
     private String nowHM() {
@@ -18581,7 +18585,40 @@ public final class TGAutoSignCore {
         return -1;
     }
 
+    /**
+     * 兼容壳：按 prefix 反查账号后转交双参版本。
+     *
+     * 2026-12-06：为什么保留这个签名 —— 全文件 10+ 个调用点，
+     *   改成必须传账号会牵连补签列表/今日计划/诊断包/设置页一大片，
+     *   而它们原本就工作在「当前账号」语义下，行为不该变。
+     *   真正的守门与账号化在下面的双参版本里。
+     */
     private void ensureTimerPlan(String prefix) {
+        int acc = currentAccount();
+        try { acc = accountOfPrefix(prefix); } catch (Throwable ignored) {}
+        ensureTimerPlan(prefix, acc);
+    }
+
+    /**
+     * 生成当日时刻表（2026-12-06 账号化 + 守门）。
+     *
+     * 为什么必须在这里守门：用户实测「定时签到是关着的，竟然也有签到时间」。
+     *   根因就是本方法**从不检查 timer 开关** —— 只要有人调它（补签列表、
+     *   今日计划这两个 UI 入口都没守），它就会真的写一张时刻表进 prefs，
+     *   界面于是显示出一个"签到时间"，而定时其实是关的。
+     *
+     * 定时关时的正确语义：不生成时刻表，所有目标按「窗口内即签」走
+     *   （见 SignLogic.decideTrigger：!timerEnabled → T_RUN_NOW）。
+     *
+     * @param prefix 账号分区前缀（决定表存在哪里）
+     * @param acc    账号索引（决定用哪份窗口/间隔配置）
+     */
+    private void ensureTimerPlan(String prefix, int acc) {
+        // ① 定时关 → 不生成、不补排。这是本轮修复的核心守门。
+        if (!timerOf(acc)) {
+            logd("[定时] " + accountLabel(acc) + " 定时未开启，不生成时刻表");
+            return;
+        }
         try {
             String key = timerPlanKey(prefix);
         /* 跨天刷新（2026-09-29）：plan key 已随日期自变，如存在即今天。
@@ -18590,10 +18627,10 @@ public final class TGAutoSignCore {
          * 日志表现为「无计划 / 未排进今日时刻表」→ 漏签。
          * 现在：表已存在时，只把**缺失的目标补排**进尚未过去的剩余时段，
          * 不推倒重来（重排会打乱已签部分的节奏）。 */
-            if (prefs.contains(key)) { topUpTimerPlan(prefix, key); return; }
+            if (prefs.contains(key)) { topUpTimerPlan(prefix, key, acc); return; }
             // 支持跨天窗口（如 22:00-02:00）：展开成 [1320, 1560] 的分钟轴，
             // 排完期再折回 0..1439。旧写法遇到跨天直接 return，定时模式整晚不工作。
-            int[] any = SignLogic.windowRangeAny(WINDOW);
+            int[] any = SignLogic.windowRangeAny(cfgStrOf(acc, "window", ""));
             if (any == null) return;
             boolean cross = SignLogic.crossesMidnight(any);
             int[] spanAxis = SignLogic.windowSpanAny(any);
@@ -18608,7 +18645,7 @@ public final class TGAutoSignCore {
             List<Map<String, Object>> todo = new ArrayList<Map<String, Object>>();
             // 2026-10-21：单目标固定时刻的目标单独拎出来，不参与均分。
             List<Map<String, Object>> fixed = new ArrayList<Map<String, Object>>();
-            int[] winAnyForFixed = SignLogic.windowRangeAny(WINDOW);
+            int[] winAnyForFixed = any;   // 同上：用该账号窗口（any 已是它的解析结果）
             for (Map<String, Object> m : list) {
                 String id = entryId(m);
                 if (todayStr().equals(prefs.getString(kLast(prefix, id), ""))) continue;   // 今天已签不排
@@ -18658,7 +18695,8 @@ public final class TGAutoSignCore {
                 if (hi > r1 - 1) hi = r1 - 1;
                 if (hi < lo) hi = lo;
                 // 错开间隔 >0 时额外收窄本份上界，但不越过份的边界
-                if (GAP_MIN > 0 && hi > lo + GAP_MIN - 1) hi = lo + GAP_MIN - 1;
+                int _gap = cfgIntOf(acc, "gap", 0);
+                if (_gap > 0 && hi > lo + _gap - 1) hi = lo + _gap - 1;
                 int min = lo + random.nextInt(hi - lo + 1);
                 try {
                     org.json.JSONObject o = new org.json.JSONObject();
@@ -18678,7 +18716,7 @@ public final class TGAutoSignCore {
             jlog("[定时] 已生成当日时刻表: " + arr.length() + " 条（窗口 "
                     + hhmm(any[0]) + "-" + hhmm(any[1])
                     + " 均分 " + Math.max(1, span / Math.max(1, nTodo)) + " 分钟/个"
-                    + (GAP_MIN > 0 ? " 下限" + GAP_MIN + " 分钟" : "")
+                    + (cfgIntOf(acc, "gap", 0) > 0 ? " 下限" + cfgIntOf(acc, "gap", 0) + " 分钟" : "")
                     + " 首 " + hhmm(arr.optJSONObject(0).optInt("min"))
                     + " 末 " + hhmm(arr.optJSONObject(arr.length() - 1).optInt("min"))
                     + (cross ? " 跨天" : "")
@@ -18734,7 +18772,7 @@ public final class TGAutoSignCore {
         } catch (Throwable t) { noteSwallowed("patchPlanMinute", t); return false; }
     }
 
-    private void topUpTimerPlan(String prefix, String key) {
+    private void topUpTimerPlan(String prefix, String key, int acc) {
         try {
             String cur = prefs.getString(key, "");
             org.json.JSONArray arr = (cur == null || cur.isEmpty())
@@ -18782,7 +18820,7 @@ public final class TGAutoSignCore {
             }
             if (missing.isEmpty()) return;
 
-            int[] any = SignLogic.windowRangeAny(WINDOW);
+            int[] any = SignLogic.windowRangeAny(cfgStrOf(acc, "window", ""));
             if (any == null) return;
             int[] spanAxis = SignLogic.windowSpanAny(any);
             int r0 = spanAxis[0], r1 = spanAxis[1];
@@ -18820,9 +18858,23 @@ public final class TGAutoSignCore {
     }
 
     /** 读取当日时刻表 → [{id,did,kind,text,min}] */
+    /**
+     * 读取当日时刻表。
+     *
+     * 2026-12-06 守门：**定时关 → 永远返回空表**。
+     *
+     * 为什么必须有这一道（用户实测「定时签到是关着的，竟然也有签到时间」）：
+     *   生成侧（ensureTimerPlan）加了守门之后不再写新表，但**旧表还在 prefs 里**；
+     *   而本方法是纯读取、原来不守门 —— 于是「今日计划」「补签列表」
+     *   读到的仍是那张旧表，界面继续显示签到时间。
+     *   这一道最硬：不管谁调、旧表在不在，定时关就永远读不到计划。
+     */
     private List<Map<String, Object>> timerPlan(String prefix) {
         List<Map<String, Object>> out = new ArrayList<>();
         try {
+            int _pa = currentAccount();
+            try { _pa = accountOfPrefix(prefix); } catch (Throwable ignored) {}
+            if (!timerOf(_pa)) return out;          // ← 守门
             String key = timerPlanKey(prefix);
             String v = prefs.getString(key, "");
             if (v == null || v.isEmpty()) return out;
@@ -19614,9 +19666,12 @@ public final class TGAutoSignCore {
     /** 定时模式下距下一次到点目标的文案（如 "08:30 之后 · 约 23 分钟"）；非定时/无计划返回 null */
     private String nextTimerLabel() {
         try {
-            if (!TIMER_ENABLED) return null;
-            String prefix = accountPrefix();
-            ensureTimerPlan(prefix);
+            // 2026-12-06：用 timerOf(当前账号)，与调度链同一判据。
+            //   旧写法读全局 TIMER_ENABLED —— 与「每账号各有自己的定时开关」冲突。
+            final int _nlAcc = currentAccount();
+            if (!timerOf(_nlAcc)) return null;
+            String prefix = accountPrefix(_nlAcc);
+            ensureTimerPlan(prefix, _nlAcc);
             List<Map<String, Object>> plan = timerPlan(prefix);
             java.util.Calendar c = java.util.Calendar.getInstance();
             int nowMin = c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE);
@@ -21326,6 +21381,11 @@ public final class TGAutoSignCore {
                 try { GAP_MIN = Integer.parseInt(R.gapEd.getText().toString().trim()); if (GAP_MIN < 0) GAP_MIN = 0; if (GAP_MIN > 240) GAP_MIN = 240; } catch (Throwable ignored) {}
                 // 清掉旧时刻表，重新按新设置生成（窗口/间隔/补签改动都走这里）
                 try { prefs.edit().remove(kTimerPlan(accountPrefix(), todayStr())).apply(); } catch (Throwable ignored) {}
+                // 2026-12-06：定时关掉时明确说一句 —— 用户之前看到「定时关还有签到时间」，
+                //   就是因为旧表留着、且读取侧没守门。现在两边都堵，这里只补留痕。
+                if (!TIMER_ENABLED) {
+                    jlog("[定时] 已关闭：当日时刻表已清除，目标改为窗口内即签");
+                }
                 if (winChanged) jlog("[定时] 窗口已改 " + oldWindow + " → " + wv + "，当日计划作废待重排");
                 scheduleWindowWake();
                 if (inWindow()) { if (TIMER_ENABLED) kickSchedule(); else enqueueTry("进入窗口"); }
