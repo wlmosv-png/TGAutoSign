@@ -215,3 +215,68 @@ did 是 bot 的 dialogId，**同一个 bot 在两个账号都加过就是相同 
 | 3 | `migrateAccountConfigs` 只迁 5 键 | 需设计「不覆盖用户现有值」的迁移策略 |
 | 4 | 进程内 Map/Set key 无门禁（约束 11） | 静态分析难度高 |
 | 5 | 词表科学性未评估 | 需真实 bot 回复样本做 A/B |
+
+---
+
+## 2026-12-06 第二轮 · 真机验证驱动的收敛
+
+### 新增门禁 G13：进程内集合 key 必须含账号维度
+
+**为什么加**：两轮共发现 6 处「进程内 Map/Set 的 key 不含账号」，
+全是同一模式：`id` 形如 `"<did>_1"`，而**同一个 bot 在两个账号都加过目标就是相同 id**。
+
+| 集合 | 事故 |
+|---|---|
+| `signEnterAt`/`signEnterCount` | 递归熔断跨账号误杀 |
+| `selfCbPending` | 账号维度修复从未生效（死代码，调用点没切） |
+| `wakeFired` | 同 bot 跨账号互相挡住前置命令 |
+| `seenSignals` | 同 bot 跨账号去重失效 |
+| `waitingPanel` | A 的等待条目被 B 覆盖 → A 永远等不到面板 |
+| `pendingSigns` | remove 用裸 id，写入用 prefix+id → 条目永不释放 → **手动重试永久被拒** |
+
+**判据三层**（每层都被误报逼出来）：
+1. 直接看实参是否含 `prefix`/`account` 等标识
+2. 简单标识符 → 向前找最近赋值，递归判（最多 3 层）
+3. 方法调用 → **只放行已知带账号语义的函数**（`selfCbKey`/`accountPrefix`/…），
+   `entryId()` 这类返回裸 id 的**不放行**
+
+第 3 层是关键：初版把所有方法调用都放行，导致 `wakeFired.add(id)`
+（id 来自 `entryId(entry)`）漏检 —— 注入回归 ① 报「增量 +0」才发现。
+
+### 教训：`add` 与 `remove` 必须同步改
+
+修 `wakeFired` 时只改了 `add(prefix + id)`，`remove(id)` 留在原处 ——
+条目永远删不掉。同一问题在 `pendingSigns` 上也存在。
+
+**约束**：改任何集合的 key 构造时，必须 grep 该集合的**所有** `.add/.put/.contains/.get/.remove`。
+
+### 教训：「加了一个正确的新函数但没切调用点」= 修复等于没做
+
+`selfCbKey` 有带 prefix 的版本，注释写着「2026-10-16 加账号维度」，
+但 mark/consume 两个调用点都用无 prefix 版 —— 那次修复从未生效。
+
+**约束**：新增/替换函数后必须 grep 所有调用点，确认真的切过去了。
+
+### 可观测性：账号隔离必须能在真机上验证
+
+真机验证账号隔离时卡住：`reloadAccountConfig` 的摘要用 `logd`（不落盘），
+`start()` 完全不打摘要 → 无法从日志确认「读到了哪个账号的哪份配置」。
+
+修：两处都打 `logw`（必落盘），格式统一：
+```
+[配置] 启动装载: acc0 window=06:35-19:37 timer=false gap=0 ...
+```
+
+**约束**：任何「账号身份」相关的状态变更，日志必须是 `logw` 及以上。
+`logd` 在真机上等于不存在。
+
+### 目标查询必须显式传账号
+
+`targetsNow()` 无参版本内部读 `accountPrefix()`（当前 UI 账号）。
+而 `findCbEntry` / `findTextEntry` / `nextEntryId` / `learnCallback` / `learnTarget`
+的调用点里有多个在**带账号**的 hook 回调里 —— 于是「查目标用 B、判状态用 A」。
+
+**约束**：任何 `targetsNow()` / `findXxxEntry()` / `nextEntryId()` 的新调用点，
+先问「这里是在当前 UI 账号上下文，还是已绑定的任务账号上下文？」
+后者必须用带 `account` 参数的重载。
+

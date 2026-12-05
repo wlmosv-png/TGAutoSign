@@ -498,3 +498,78 @@ git reset --hard 6d1016a     # 或直接 git checkout 6d1016a
 | 4 | 补 `DAILY_CAP` 账号级键 + 设置项 | 需产品确认 |
 | 5 | 扩 `migrateAccountConfigs` 到全部键 | 需设计「不覆盖用户现有值」的迁移策略 |
 | 6 | 内存长跑观测 | 需真机挂 24h 看 RSS 曲线 |
+
+
+---
+
+# 第二轮整改（真机验证 + 剩余债务清理）
+
+**基线**：`4569c84` → **最终** `cb8bca0`
+**真机**：PJX110 / Android 15 / Telegram 13.4.4 (74071)
+**详见**：`DEVICE-VALIDATION-REPORT.md`
+
+## 第二轮新增修复（8 项）
+
+| # | 问题 | 级别 | 提交 |
+|---|---|---|---|
+| 1 | `waitingPanel`/`waitingPanelDeadline` key 用裸 entryId | P1 | `c11733f` |
+| 2 | `verdictDup` key 用 did+mid（跨账号漏判） | P1 | `c11733f` |
+| 3 | `wakeFired.remove(id)` 与 add 不一致 | P1 | `c11733f` |
+| 4 | `pendingSigns.remove(id)` 与写入不一致（手动重试永久被拒） | P1 | `c11733f` |
+| 5 | `seenSignals` key 用 "did\|text" | P1 | `c11733f` |
+| 6 | `findCbEntry`/`learnCallback`/`nextEntryId` 用当前 UI 账号 | **P1** | `7d790e3` |
+| 7 | `learnTarget` 用当前 UI 账号落库 | **P1** | `cb8bca0` |
+| 8 | 配置装载日志是 logd，真机不可验证 | P2 | `918354f` |
+
+**第 6/7 项是真机验证过程本身发现的**，不在任何审计报告里：
+顺着「按钮学习链路」排查时发现 `findCbEntry` 内部用 `targetsNow()`
+（当前 UI 账号），而调用点在 `onSendRequest` hook 里（已算出 `hookAccount`）。
+后果：账号 A 的 bot 推按钮消息、用户停在 B 时 → 把 A 的 bot 学成 **B 的新目标**。
+
+## 第二轮架构收敛
+
+| 项 | 结果 |
+|---|---|
+| `DAILY_CAP` 作用域定论 | **账号级**（注释/计数/判定三方证据一致），补账号级键 + reload 装载 + 设置页写入 |
+| `migrateAccountConfigs` | 5 键 → **32 键**（守卫 `containsKey(accKey) → continue` 保持不变，只补缺失不覆盖） |
+| 进程内集合 key 审计 | 新建 **G13 门禁**（含变量追踪 + 4/4 注入回归），白名单 11 项均注明理由 |
+| 账号隔离可观测性 | 启动装载 + 切号重载都打 `logw`（必落盘），真机上可直接对照 prefs |
+
+## 第二轮门禁状态
+
+```
+G1~G10                    全部通过
+G11-A/B/C/D/E             全部通过（存量 0）
+G11 注入回归              9/9
+G12-1/2                   全部通过
+G12 注入回归              3/3
+G13                       全部通过（白名单 11 项）
+G13 注入回归              4/4
+AccountConfigTest         49 项
+AccountIsolationTest      65 项
+```
+
+## 第二轮真机验证（REAL）
+
+| 项 | 结果 |
+|---|---|
+| 安装（覆盖，数据保留） | ✅ 315,877 B prefs 完整 |
+| 启动 / 注入 / 激活 | ✅ |
+| 崩溃 / ANR | ✅ 0 / 0 |
+| 配置「运行态 = 持久化态」 | ✅ 8 字段逐项一致 |
+| Hook 安装 | ✅ 8/10（2 个 FAIL 有明确原因） |
+| Telegram 13.4.4 ChatActivity 改名 | ✅ 影响已确认：无功能损失 |
+| 两账号 prefs 配置不同 | ✅ window / sound_style 不同 |
+| 窗口外跳过原因精确化 | ✅ 含剩余冷却时间 |
+
+**未验证 12 项**，全部列在 `DEVICE-VALIDATION-REPORT.md` §10。
+
+## 第二轮更新后的 APK
+
+| 项 | 值 |
+|---|---|
+| SHA256 | `3dfa588e0715cd3bbd330e2e87ca5ad0771fab0ff182c3f42a6c456473d76e30` |
+| 大小 | 1,139,640 B |
+| 对应 HEAD | `cb8bca0` |
+| 签名 | `af5524cd…25c8` |
+| 已安装 | ✅ |
