@@ -4183,9 +4183,22 @@ public final class TGAutoSignCore {
      *     · 序号算错 → id 冲突
      * 现场读保证与 accountPrefix() 同源。
      */
+    /** 当前 UI 账号的目标列表（UI 路径用；后台任务请用 targetsNow(account)）。 */
     private List<Map<String, Object>> targetsNow() {
+        return targetsNow(currentAccount());
+    }
+
+    /**
+     * 指定账号的目标列表（2026-12-06 新增）。
+     *
+     * <p>为什么必须加：原来只有无参版本，内部固定读 {@code accountPrefix()}
+     * （= 当前 UI 账号）。而 findCbEntry / findTextEntry / nextEntryId 的
+     * 调用点里有多个是**带账号**的 hook 回调 —— 于是「查目标用 B、判状态用 A」，
+     * 会把 A 的 bot 学成 B 的新目标。
+     */
+    private List<Map<String, Object>> targetsNow(int account) {
         List<Map<String, Object>> l = new ArrayList<Map<String, Object>>();
-        try { loadTargetsInto(accountPrefix(), l); } catch (Throwable ignored) {}
+        try { loadTargetsInto(accountPrefix(account), l); } catch (Throwable ignored) {}
         java.util.Collections.sort(l, new java.util.Comparator<Map<String, Object>>() {
             @Override public int compare(Map<String, Object> a, Map<String, Object> b) {
                 int c = Long.compare(entryDid(a), entryDid(b));
@@ -4430,15 +4443,25 @@ public final class TGAutoSignCore {
     }
 
     private Map<String, Object> findTextEntry(long did, String text) {
-        for (Map<String, Object> m : targetsNow()) {
+        return findTextEntry(did, text, currentAccount());
+    }
+
+    /** 指定账号下按 (did, text) 精确匹配文本目标（2026-12-06）。 */
+    private Map<String, Object> findTextEntry(long did, String text, int account) {
+        for (Map<String, Object> m : targetsNow(account)) {
             if (entryDid(m) == did && KIND_TEXT.equals(entryKind(m)) && entryText(m).equals(String.valueOf(text))) return m;
         }
         return null;
     }
 
     private Map<String, Object> findCbEntry(long did, byte[] data) {
+        return findCbEntry(did, data, currentAccount());
+    }
+
+    /** 指定账号下按 (did, data) 精确匹配回调目标（2026-12-06，后台/hook 必须用这个）。 */
+    private Map<String, Object> findCbEntry(long did, byte[] data, int account) {
         if (data == null) return null;
-        for (Map<String, Object> m : targetsNow()) {
+        for (Map<String, Object> m : targetsNow(account)) {
             if (entryDid(m) == did && KIND_CB.equals(entryKind(m)) && Arrays.equals(entryData(m), data)) return m;
         }
         return null;
@@ -4446,9 +4469,14 @@ public final class TGAutoSignCore {
 
     /** 新条目 id：<did>_<seq>（文本）或 <did>_cb<seq>（回调），与旧键 acc{N}_learned_<did> 永不冲突 */
     private String nextEntryId(long did, String kind) {
+        return nextEntryId(did, kind, currentAccount());
+    }
+
+    /** 指定账号下计算新条目 id（2026-12-06；避免在 B 的目标表里算 A 的序号）。 */
+    private String nextEntryId(long did, String kind, int account) {
         int maxSeq = 0;
         String prefix = did + (KIND_CB.equals(kind) ? "_cb" : "_");
-        for (Map<String, Object> m : targetsNow()) {
+        for (Map<String, Object> m : targetsNow(account)) {
             String id = entryId(m);
             if (id.startsWith(prefix)) {
                 try { maxSeq = Math.max(maxSeq, Integer.parseInt(id.substring(prefix.length()))); } catch (Throwable ignored) {}
@@ -7513,6 +7541,20 @@ public final class TGAutoSignCore {
     /** 学习回调按钮目标（inline button，v1.3.0 新增）。同 bot 相同 data 去重。 */
     // @return true 表示真的写入了目标；false 表示被闸/去重拦下。
     private boolean learnCallback(long dialogId, String display, byte[] data, long hash, int msgId) {
+        return learnCallback(dialogId, display, data, hash, msgId, currentAccount());
+    }
+
+    /**
+     * 指定账号下学习回调按钮（2026-12-06）。
+     *
+     * 为什么必须加：本方法内部用 currentAccount() / accountPrefix() /
+     * findCbEntry(无账号) / nextEntryId(无账号) —— 而唯一的生产调用点在
+     * onSendRequest hook 里，那里已算出 hookAccount。
+     * 结果是：停在账号 B 时收到账号 A 的 bot 回调 → 在 B 的目标表里查不到
+     * → 学成 B 的新目标（污染 B），且落库到 B 的分区。
+     */
+    private boolean learnCallback(long dialogId, String display, byte[] data, long hash, int msgId,
+                                  final int account) {
 
         syncAccount();
 
@@ -7535,19 +7577,19 @@ public final class TGAutoSignCore {
             String _dataStr = "";
             try { _dataStr = new String(data, "UTF-8"); } catch (Throwable ignored) {}
             if (buttonLearnNeedsConfirm(dialogId, _disp, _dataStr, panelContext(dialogId))) {
-                if (pendingConfirmAdd(currentAccount(), dialogId, _disp)) {
+                if (pendingConfirmAdd(account, dialogId, _disp)) {
                     jlog("【按钮学习·待确认】uid=" + dialogId + " -> " + _disp + "（未确认，暂不加入）");
                 }
                 return false;
             }
         }
-        if (findCbEntry(dialogId, data) != null) {
+        if (findCbEntry(dialogId, data, account) != null) {
             logd("目标 " + dialogId + " 已加过相同回调按钮，跳过");
             return false;
         }
         String label = display != null && display.trim().length() > 0 ? String.valueOf(display).trim() : Lang.tr("回调按钮");
         Map<String, Object> m = new HashMap<>();
-        m.put("id", nextEntryId(dialogId, KIND_CB));
+        m.put("id", nextEntryId(dialogId, KIND_CB, account));
         m.put("did", dialogId);
         m.put("text", label);
         m.put("kind", KIND_CB);
@@ -7559,7 +7601,7 @@ public final class TGAutoSignCore {
         m.put("data", data);
         m.put("hash", hash);
         m.put("msgId", msgId);
-        String prefix = accountPrefix();
+        String prefix = accountPrefix(account);
         persistEntry(prefix, m);
         addTargetEntry(m);
         try { prefs.edit().remove(kTimerPlan(prefix, todayStr())).apply(); } catch (Throwable _e4) { noteSwallowed("learnCallback", _e4); }
@@ -25043,7 +25085,10 @@ public final class TGAutoSignCore {
                             byte[] d = (byte[]) data;
                             // 只有"模块自己发起"的回调（该目标正在发送中）才乐观标记；
                             // 用户手动点按钮不该被当成签到成功（发送 ≠ 成功）
-                            Map<String, Object> cbEntry = findCbEntry(u, d);
+                            // 2026-12-06 修：必须按 hookAccount 查目标。
+                            //   原来 findCbEntry 内部读当前 UI 账号 ——
+                            //   停在 B 时 A 的 bot 回调查不到 → 被学成 B 的新目标（污染）。
+                            Map<String, Object> cbEntry = findCbEntry(u, d, hookAccount);
                             if (cbEntry != null && isPendingFresh(accountPrefix(hookAccount), entryId(cbEntry))) {
                                 // 只标"请求已发出"（opt_），**不写 kLast**。
                                 // 这里只是"请求即将发出去"，服务器尚未响应；
@@ -25062,7 +25107,7 @@ public final class TGAutoSignCore {
                             // 因此网络层这条兜底就是官方版唯一的回调学习入口。
                             // 判断与 UI 层保持一致：只尊重「排除的 bot」与「排除规则」，
                             // 这两者都是用户自己定的；不再对按钮性质做任何猜测（2026-09-28）。
-                            if (findCbEntry(u, d) == null && d.length > 0) {
+                            if (findCbEntry(u, d, hookAccount) == null && d.length > 0) {
                                 // 优先用面板快照里的**真实按钮文案**（用户可见）；
                                 // 取不到才回退到 data 解码串。判据以文案为准，
                                 // 避免「文案是签到、data 像随机串」的真按钮被误挡。
@@ -25091,7 +25136,9 @@ public final class TGAutoSignCore {
                                         // 注意：TL_messages_getBotCallbackAnswer 本身没有 hash 字段（官方版会抛 NoSuchFieldException），
                                         // 用容错读取，取不到就传 0。
                                         Object h = getFieldValSafe(req, "hash");
-                                        boolean _learned = learnCallback(u, disp, d, h instanceof Number ? ((Number) h).longValue() : 0L, mid0);
+                                        boolean _learned = learnCallback(u, disp, d,
+                                                h instanceof Number ? ((Number) h).longValue() : 0L,
+                                                mid0, hookAccount);
                                         // 2026-10-05：只有真的写入了才说「已学习」，否则明确写「已转待确认」。
                                         // 旧版无论结果都打同一句，排障时严重误导（看着像学进去了，其实被闸拦了）。
                                         if (_learned) {
@@ -25109,7 +25156,8 @@ public final class TGAutoSignCore {
                                     if (pooled) jlog("【网络层·待确认】uid=" + u + " -> [" + disp + "]（" + deny + "）");
                                 }
                             } else {
-                                logd("[回调] uid=" + u + " 跳过学习: alreadyBound=" + (findCbEntry(u, d) != null) + " dataLen=" + d.length);
+                                logd("[回调] uid=" + u + " 跳过学习: alreadyBound="
+                                        + (findCbEntry(u, d, hookAccount) != null) + " dataLen=" + d.length);
                             }
                         } else {
                             jlog("[回调按钮] uid=" + uid + "（无 data，可能是链接/游戏按钮，不学习）");
