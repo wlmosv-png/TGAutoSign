@@ -4216,10 +4216,9 @@ public final class TGAutoSignCore {
 
     // ── 模块自身回调请求指纹（2026-09-28 修「目标自己冒出来」）──
 
-    private static String selfCbKey(long did, byte[] data) {
-        if (data == null || data.length == 0) return null;
-        return did + "|" + Base64.getEncoder().encodeToString(data);
-    }
+    // 2026-12-06：删除无账号维度的 selfCbKey(long, byte[]) ——
+    //   它在 2026-10-16 加账号维度之后就成了死代码，但两个调用点（mark/consume）
+    //   一直没切过去，导致「账号维度」这个修复实际从未生效。
 
     /** 发请求前登记：告诉网络层 hook「这条是我发的」，别把它学成新目标。 */
     /** 含账号维度的 key（2026-10-16）：按钮按 (账号,did,data前缀) 匹配。
@@ -4237,7 +4236,12 @@ public final class TGAutoSignCore {
 
     private void markSelfCbRequest(String prefix, long did, byte[] data) {
         try {
-            String k = selfCbKey(did, data);
+            // 2026-12-06 修：改用**带 prefix** 的 key。
+            //   旧实现这里用 selfCbKey(did, data)（无账号），而带 prefix 的版本
+            //   （注释写明「含账号维度的 key（2026-10-16）」）从未被调用 —— 死代码。
+            //   后果：A 点的按钮登记项会被 B 的 consume 消费掉
+            //   → B 的同类按钮被误判成「模块自己发的」→ 不学习 → 加不进 B 的目标。
+            String k = selfCbKey(prefix, did, data);
             if (k == null) return;
             long now = System.currentTimeMillis();
             // 顺手清理过期项，避免无限增长
@@ -4253,7 +4257,8 @@ public final class TGAutoSignCore {
     /** 该回调请求是否是模块自己发出的（是则**不学习**）。命中即消费掉，避免重复占用。 */
     private boolean consumeSelfCbRequest(String prefix, long did, byte[] data) {
         try {
-            String k = selfCbKey(did, data);
+            // 2026-12-06 修：与 mark 同步改为带 prefix 版（见 markSelfCbRequest 注释）。
+            String k = selfCbKey(prefix, did, data);
             if (k == null) return false;
             Long ts = selfCbPending.get(k);
             if (ts == null) return false;
@@ -8271,10 +8276,19 @@ public final class TGAutoSignCore {
         // 一秒刷出 6 万条日志）。宁可这次不签，也不能让日志与配额被烧穿。
         try {
             long now = System.currentTimeMillis();
-            Long last = signEnterAt.get(id);
-            int n = (last != null && now - last < 3000L) ? (signEnterCount.get(id) == null ? 1 : signEnterCount.get(id)) + 1 : 1;
-            signEnterAt.put(id, now);
-            signEnterCount.put(id, n);
+            // 2026-12-06 修：key 必须带账号前缀。
+            //   事故：id 形如 "<did>_1"，**不同账号可以有相同 id**
+            //   （同一个 bot 在两个账号都加过目标 → did 相同 → id 相同）。
+            //   旧实现用裸 id 做 key：
+            //     · A 在 3 秒内进 5 次 → B 的同一目标被**误熔断**（签不上，且日志误导）
+            //     · A、B 交替各 2~3 次 → 计数被分摊 → **真环没被拦住**
+            //   改为主键 prefix+id，与项目里所有其它状态键同一口径。
+            final String _rlKey = _pfx + id;
+            Long last = signEnterAt.get(_rlKey);
+            int n = (last != null && now - last < 3000L)
+                    ? (signEnterCount.get(_rlKey) == null ? 1 : signEnterCount.get(_rlKey)) + 1 : 1;
+            signEnterAt.put(_rlKey, now);
+            signEnterCount.put(_rlKey, n);
             if (n > 5) {
                 loge("[" + id + "] 检测到 sendSign 调用环（3 秒内第 " + n + " 次），已熔断本次调用");
                 return SignLogic.SKIP_IN_FLIGHT;
