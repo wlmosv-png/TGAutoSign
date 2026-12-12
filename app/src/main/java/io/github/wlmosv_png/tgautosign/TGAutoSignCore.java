@@ -2341,6 +2341,7 @@ public final class TGAutoSignCore {
         try { migrateAccountConfigs(); } catch (Throwable ignored) {}   // 全局默认 → 各账号（老用户不丢设置）
         try { sweepOrphanEntryKeys(); } catch (Throwable ignored) {}    // 清掉历史遗留的孤儿状态键
         try { sweepStalePendingConfirm(); } catch (Throwable ignored) {} // 清掉跨天残留的「待确认」
+        try { sweepLegacyKeys(); } catch (Throwable ignored) {}             // 清掉被舍弃的旧版本遗留键
         try { lastPendingSweepDay = todayStr(); } catch (Throwable ignored) {}   // 启动已跑过，记账避免心跳空跑
         registerNetworkReceiver();
         registerActivityListener();
@@ -17795,6 +17796,47 @@ public final class TGAutoSignCore {
      * 新的一天会重新发。留着只会让状态永远停在「待确认」。
      * @return 清掉的条数
      */
+    /**
+     * 清理**被舍弃的旧版本遗留键**（2026-12-13 审计 P09）。
+     *
+     * 背景：恢复基线时舍弃了 44 个非兼容性提交，旧构建留下过三族键
+     *   · `attj|…`       —— 旧的尝试记录（含随机 token）
+     *   · `attseq_*`     —— 旧的尝试序号 / 序号日戳
+     *   · `checkin_*`    —— 旧的签到迁移与日志族
+     * 真机快照实测：三族合计约 1462 个键，**占全部 2995 个键的一半**。
+     *
+     * 为什么敢删：已逐族在**当前基线源码**里检索确认「既不读也不写」
+     * （attj / attseq / checkin_state / checkin_cycle 在 app/src/main/java
+     * 下零命中）。它们不参与任何判定、状态或界面逻辑，纯体积与可读性负担。
+     *
+     * 保守边界：**不动**已注销账号的分区（如 acc1_）—— 那里面是用户自己的
+     * 账号级配置，若日后回登同一槽位应当恢复，属设计取舍而非残留。
+     */
+    private int sweepLegacyKeys() {
+        int n = 0;
+        try {
+            java.util.Map<String, ?> snap = prefs.getAll();
+            SharedPreferences.Editor e = prefs.edit();
+            for (String k : new ArrayList<String>(snap.keySet())) {
+                if (isLegacyKey(k)) { e.remove(k); n++; }
+            }
+            if (n > 0) e.apply();
+        } catch (Throwable t) { noteSwallowed("sweepLegacyKeys", t); }
+        if (n > 0) jlog("清理旧版本遗留键 " + n + " 个（基线已不再读写，仅占体积）");
+        return n;
+    }
+
+    /** 是否为被舍弃的旧版本遗留键（判据见 sweepLegacyKeys 注释）。 */
+    private static boolean isLegacyKey(String k) {
+        if (k == null) return false;
+        if (k.contains("attj|")) return true;              // 旧尝试记录
+        if (k.contains("attseq_")) return true;            // 旧尝试序号 / 日戳
+        if (k.startsWith("checkin_")) return true;         // 旧签到迁移与日志族
+        if (k.contains("_checkin_state_")) return true;
+        if (k.contains("_checkin_cycle_")) return true;
+        return false;
+    }
+
     private int sweepStalePendingConfirm() {
         int n = 0;
         try {

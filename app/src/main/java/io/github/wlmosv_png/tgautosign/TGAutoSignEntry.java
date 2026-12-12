@@ -896,6 +896,12 @@ public final class TGAutoSignEntry extends XposedModule {
             hook(onResume)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
+                        // 2026-12-13 修复（审计 P05）：本钩子此前只调 hookInstall，
+                        // 从未调 hookFired，钩子表里 UI_launch 恒为
+                        // 「fired=0 / HOOK_SILENT」——**无法用钩子表证明「打开 TG」
+                        // 触发真的在跑**（业务日志能佐证，但诊断面是缺口）。
+                        // hookFired 只是 AtomicLong 自增，放拦截首行，无副作用。
+                        try { Diag.hookFired("UI_launch"); } catch (Throwable ignored) {}
                         try {
                             Object thiz = chain.getThisObject();
                             if (thiz instanceof Activity) {
