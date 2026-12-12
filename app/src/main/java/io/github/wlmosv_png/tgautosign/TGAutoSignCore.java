@@ -3520,7 +3520,7 @@ public final class TGAutoSignCore {
                 }
                 final java.io.File dir = logDir();
                 final String day = dayStr();
-                LOG_IO.execute(new Runnable() { @Override public void run() { appendDisk(dir, day, batch); } });
+                LOG_IO.execute(new Runnable() { @Override public void run() { LogRotation.appendDisk(dir, day, batch); } });
             } catch (Throwable ignored) {}
         }
 
@@ -3563,7 +3563,7 @@ public final class TGAutoSignCore {
                         diskFlushAt = now;
                         final java.io.File dir = logDir();
                         final String day = dayStr();
-                        LOG_IO.execute(new Runnable() { @Override public void run() { appendDisk(dir, day, batch); } });
+                        LOG_IO.execute(new Runnable() { @Override public void run() { LogRotation.appendDisk(dir, day, batch); } });
                     }
                 }
             } catch (Throwable ignored) {}
@@ -3641,58 +3641,6 @@ public final class TGAutoSignCore {
                 if (d != null && !d.exists()) d.mkdirs();
                 return d;
             } catch (Throwable t) { return null; }
-        }
-
-        /**
-         * 按天落盘：run-YYYYMMDD.log；单文件超 512KB 后加 -1/-2 后缀；最多保留 7 天。
-         * 跨天排查直接开对应日期文件，不再是一锅粥。
-         */
-        private static void appendDisk(java.io.File dir, String day, List<String> batch) {
-            try {
-                if (dir == null || batch == null || batch.isEmpty()) return;
-                java.io.File cur = new java.io.File(dir, "run-" + day + ".log");
-                if (cur.length() > 512L * 1024L) {
-                    for (int i = 3; i >= 1; i--) {
-                        java.io.File old = new java.io.File(dir, "run-" + day + "-" + i + ".log");
-                        if (!old.exists()) continue;
-                        if (i == 3) old.delete();
-                        else old.renameTo(new java.io.File(dir, "run-" + day + "-" + (i + 1) + ".log"));
-                    }
-                    cur.renameTo(new java.io.File(dir, "run-" + day + "-1.log"));
-                }
-                StringBuilder sb = new StringBuilder();
-                for (String s : batch) sb.append(s).append('\n');
-                java.io.FileOutputStream os = new java.io.FileOutputStream(cur, true);
-                os.write(sb.toString().getBytes("UTF-8"));
-                os.close();
-                Diag.noteWriteOk();
-                pruneLogs(dir);
-            } catch (Throwable t) {
-                // 2026-11-08 F6：磁盘写失败必须可观察，不能静默假装成功
-                Diag.noteWriteFailure();
-            }
-        }
-
-        /** 只保留最近 7 天的日志文件。 */
-        private static void pruneLogs(java.io.File dir) {
-            try {
-                java.io.File[] fs = dir.listFiles();
-                if (fs == null || fs.length <= 7) return;
-                java.util.List<java.io.File> logs = new java.util.ArrayList<java.io.File>();
-                for (java.io.File f : fs) {
-                    String n = f.getName();
-                    if (f.isFile() && isLogFileName(n)) logs.add(f);
-                }
-                if (logs.size() <= 7) return;
-                java.util.Collections.sort(logs, new java.util.Comparator<java.io.File>() {
-                    @Override public int compare(java.io.File a, java.io.File b) {
-                        return a.getName().compareTo(b.getName());
-                    }
-                });
-                for (int i = 0; i + 7 < logs.size(); i++) {
-                    try { logs.get(i).delete(); } catch (Throwable ignored) {}
-                }
-            } catch (Throwable ignored) {}
         }
 
         /** 内存与落盘历史合并（按整行文本去重），供日志页与导出使用 */

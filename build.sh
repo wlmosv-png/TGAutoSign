@@ -129,6 +129,33 @@ if [ "${TGAS_SKIP_JUDGESET:-0}" != 1 ]; then
   fi
 fi
 
+# ── 日志落盘 / 轮转 / 保留 单测（2026-12-12 运行日志审计修复 P02/P03）──
+# 背景：真机 2026-12-12 当天日志被切成 4 个分片，00:00–01:30 整段消失
+#   （恰好丢掉「跨日之后」最需要审计的窗口）。根因两条：
+#   ① 每日只保留 3 个分片，第 4 次轮转删掉当日最早分片；
+#   ② pruneLogs 按文件名排序，'-'(45) < '.'(46) 使 -1 排在主文件之前，删错对象。
+# 修复后逻辑抽到纯 JVM 的 LogRotation，本测试直接跑生产代码，并用复刻的
+# 「修复前算法」做对照，证明缺陷与修复都成立。
+# 跳过：TGAS_SKIP_LOGROT=1
+if [ "${TGAS_SKIP_LOGROT:-0}" != 1 ]; then
+  echo "== 日志落盘/轮转/保留测试组 =="
+  _lcls="${TMPDIR:-/tmp}/tgas-lcls-$$"
+  rm -rf "$_lcls"; mkdir -p "$_lcls"
+  _lsrc="$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign"
+  if javac -nowarn -encoding UTF-8 -d "$_lcls" \
+        "$_lsrc/LogRotation.java" "$_lsrc/Diag.java" \
+        "$TGAS_SRC/tools/tests/LogRotationTest.java" 2>&1; then
+    if ! java -cp "$_lcls" io.github.wlmosv_png.tgautosign.LogRotationTest; then
+      rm -rf "$_lcls"
+      echo "FATAL: 日志落盘/轮转/保留测试组失败（临时跳过：TGAS_SKIP_LOGROT=1）" >&2; exit 1
+    fi
+    rm -rf "$_lcls"
+  else
+    rm -rf "$_lcls"
+    echo "FATAL: 日志落盘/轮转/保留测试组编译失败（临时跳过：TGAS_SKIP_LOGROT=1）" >&2; exit 1
+  fi
+fi
+
 # ── 跨天状态泄漏 / 判定词顺序 单测（2026-11-12 P0，事故驱动）──
 # 事故：① 回复尾部带「📝 使用说明」→ 整条判「回复判不出」
 #        （真机 7999853294 / 8353929739，prefs 里 last_unk_ 有原始回复）；
