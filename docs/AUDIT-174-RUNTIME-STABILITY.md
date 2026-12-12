@@ -446,3 +446,87 @@ P02 与 P03 同属「日志落盘与保留策略」这一根因，且位于同�
 | **C1 漏判修复（本轮）** | **`ac83b29`** |
 | 回滚到 C1 修复前 | `git reset --hard 23242c0` |
 | 回滚到审计前基线 | `git reset --hard ed51442` |
+
+---
+
+## 16. 第三轮：装机验证 + 剩余问题修复（2026-12-13）
+
+### 16.1 出包与装机
+
+- 构建链：`build.sh`（javac --release 17 → D8 min-api 26）→ staging（以
+  `TGAutoSign-v1.7.4-174-release.apk` 为 donor，替换 `classes.dex` 与
+  `META-INF/xposed/` 三份清单，剥旧签名）→ `pack_repack.py`（resources.arsc /
+  classes.dex / AndroidManifest.xml 全部 STORED + 4 字节对齐）→ apksigner 签名。
+- 签名：`cbdebug.jks` / alias `cbdebug`，证书 SHA-256
+  `fb89cef03aead891211796f95c335d3d500f6f19d3a5e89afb9d5a2d1cd84103`，
+  **与现装 1.7.4 完全一致**，属可覆盖更新。
+- 装机：`pm install -r` → **Success**，`lastUpdateTime=2026-12-13 02:32:06`，
+  版本仍为 `1.7.4 (174)`。
+- 重启 Telegram 后模块于 **02:34:14** 加载：
+  `宿主适配: 已适配（运行时自愈 9/9）`，`账号: 账号1(acc0_) 目标: 37 · 槽位:[0, 3]`，
+  A1 / A / A2 / A3 / C / B_send / UI_launch 全部安装 OK 且已触发
+  （`[probe] first-call hook=A1` 于 02:34:16），UI_chat 仍为预期的 R8 改名 FAIL。
+- **出包门禁的既有问题（非本轮引入）**：`HostCandidatesTest` 在**基线 `ed51442`
+  上同样失败**（`候选准入：org.telegram.messenger.MessagesController（18 字符超上限，
+  不入候选池）`，29 通过 / 1 失败）。已用基线 worktree 对照确认是既有问题，
+  本轮出包按脚本自述用 `TGAS_SKIP_HOSTLOCATETEST=1` 跳过，并如实记录于此。
+
+### 16.2 真机验证结果（02:34:14 之后）
+
+| 项 | 验证方式 | 结果 |
+|---|---|---|
+| **C1 漏判** | dex 内含 `isHistoryStatClause`；生产入口复现 SIGNED | **代码已部署 + 单测复现通过**；真机行为复验需出现「签到成功 + 累计统计」型回复，**PARTIAL** |
+| **C2 待确认跨天残留** | 02:34 启动后读 prefs | **PASS** —— 扫描后**无任何 `pendcfm_` 键仍为 true**（此前 `acc3_pendcfm_8814228345_1` 带着 `2026-12-12` 残留到 12-13） |
+| **C4 命令清理空转** | 统计 02:34:14 之后落盘日志 | **PASS** —— `peer 字段` / `peer 实类` / `候选数` 转储 **0 条**（修复前每次清理约 500 字符） |
+| **C5 触发日志矛盾** | 统计 02:34:14 之后的 QUEUE 行 | **PASS** —— 共 1 条，**同秒重复 0 次**（修复前每事件 2~3 条同文） |
+| **P01 假成功** | 生产入口 decideByStage 复现 | **PASS（代码层）** —— 功能说明回复改判 UNKNOWN，四条真结果用例仍 SIGNED |
+| **立即签到** | 代码路径 + 闸语义单测 | **PASS（代码层）** —— 按钮改走 `manual=true`；真机点击复验待用户操作 |
+| **删除确认框 UI** | 代码路径 | **PASS（代码层）** —— 改走全站统一 `showDialog` + `mkBtnDanger`；视觉复验待用户查看 |
+
+### 16.3 本轮修复清单
+
+| 编号 | 问题 | 修复 | 提交 |
+|---|---|---|---|
+| 用户反馈 | 目标列表「立即签到」不发送 | 三处用户显式入口改 `sendSign(..., true)`；自动补签保持 `manual=false` | `adfadb9` |
+| 用户反馈 | 删除确认框 UI 不统一 | `confirmDelete` 改用 `showDialog` + `Theme` + `mkBtnDanger`，全站核心文件已无原生 AlertDialog | `adfadb9` |
+| C2 | 待确认跨天残留 | 心跳按日触发 `sweepStalePendingConfirm`（`lastPendingSweepDay` 记账） | `adfadb9` |
+| C4 | 命令清理详细转储刷屏 | `peerDialogId` 内部 9 处 `diagCmd` → 新增 `diagCmdDbg`（DEBUG，不落盘） | `adfadb9` |
+| C5 | 触发日志同文重复 | `triggerLogOnce` 按 reason 3 秒去重；决策仍每次执行 | `adfadb9` |
+| P04 | 判不出不可观察 | 在途目标收到回复却判不出时升级 WARN 落盘（不改判定） | `adfadb9` |
+| P01 | 功能说明被判成功 | `hasSuccessShape` 增加 `HELP_DESC_WORDS` 语域守卫 | `a341e71` |
+| — | 闸语义回归 | SignLogicTest 补「待确认」自动/手动放行边界断言 | `2e30d7f` |
+
+### 16.4 C3 的结论：**非缺陷，不改**
+
+`8814228345_1` 在 00:22:02 的文本发送记录 `msgId=-`。核查写入时机后确认这是**预期行为**：
+文本目标的 `msg_id_` 不是在添加时落库（`persistEntry` 里只有 `KIND_CB` 分支写它），
+而是在**发送响应返回后**的成功分支写入（`TGAutoSignCore.java:8016`，
+`extractSentMsgId(response)` → `putInt(msg_id_)`），正是为了让 bot 的「引用回复」
+能走 REPLY_TO 关联。`send` 事件在发送**过程中**记录，此刻 id 尚未可知，故显示 `-`；
+其余文本发送显示具体 msgId，是因为当天此前已发送过、键里留着旧值。
+**无功能影响，不做修改**，撤回 C3 的缺陷认定。
+
+### 16.5 尚未闭环
+
+| 项 | 状态 |
+|---|---|
+| C1 / P01 的**真机行为**复验 | **PARTIAL** —— 需真实出现对应型回复（「签到成功 + 累计统计」/「功能说明 + 签到奖励」），无法强制触发 |
+| 立即签到 / 删除确认框的**真机操作**复验 | **BLOCKED** —— 需用户实际点击确认 |
+| P04 的根因定位 | **部分** —— 已让该场景可观察（WARN 落盘）；是否还有其它成因待后续日志印证 |
+| P05 / P06 / P07 / P08 / P09 / P10 | 观察项，本轮未改动 |
+| `HostCandidatesTest` 既有失败 | **未修** —— 基线即存在，与本轮改动无关，需单独立项 |
+
+## 17. 最终 Git 锚点
+
+| 项 | 值 |
+|---|---|
+| 基线（回滚锚点） | `ed51442` |
+| 日志修复（P02/P03） | `9078972` |
+| 审计报告（第一、二轮） | `23242c0` |
+| C1 漏判修复 | `ac83b29` |
+| 立即签到 / UI 统一 / C2 / C4 / C5 / P04 | `adfadb9` |
+| P01 功能说明语域守卫 | `a341e71` |
+| 闸语义回归断言 | `2e30d7f` |
+| 回滚到本轮之前 | `git reset --hard ac83b29` |
+| 回滚到审计前基线 | `git reset --hard ed51442` |
+| 已装机版本 | 1.7.4 (174)，`lastUpdateTime=2026-12-13 02:32:06`，模块 02:34:14 加载 |
