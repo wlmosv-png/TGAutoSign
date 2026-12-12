@@ -2341,6 +2341,7 @@ public final class TGAutoSignCore {
         try { migrateAccountConfigs(); } catch (Throwable ignored) {}   // 全局默认 → 各账号（老用户不丢设置）
         try { sweepOrphanEntryKeys(); } catch (Throwable ignored) {}    // 清掉历史遗留的孤儿状态键
         try { sweepStalePendingConfirm(); } catch (Throwable ignored) {} // 清掉跨天残留的「待确认」
+        try { lastPendingSweepDay = todayStr(); } catch (Throwable ignored) {}   // 启动已跑过，记账避免心跳空跑
         registerNetworkReceiver();
         registerActivityListener();
         mainHandler.postDelayed(() -> {
@@ -5556,7 +5557,7 @@ public final class TGAutoSignCore {
                         loadTargets();
                         logs("[群签到] 已添加 " + did + " 指令=" + cmd + (ttl.isEmpty() ? "" : " 备注=" + ttl));
                         toast("已添加群签到目标");
-                        toastAfterSign(sendSign(m, currentAccount()), m, true);
+                        toastAfterSign(sendSign(m, currentAccount(), true), m, true);
                     } catch (Throwable t) { toast(Lang.tf("添加失败: {0}", t)); }
                 }
             });
@@ -6135,7 +6136,7 @@ public final class TGAutoSignCore {
         Button sBtn = menuItem(act, b, "bolt",
                 alreadySigned ? "今日已签 · 重新签" : "立即签到",
                 alreadySigned ? "今天已判定成功；再点是重新发送一次" : null, 1);
-        sBtn.setOnClickListener(new View.OnClickListener(){ public void onClick(View v){ toastAfterSign(sendSign(m, currentAccount()), m); } });
+        sBtn.setOnClickListener(new View.OnClickListener(){ public void onClick(View v){ toastAfterSign(sendSign(m, currentAccount(), true), m); } });
 
         // ── 组 2：设置 ─────────────────────────────────────────────
         menuGroup(b, act, "设置", Theme.termCyan(act));
@@ -12667,23 +12668,45 @@ public final class TGAutoSignCore {
         showDialog(act, "自诊断", sv, "关闭");
     }
 
+    /**
+     * 删除目标确认框。
+     *
+     * 2026-12-13 统一 UI（用户反馈：目标列表里「删除」的确认框难看，与全站风格不一致）。
+     *   改前这里直接 new AlertDialog.Builder(...) —— **系统原生对话框**，
+     *   无圆角卡片、无等宽字、无主题色，深色模式下尤其刺眼，
+     *   是全站唯一一处完全没走统一入口的确认框（同类「清空运行日志」等早已自绘）。
+     *   现在改走全站统一的 showDialog + Theme + mkBtnDanger：
+     *   正文用主题色卡片，删除按钮用既有的「危险」样式（品红实底），
+     *   取消走 showDialog 的负按钮，与其它确认框同构。
+     *   行为不变：仍只删当前账号的这一条目标，删完刷新列表。
+     */
     private void confirmDelete(final Activity act, final Map<String, Object> m) {
         try {
-            new android.app.AlertDialog.Builder(act)
-                .setTitle(Lang.tr("删除目标"))
-                .setMessage(targetTitle(entryDid(m)) + "  " + entryText(m) + Lang.tf("\n确定删除？（只影响当前账号：{0}）", accountLabel(currentAccount())))
-                .setPositiveButton(Lang.tr("删除"), new android.content.DialogInterface.OnClickListener() {
-                    public void onClick(android.content.DialogInterface d, int w) {
-                        String id = entryId(m);
-                        removeEntryKeys(accountPrefix(), id);
-                        invalidateTargetCache();
-                        for (int j = targets.size() - 1; j >= 0; j--) if (entryId(targets.get(j)).equals(id)) targets.remove(j);
-                        toast("已删除");
-                        showList(act);
-                    }
-                })
-                .setNegativeButton(Lang.tr("取消"), null)
-                .show();
+            LinearLayout box = new LinearLayout(act);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(16), dp(8), dp(16), dp(8));
+            TextView t = new TextView(act);
+            t.setTextSize(Theme.TS_BODY);
+            t.setTextColor(Theme.termTxt(act));
+            t.setTypeface(Theme.text());
+            t.setText(targetTitle(entryDid(m)) + "  " + entryText(m)
+                    + Lang.tf("\n确定删除？（只影响当前账号：{0}）", accountLabel(currentAccount())));
+            box.addView(t);
+            Button del = mkBtnDanger(act);
+            del.setText(Lang.tr("删除"));
+            del.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    String id = entryId(m);
+                    removeEntryKeys(accountPrefix(), id);
+                    invalidateTargetCache();
+                    for (int j = targets.size() - 1; j >= 0; j--)
+                        if (entryId(targets.get(j)).equals(id)) targets.remove(j);
+                    toast("已删除");
+                    showList(act);
+                }
+            });
+            box.addView(del);
+            showDialog(act, "删除目标", box, "取消");
         } catch (Throwable t) { toast(Lang.tf("确认框失败: {0}", t)); }
     }
 
@@ -18655,6 +18678,28 @@ public final class TGAutoSignCore {
     // 同时给下一个未到点目标排精确闹钟。进程活着就一直跑，前台后台无差别。
     private boolean tickLoopOn = false;
 
+    /**
+     * 上一次执行「跨天残留待确认清扫」的日期（yyyy-MM-dd）。
+     *
+     * 2026-12-13 修复（审计 C2）：清扫此前**只在进程启动时跑一次**。
+     * 进程跨日不重启时（实测 2026-12-12 22:xx → 12-13 00:xx 全程同一个 pid），
+     * 昨天标的「待确认」会原样留到第二天，而 pendingUnconfirmed 闸会把它整天
+     * 挡在自动签到之外 —— 用户只能手动点「重试」。这里用心跳按日触发，见
+     * scheduleTickLoop。
+     */
+    private String lastPendingSweepDay = "";
+
+    /**
+     * 触发决策日志去重的时间戳（2026-12-13 审计 C5）。
+     *
+     * 同一批 update 会被 A / A1 / A2 / A3 多路 hook 各处理一次，
+     * 实测同一毫秒打出 2~3 条**完全相同**的
+     * 「[触发] src=TG活动 … decision=QUEUE 排队至 12:00（本次不发送）」，
+     * 而模块此刻正在发送 —— 日志与实际行为直接矛盾，排查时极易被带偏。
+     */
+    private final java.util.concurrent.ConcurrentHashMap<String, Long> lastTriggerLogAt =
+            new java.util.concurrent.ConcurrentHashMap<String, Long>();
+
     private volatile long _diagSummaryAt = 0L;
 
     /** F0：周期输出 Hook 生命周期表 + update 直方图 + 丢弃计数 + 限频抑制量。 */
@@ -18675,6 +18720,17 @@ public final class TGAutoSignCore {
                 try {
                     syncNow();   // 跨客户端同步：先并别家的状态，再把本机写出去
                 } catch (Throwable _e23) { noteSwallowed("scheduleTickLoop", _e23); }
+                // 2026-12-13（审计 C2）：跨天清扫不再只依赖进程启动。
+                // 心跳每 60 秒一轮，日期一变就跑一次幂等清扫，
+                // 把「昨天标的待确认」清掉，避免它把目标整天挡在自动签到之外。
+                // 成本是一次 prefs 快照，只在日期变化时发生。
+                try {
+                    String _swDay = todayStr();
+                    if (!_swDay.equals(lastPendingSweepDay)) {
+                        lastPendingSweepDay = _swDay;
+                        sweepStalePendingConfirm();
+                    }
+                } catch (Throwable _eSw) { noteSwallowed("tick-pending-sweep", _eSw); }
                 // 2026-11-08 F0：每 60 秒输出一次 Hook 生命周期表与计数汇总
                 diagTick();
                 try {
@@ -19268,6 +19324,22 @@ public final class TGAutoSignCore {
      * **只负责"时段上该不该动"**；账号启用、绑定、网络、退避、发送上限、在途、
      * 待确认等保护仍在 skipScheduling / decideSign 里，自动与手动共用同一实现。
      */
+    /**
+     * 触发决策日志去重：同一 reason 在窗口内只记一条。
+     *
+     * @return true 表示应当记这条日志
+     */
+    private boolean triggerLogOnce(String key, long windowMs) {
+        try {
+            long now = System.currentTimeMillis();
+            Long last = lastTriggerLogAt.get(key);
+            if (last != null && now - last.longValue() < windowMs) return false;
+            lastTriggerLogAt.put(key, Long.valueOf(now));
+            if (lastTriggerLogAt.size() > 32) lastTriggerLogAt.clear();   // 只留少量 reason
+            return true;
+        } catch (Throwable ignored) { return true; }
+    }
+
     private void requestAutoSign(int acc, String reason, int decision, SignLogic.TriggerCtx ctx) {
         try {
             // 排队时刻已过期 → 清掉（跨天后不补昨天）；未过期则本次不重复记录
@@ -19297,9 +19369,13 @@ public final class TGAutoSignCore {
                     int nextMin = SignLogic.nextAllowedMin(ctx);
                     long until = nextAllowedAtMs(nextMin);
                     markNextAllowed(acc, until);
-                    logw("[触发] src=" + reason + " acc=" + acc + " zone=" + zone
-                         + " decision=QUEUE 排队至 " + (nextMin >= 0 ? hhmm(nextMin) : "下个窗口")
-                         + "（本次不发送）");
+                    // 决策本身必须每次都执行（幂等）；只有日志按 reason 去重 ——
+                    // 否则同一毫秒的多路 hook 会打出 2~3 条同文 WARN（审计 C5）。
+                    if (triggerLogOnce("queue:" + reason, 3000L)) {
+                        logw("[触发] src=" + reason + " acc=" + acc + " zone=" + zone
+                             + " decision=QUEUE 排队至 " + (nextMin >= 0 ? hhmm(nextMin) : "下个窗口")
+                             + "（本次不发送）");
+                    }
                     return;
                 }
 
@@ -20059,7 +20135,7 @@ public final class TGAutoSignCore {
                                 logw("[手动添加] 未写入目标 did=" + did + " text=" + t);
                                 return;
                             }
-                            toastAfterSign(sendSign(m, currentAccount()), m, true);
+                            toastAfterSign(sendSign(m, currentAccount(), true), m, true);
                         } catch (Throwable e2) {
                             toast(Lang.tf("添加失败: {0}", e2));
                         }
@@ -21205,6 +21281,21 @@ public final class TGAutoSignCore {
     }
 
     /**
+     * 命令路径的**详细**诊断（DEBUG 级）。
+     *
+     * 2026-12-13 修复（审计 C4）：peer → dialogId 的解析过程（实类名、逐个重载尝试、
+     * 候选数、peer 全字段转储）以前走 WARN，**每次清理都落盘**。实测 7 分钟内
+     * 14 次清理、每次约 500 字符的字段转储，而 getSendingMessageId 恒为 0
+     * （本就无事可清）——纯噪音，还把真正的结论行淹掉。
+     * 这些详细过程只在解析**失败**时才有排查价值，而失败时 purgePendingCommand
+     * 的「dialogId=0（peerDialogId 失败）」已经是 WARN。所以这里降到 DEBUG：
+     * 界面日志页 / logcat 仍可见，run-*.log 不再被刷屏；结论行维持 WARN。
+     */
+    private void diagCmdDbg(String msg) {
+        try { logd("[命令清理] " + msg); } catch (Throwable ignored) {}
+    }
+
+    /**
      * peer → dialogId。
      *
      * 2026-10-09 修：收藏夹的 peer 是 `TLRPC$TL_inputPeerSelf` ——
@@ -21220,7 +21311,7 @@ public final class TGAutoSignCore {
             if (cn.endsWith("TL_inputPeerSelf") || cn.endsWith("TL_peerSelf")
                     || cn.endsWith("$TL_inputPeerSelf") || cn.endsWith("$TL_peerSelf")) {
                 long self = accountSelfId(acc);
-                diagCmd("peer 是自己（" + cn + "）→ selfId=" + self);
+                diagCmdDbg("peer 是自己（" + cn + "）→ selfId=" + self);
                 return self;
             }
         } catch (Throwable ignored) {}
@@ -21228,8 +21319,8 @@ public final class TGAutoSignCore {
             // 同上：必须走宿主 ClassLoader
             Class<?> cls;
             try { cls = classEx("org.telegram.messenger.DialogObject"); }
-            catch (Throwable t) { diagCmd("DialogObject 类加载失败: " + t); return 0L; }
-            diagCmd("peer 实类=" + peer.getClass().getName());
+            catch (Throwable t) { diagCmdDbg("DialogObject 类加载失败: " + t); return 0L; }
+            diagCmdDbg("peer 实类=" + peer.getClass().getName());
             // 2026-11-08：混淆宿主上方法名（getPeerDialogId → i5.o / i5.n）已改写，
             //   先走符号层按「static + 单参 + 返回 long」结构定位两个重载。
             java.util.List<java.lang.reflect.Method> pdCands = new java.util.ArrayList<java.lang.reflect.Method>();
@@ -21251,10 +21342,10 @@ public final class TGAutoSignCore {
                     mm.setAccessible(true);
                     Object r = mm.invoke(null, peer);
                     long v = (r instanceof Number) ? ((Number) r).longValue() : 0L;
-                    diagCmd("试 " + mm.getParameterTypes()[0].getSimpleName() + " → " + v);
+                    diagCmdDbg("试 " + mm.getParameterTypes()[0].getSimpleName() + " → " + v);
                     if (v != 0L) return v;
                 } catch (Throwable t) {
-                    diagCmd("试 " + mm.getParameterTypes()[0].getSimpleName() + " 抛异常: " + t);
+                    diagCmdDbg("试 " + mm.getParameterTypes()[0].getSimpleName() + " 抛异常: " + t);
                 }
             }
             for (java.lang.reflect.Method mm : cls.getDeclaredMethods()) {
@@ -21266,13 +21357,13 @@ public final class TGAutoSignCore {
                     mm.setAccessible(true);
                     Object r = mm.invoke(null, peer);
                     long v = (r instanceof Number) ? ((Number) r).longValue() : 0L;
-                    diagCmd("试 " + mm.getParameterTypes()[0].getSimpleName() + " → " + v);
+                    diagCmdDbg("试 " + mm.getParameterTypes()[0].getSimpleName() + " → " + v);
                     if (v != 0L) return v;
                 } catch (Throwable t) {
-                    diagCmd("试 " + mm.getParameterTypes()[0].getSimpleName() + " 抛异常: " + t);
+                    diagCmdDbg("试 " + mm.getParameterTypes()[0].getSimpleName() + " 抛异常: " + t);
                 }
             }
-            diagCmd("DialogObject.getPeerDialogId 候选数=" + tried);
+            diagCmdDbg("DialogObject.getPeerDialogId 候选数=" + tried);
             // 兜底：把 peer 的字段全打出来，看真实字段名
             try {
                 StringBuilder sb = new StringBuilder();
@@ -21280,7 +21371,7 @@ public final class TGAutoSignCore {
                     try { sb.append(f.getName()).append("=").append(f.get(peer)).append(" "); }
                     catch (Throwable ignored) {}
                 }
-                diagCmd("peer 字段: " + sb);
+                diagCmdDbg("peer 字段: " + sb);
             } catch (Throwable ignored) {}
             for (java.lang.reflect.Method mm : cls.getDeclaredMethods()) {
                 if (!"getPeerDialogId".equals(mm.getName())) continue;
@@ -25804,6 +25895,28 @@ public final class TGAutoSignCore {
                         // 措辞要准确：bot 一次交互常发多条消息（先菜单/广告、后结果），
                         // 这条只是"不是签到结果"，**不是最终结论** —— 后续回复仍可能命中。
                         // 以前写"没识别到签到响应，已忽略"，用户看到以为失败了，其实后面会翻盘。
+                        // 2026-12-13 审计 P04：本分支原本只打 logd（DEBUG，**不落盘**）。
+                        // 但「在途目标收到回复却判不出结论」恰恰是最需要留痕的场景 ——
+                        // 实测 01:48:21 的 8814228345：回复在发送后 0.8 秒到达、无任何
+                        // 判定日志，最后被 sweep 判成「回复判不出」，用户只能手动点重试，
+                        // 事后在 run-*.log 里完全查不到原因。
+                        // 只要该目标此刻确有「在途 / 已发出待结论」，就升级为 WARN 落盘。
+                        // 不改变任何判定：只是让事实可查。
+                        try {
+                            boolean _inflightHit = false;
+                            for (Map<String, Object> _mi : judgeTargets) {
+                                if (entryDid(_mi) != did) continue;
+                                String _miid = entryId(_mi);
+                                if (isSentPendingFresh(prefix, _miid) || isPendingFresh(prefix, _miid)) {
+                                    _inflightHit = true;
+                                    break;
+                                }
+                            }
+                            if (_inflightHit) {
+                                logw("【回复判定】" + did + " 在途目标收到回复但判不出结论"
+                                     + "（继续等后续回复，或请人工确认）: " + clip(replyText, 60));
+                            }
+                        } catch (Throwable _eIF) { noteSwallowed("inflight-unknown-log", _eIF); }
                         logd("【回复判定】" + did + (menuHelp
                                 ? " 这是命令菜单/使用说明（不是签到结果，继续等）: "
                                 : " 本条不是签到结果（继续等后续回复）: ") + clip(replyText, 50));
