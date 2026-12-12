@@ -717,6 +717,25 @@ public final class SignLogicTest {
         g.sentPendingFresh = true;
         eq("manual 豁免已签/在途 → 放行", SignLogic.decideSign(g), SignLogic.SKIP_NONE);
 
+        // ── 2026-12-13 修复（用户实测：目标列表「立即签到」点了不发送，
+        //    只有「重试一次」能发）──
+        // 根因不在闸，而在调用点：该按钮走的是 sendSign(m, account) 这个
+        // **默认 manual=false** 的重载，于是「待确认」状态把整条闸拦死。
+        // 这里把语义钉死：待确认在自动路径必须拦，在手动路径必须放行 ——
+        // 否则同类调用点再写错一次，按钮又会静默失效。
+        g = new SignLogic.SignGate();
+        g.pendingUnconfirmed = true;
+        eq("待确认（自动）→ 跳过", SignLogic.decideSign(g), SignLogic.SKIP_PENDING_CONFIRM);
+
+        g = new SignLogic.SignGate();
+        g.manual = true;
+        g.pendingUnconfirmed = true;
+        eq("待确认 + manual → 放行", SignLogic.decideSign(g), SignLogic.SKIP_NONE);
+
+        g = new SignLogic.SignGate();
+        g.signedToday = true;
+        eq("已签（自动）→ 跳过", SignLogic.decideSign(g), SignLogic.SKIP_ALREADY_SIGNED);
+
         g = new SignLogic.SignGate();
         g.manual = true;
         g.retryExhausted = true;
