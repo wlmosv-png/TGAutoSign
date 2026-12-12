@@ -86,10 +86,15 @@ if [ "${TGAS_SKIP_TESTS:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/tests/SignLogicTest
         "$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign/DateUtils.java" \
         "$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign/StatsData.java" \
         "$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign/StatsSnapshot.java" \
-        "$TGAS_SRC/tools/tests/SignLogicTest.java" 2>&1; then
+        "$TGAS_SRC/tools/tests/SignLogicTest.java" \
+        "$TGAS_SRC/tools/tests/NonConclusionHistoryTest.java" 2>&1; then
     if ! java -cp "$_tcls" io.github.wlmosv_png.tgautosign.SignLogicTest; then
       rm -rf "$_tcls"
       echo "FATAL: 纯逻辑单测失败（临时跳过：TGAS_SKIP_TESTS=1）" >&2; exit 1
+    fi
+    if ! java -cp "$_tcls" io.github.wlmosv_png.tgautosign.NonConclusionHistoryTest; then
+      rm -rf "$_tcls"
+      echo "FATAL: 非结论历史统计回归测试失败（临时跳过：TGAS_SKIP_TESTS=1）" >&2; exit 1
     fi
   else
     rm -rf "$_tcls"

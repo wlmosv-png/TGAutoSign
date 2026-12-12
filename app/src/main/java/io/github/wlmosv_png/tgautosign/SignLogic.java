@@ -732,6 +732,22 @@ public final class SignLogic {
             "本次", "当前", "正在", "今日", "今天", "本日"
     };
 
+    /**
+     * 历史统计名词：与「累计」搭配时，认定该分句是**历史统计**而非本次结论。
+     *
+     * 2026-12-13 真机漏判（审计 C1）：回复
+     * 「✅✅ 签到成功 ✅✅ 🎁 获得奖励: 5 金币 💰 当前金币: 105.00 📅 累计注册天数: 22 天」
+     * 的前半句是明确的签到成功，却因尾部「累计注册天数」里的裸词「累计」
+     * 在 S4 被判 NCOBJ_UNKNOWN → 保守短路，成功侧 S7 根本没机会执行，
+     * 目标被丢进「待确认」。这里把「累计 + 统计名词/数字」识别为 NCOBJ_HISTORY，
+     * 走 S4 的**放行**分支（落空继续 DUP/SUCCESS），成功分句仍须自己命中才算成功 ——
+     * 本项只解除误拦截，**不新增任何成功判定**。
+     */
+    private static final String[] HISTORY_STAT_WORDS = {
+            "天数", "次数", "积分", "金币", "点数", "余额", "记录", "统计",
+            "连续", "签到", "笔数", "条数", "总", "已签"
+    };
+
     /** 非结论对象类别（用于可追溯的证据归属）。 */
     private static final int NCOBJ_SIGN_CURRENT = 0;   // 当前签到冷却/未完成 → 构成 NON_CONCLUSION
     private static final int NCOBJ_SIGN_FUTURE  = 1;   // 下一次签到提醒 → 本次不构成
@@ -786,6 +802,14 @@ public final class SignLogic {
                 return NCOBJ_OTHER;                    // 只有其他业务对象，无签到动作
             }
 
+            // ── 历史统计：「累计」+ 统计名词/数字（「累计注册天数: 22 天」）──
+            // 这类分句里没有签到动作词，按下面原有逻辑会落到 NCOBJ_UNKNOWN 被保守拦截；
+            // 但它是**历史统计**，不是本次冷却/未完成，应当放行让成功侧有机会命中。
+            // （只解除误拦截：成功仍须 S7 自己命中词表，不会凭空判成功。）
+            if (cflat.contains("累计") && isHistoryStatClause(cflat)) {
+                return NCOBJ_HISTORY;
+            }
+
             if (!hasSign) {
                 // 分句里既无签到动作、也无其他业务词 → 对象省略/指代 → 保守
                 return NCOBJ_UNKNOWN;
@@ -814,6 +838,21 @@ public final class SignLogic {
         } catch (Throwable t) {
             return NCOBJ_UNKNOWN;
         }
+    }
+
+    /**
+     * 「累计」分句是否属于历史统计形态：含统计名词，或带数字。
+     *
+     * <p>只在 {@link #nonConclusionObject} 里配合「累计」使用，用于把这类分句
+     * 从 NCOBJ_UNKNOWN（保守拦截）改判为 NCOBJ_HISTORY（放行）。
+     * 判据刻意收窄：必须同时出现「累计」，避免把普通统计句误当历史统计。
+     */
+    private static boolean isHistoryStatClause(String cflat) {
+        if (cflat == null || cflat.length() == 0) return false;
+        for (String w : HISTORY_STAT_WORDS) {
+            if (w != null && w.length() > 0 && cflat.contains(w)) return true;
+        }
+        return cflat.matches(".*[0-9０-９].*");
     }
 
     public static StageResult decideByStage(StageInput in) {
