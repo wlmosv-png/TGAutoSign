@@ -1204,6 +1204,11 @@ public final class Lang {
         EN.put("该目标已发出，正在等回复", "Already sent; waiting for a reply");
         EN.put("该目标正在发送中，未重复发送", "Sending in progress; not sent again");
         EN.put("该目标稍后自动重试", "Will retry automatically later");
+        // 2026-12-13：三档「这次没发」拆成三句 —— 只有退避中真的会自动重试，
+        // 另两档当天不会再动，说「稍后自动重试」是承诺了不会发生的事。
+        EN.put("该目标退避中，稍后自动重试", "Backing off; will retry automatically later");
+        EN.put("该目标今日重试已用尽，需人工处置", "Retries used up today; needs manual handling");
+        EN.put("该目标今日发送次数已达上限，需人工处置", "Daily send limit reached; needs manual handling");
         EN.put("某目标", "a target");
         // ── 未识别回复重构（2026-10-06）──
         EN.put("{0} 条待学习", "{0} to learn");

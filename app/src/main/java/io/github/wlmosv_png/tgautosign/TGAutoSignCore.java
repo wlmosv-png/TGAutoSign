@@ -16496,8 +16496,19 @@ public final class TGAutoSignCore {
                 return new String[]{"hourglass", Lang.tr("该目标已发出，正在等回复"), "info"};
             if (s.contains("请求在途"))
                 return new String[]{"hourglass", Lang.tr("该目标正在发送中，未重复发送"), "info"};
-            if (s.contains("退避中") || s.contains("重试已用尽") || s.contains("次数已达上限"))
-                return new String[]{"pause", Lang.tr("该目标稍后自动重试"), "info"};
+            // 2026-12-13 修复（用户实测反馈）：这三档都表示「这次没发」，但
+            // **是否还会自动重试**完全不同，不能共用一句话。
+            //   · 退避中       —— retry_at_ 在未来，退避到期后心跳会自动重发 → 「稍后自动重试」成立
+            //   · 重试已用尽   —— retry_ 撞到上限，当日放弃（日志明确写「今日放弃」）→ 当天不会再动
+            //   · 次数已达上限 —— send_n_ 撞到硬闸，转待确认等用户处置        → 当天不会再动
+            // 改前三档合用「该目标稍后自动重试」，后两档是**承诺了不会发生的事**：
+            // 用户会一直等，而模块当天不会再发它（这正是用户点「立即签到」后看到这句的困惑）。
+            if (s.contains("退避中"))
+                return new String[]{"pause", Lang.tr("该目标退避中，稍后自动重试"), "info"};
+            if (s.contains("重试已用尽"))
+                return new String[]{"pause", Lang.tr("该目标今日重试已用尽，需人工处置"), "info"};
+            if (s.contains("次数已达上限"))
+                return new String[]{"pause", Lang.tr("该目标今日发送次数已达上限，需人工处置"), "info"};
             return new String[]{"pause", Lang.tr("本次跳过"), "info"};
         }
         if (s.contains("跳过") || s.contains("已暂停"))
