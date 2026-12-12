@@ -4220,6 +4220,26 @@ public final class SignLogic {
             "查询类型", "可用积分", "积分获取方式", "个人信息", "我的资料",
     };
 
+    /**
+     * 功能说明 / 帮助语域特征词：命中即视为「这是在介绍功能与规则」，
+     * **不构成签到结论**。
+     *
+     * 2026-12-13 审计 P01（真机假成功）：bot 8286060286 回复
+     *
+     *   💡 每日签到 /qd 每天签到领盒能，连续签到奖励翻倍
+     *   高军衔签到能拿更多盒能 配合每日免费查询次数，省着用查不完 …
+     *
+     * 前半句是功能说明，却因尾部含业务数字而通过了 hasSuccessShape，
+     * 命中泛词「签到奖励」→ 判为签到成功、计入已签。
+     *
+     * 选词刻意保守：只收**指令式 / 规则式**措辞（「签到领 X」「签到能拿 X」
+     * 「查询次数」「领取规则」…），不收「每日签到」「翻倍」「免费」这类可能
+     * 同时出现在真结果里的词 —— 否则会把「✅ 每日签到成功」这类真结果一起吞掉。
+     */
+    private static final String[] HELP_DESC_WORDS = {
+            "签到领", "签到能拿", "查询次数", "领取规则", "积分规则", "签到规则",
+    };
+
     /** 完成态：表示“这件事已经发生过了”。 */
     private static final String[] DONE_STATE = {
             "已领取", "已签到", "已打卡", "已参与", "今日已", "已经领", "已配给",
@@ -4271,6 +4291,8 @@ public final class SignLogic {
         if (lower == null || lower.length() == 0) return false;
         if (!hasSignContextEx(lower)) return false;
         if (looksLikeTutorialOrHelp(lower)) return false;
+        // 2026-12-13 P01：功能说明 / 帮助语域同样不构成签到结果（见 HELP_DESC_WORDS）
+        for (String w : HELP_DESC_WORDS) if (lower.contains(w)) return false;
         // 面板/账户类：展示信息，不是签到结论（否则"当前积分：49 分"会因 积分+数字 被放行）
         for (String p : PANEL_HINT) if (lower.contains(p)) return false;
         for (String w : STRONG_RESULT) if (lower.contains(w)) return true;

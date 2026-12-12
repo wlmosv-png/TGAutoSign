@@ -45,6 +45,7 @@ public final class NonConclusionHistoryTest {
         commaSeparatedCumulative();
         historyStatStillHistory();
         successWithoutCumulativeUnchanged();
+        p01HelpDescNotSuccess();
 
         System.out.println();
         System.out.println("NonConclusionHistoryTest: 通过 " + passed + " 项，失败 " + failed.size() + " 项");
@@ -110,6 +111,29 @@ public final class NonConclusionHistoryTest {
     static void successWithoutCumulativeUnchanged() {
         SignLogic.StageResult r = judge("✅ 签到成功！您获得 2 积分！目前共有 24 积分。");
         eq("无累计的普通成功回复 → SIGNED", SignLogic.V_SIGNED, r.verdict);
+    }
+
+    // ════════════════════════════════════════════════════════════
+    // P01：功能说明语域不得判成功（2026-12-12 真机假成功）
+    // ════════════════════════════════════════════════════════════
+
+    static void p01HelpDescNotSuccess() {
+        // 真机那条：功能说明，命中泛词「签到奖励」曾被判成功
+        SignLogic.StageResult r = judge(
+                "💡 每日签到 /qd 每天签到领盒能，连续签到奖励翻倍"
+                        + " 高军衔签到能拿更多盒能 配合每日免费查询次数，省着用查不完");
+        eq("P01 功能说明 → 不判成功", SignLogic.V_UNKNOWN, r.verdict);
+
+        // 反例保护：真结果里带「每日签到」等字样必须照旧判成功，
+        // 守卫只收指令式/规则式措辞，不得误伤。
+        SignLogic.StageResult r2 = judge("✅ 每日签到成功！获得 5 积分");
+        eq("真结果「每日签到成功」→ 仍 SIGNED", SignLogic.V_SIGNED, r2.verdict);
+
+        SignLogic.StageResult r3 = judge("签到成功！ 此次签到获得积分:6 要试试轰炸吗？您当前可以轰炸83次");
+        eq("真结果「签到成功」→ 仍 SIGNED", SignLogic.V_SIGNED, r3.verdict);
+
+        SignLogic.StageResult r4 = judge("✨ [ 今日已配给 ] 今日已领取（间隔24小时） 距下次签到: 0小时");
+        eq("真结果「已领取」→ 仍 SIGNED", SignLogic.V_SIGNED, r4.verdict);
     }
 
     // ════════════════════════════════════════════════════════════
