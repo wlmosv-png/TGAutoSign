@@ -1209,6 +1209,18 @@ public final class Lang {
         EN.put("该目标退避中，稍后自动重试", "Backing off; will retry automatically later");
         EN.put("该目标今日重试已用尽，需人工处置", "Retries used up today; needs manual handling");
         EN.put("该目标今日发送次数已达上限，需人工处置", "Daily send limit reached; needs manual handling");
+        // 2026-12-13：按钮文案与实际行为核对后补充 —— 处置区按钮、清计数重发、
+        // 以及两个此前掉进 default 分支（发送被拦却提示「已发起签到」）的跳过码。
+        EN.put("需处置", "Needs handling");
+        EN.put("清计数重发", "Clear counters and resend");
+        EN.put("清掉失败与当日发送计数后立即重试", "Clears failure and daily send counters, then retries");
+        EN.put("今天已判定成功；再点重发，当日次数用尽时请用「重试一次」",
+               "Signed today; clicking again resends — if the daily limit is reached, use \"Retry once\"");
+        EN.put("「{0}」待确认，未发送；请点「重试一次」或「确认已签」处置",
+               "\"{0}\" is pending confirmation and was not sent; use \"Retry once\" or \"Confirm signed\"");
+        EN.put("测试已发起，请看该会话的返回", "Test sent; watch the reply in that chat");
+        EN.put("「{0}」今日发送次数已达上限，未发送；请点「重试一次」清计数后重发",
+               "\"{0}\" hit the daily send limit and was not sent; use \"Retry once\" to clear counters");
         EN.put("某目标", "a target");
         // ── 未识别回复重构（2026-10-06）──
         EN.put("{0} 条待学习", "{0} to learn");

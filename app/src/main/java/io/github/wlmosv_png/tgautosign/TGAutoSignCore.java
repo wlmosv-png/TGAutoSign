@@ -5883,6 +5883,14 @@ public final class TGAutoSignCore {
                 case SignLogic.SKIP_ACCOUNT_DISABLED:
                     toast(Lang.tf("「{0}」所在账号已停用，未发送；如需签到请先在账号一览里启用", nm));
                     break;
+                // 2026-12-13 修复：这两个码此前**没有分支**，会掉进下面的 default，
+                // 于是发送被拦（根本没发出去）却提示「已发起签到」—— 文案与事实相反。
+                case SignLogic.SKIP_PENDING_CONFIRM:
+                    toast(Lang.tf("「{0}」待确认，未发送；请点「重试一次」或「确认已签」处置", nm));
+                    break;
+                case SignLogic.SKIP_SEND_ATTEMPTS_EXHAUST:
+                    toast(Lang.tf("「{0}」今日发送次数已达上限，未发送；请点「重试一次」清计数后重发", nm));
+                    break;
                 default:
                     toast(Lang.tr("已发起签到，结果见提示/日志"));
                     break;
@@ -6136,7 +6144,7 @@ public final class TGAutoSignCore {
         final boolean alreadySigned = stateStore.isSignedToday(accountPrefix(), id);
         Button sBtn = menuItem(act, b, "bolt",
                 alreadySigned ? "今日已签 · 重新签" : "立即签到",
-                alreadySigned ? "今天已判定成功；再点是重新发送一次" : null, 1);
+                alreadySigned ? "今天已判定成功；再点重发，当日次数用尽时请用「重试一次」" : null, 1);
         sBtn.setOnClickListener(new View.OnClickListener(){ public void onClick(View v){ toastAfterSign(sendSign(m, currentAccount(), true), m); } });
 
         // ── 组 2：设置 ─────────────────────────────────────────────
@@ -6178,15 +6186,15 @@ public final class TGAutoSignCore {
             if (_needsAction) {
                 final long _pd = entryDid(m);
                 final String _pi = entryId(m);
-                Button pk = menuItem(act, b, "warn", "确认已签", "待确认", 0);
+                Button pk = menuItem(act, b, "warn", "确认已签", "需处置", 0);
                 pk.setOnClickListener(new View.OnClickListener(){ public void onClick(View v){
                     pendConfirmAsSigned(_pp, _pi, _pd); dismissOne(entryActionsDlg[0]); showList(act);
                 } });
-                Button pr2 = menuItem(act, b, "refresh", "重试一次", "待确认", 0);
+                Button pr2 = menuItem(act, b, "refresh", "重试一次", "需处置", 0);
                 pr2.setOnClickListener(new View.OnClickListener(){ public void onClick(View v){
                     pendConfirmRetry(_pp, _pi, _pd); dismissOne(entryActionsDlg[0]); showList(act);
                 } });
-                Button pi2 = menuItem(act, b, "x", "忽略今天", "待确认", 0);
+                Button pi2 = menuItem(act, b, "x", "忽略今天", "需处置", 0);
                 pi2.setOnClickListener(new View.OnClickListener(){ public void onClick(View v){
                     pendConfirmIgnoreToday(_pp, _pi, _pd); dismissOne(entryActionsDlg[0]); showList(act);
                 } });
@@ -6195,7 +6203,7 @@ public final class TGAutoSignCore {
                 // 否则只能等下一轮调度，或者去账号一览绕一圈。
                 if (_rc0 == SignLogic.R_FAILED || isPendingFresh(_pp, _eid0)
                         || sentButStale(_pp, _eid0) || _giveUp || _backoff) {
-                    Button rb2 = menuItem(act, b, "bolt", "我已进群发过消息，重发", "清掉失败计数后立即重试", 0);
+                    Button rb2 = menuItem(act, b, "bolt", "清计数重发", "清掉失败与当日发送计数后立即重试", 0);
                     rb2.setOnClickListener(new View.OnClickListener(){ public void onClick(View v){
                         try {
                             // 清掉「今天已达上限」与归类，否则会被闸门拦住
@@ -6217,8 +6225,15 @@ public final class TGAutoSignCore {
                         dismissOne(entryActionsDlg[0]);
                         try { evt("retry", _pi, entryDid(m), accountOfPrefix(_pp), "entry=stuck"); } catch (Throwable ignored) {}
                         // 账号必须从 prefix 反解，禁止 currentAccount()（与 pendConfirmRetry 同判据）
-                        try { sendSign(m, accountOfPrefix(_pp), true); } catch (Throwable ignored) {}
-                        toast(Lang.tr("已重发，请看状态变化"));
+                        // 2026-12-13：与 pendConfirmRetry 同修 —— 原来忽略 sendSign 的返回码、
+                        // 无论是否被闸拦下都提示「已重发，请看状态变化」，被拦时文案与事实相反。
+                        int _rbRc = SignLogic.SKIP_NONE;
+                        try { _rbRc = sendSign(m, accountOfPrefix(_pp), true); } catch (Throwable ignored) {}
+                        if (_rbRc == SignLogic.SKIP_NONE) {
+                            toast(Lang.tr("已重发，请看状态变化"));
+                        } else {
+                            toastAfterSign(_rbRc, m);
+                        }
                         showList(act);
                     } });
                 }
@@ -6718,7 +6733,16 @@ public final class TGAutoSignCore {
         //「该对话已有签到在途」挡掉（实测：连点两次都被拦，看着像功能没反应）。
         String _p = accountPrefix();
         clearPendingConfirm(_p, id);
-        sendSign(m, currentAccount(), true);
+        // 2026-12-13 修复：「测试签到」此前发送后**完全不给反馈**。
+        // 而它并不清当日发送计数，同样可能被硬闸拦下 —— 用户点了没反应，
+        // 既不知道发出去了、也不知道被什么拦住，只能去翻日志。
+        // 现在按 sendSign 的真实返回码提示（放行给"已发起测试"，被拦给准确原因）。
+        int _testRc = sendSign(m, currentAccount(), true);
+        if (_testRc == SignLogic.SKIP_NONE) {
+            toast(Lang.tr("测试已发起，请看该会话的返回"));
+        } else {
+            toastAfterSign(_testRc, m);
+        }
     }
 
     private void testFire(final long did, final int mid, final String label, final byte[] data, final long hash){
@@ -17491,12 +17515,22 @@ public final class TGAutoSignCore {
             Map<String, Object> m = findEntryById(id, accountOfPrefix(prefix));
             if (m == null) { toast(Lang.tr("目标已不存在")); return; }
             logs("用户点了重试 → 重新发送（" + entryLabel(prefix, id) + "）");
-            toast(Lang.tr("已重新发送"));
+            // 2026-12-13 修复：toast 原本在 sendSign **之前**就弹，且不论结果都写
+            // 「已重新发送」—— 发送被闸拦下（目标冻结 / 账号停用 / 请求在途 /
+            // 递归熔断）时，用户看到"已重新发送"却什么都没发生，文案与事实相反。
+            // 现在按 sendSign 的真实返回码给提示：放行才说"已重新发送"，
+            // 被拦则复用 toastAfterSign（各跳过码都有准确措辞，含新增的两个）。
+            int _retryRc = sendSign(m, accountOfPrefix(prefix), true);
+            if (_retryRc == SignLogic.SKIP_NONE) {
+                toast(Lang.tr("已重新发送"));
+            } else {
+                toastAfterSign(_retryRc, m);
+            }
             // 账号必须从 prefix 反解，**不能读 currentAccount()**：
             // 界面渲染时的账号与点击时的"当前账号"可能不同（用户切过号），
             // 读当前账号就会把 A 账号的目标用 B 账号发出去 —— 与 armTask/waitingPanel 同一类 bug。
             // 日志实测过：21:13:48 点重试，21:13:57 却以 [账号1] 发账号2 的目标。
-            sendSign(m, accountOfPrefix(prefix), true);
+            // （sendSign 已在上方按真实返回码调用并给提示，此处不再重复。）
         } catch (Throwable t) { noteSwallowed("pendConfirmRetry", t); }
     }
 
