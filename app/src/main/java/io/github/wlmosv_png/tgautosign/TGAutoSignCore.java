@@ -8407,7 +8407,8 @@ public final class TGAutoSignCore {
                                     } else {
                                     // 2026-10-07（方案 1.1）：改走统一入口，
                                     // 让这里也能读到 Bot 级 / 目标级自定义词。
-                                    SignLogic.StageResult _vd = judgeWithScopesStage(fPrefix, fDialogId, 0L, fId, ans);
+                                    SignLogic.StageResult _vd = judgeWithScopesStage(fPrefix, fDialogId, 0L, fId, ans,
+                                            SignLogic.BIND_BOT_DID, isSentPendingFresh(fPrefix, fId), SignLogic.GRADE_CORR);
                                     int _v = _vd.verdict;
                                     String _hit = _vd.hitWord;
                                     if (_v == SignLogic.V_SIGNED) {
@@ -17797,7 +17798,8 @@ public final class TGAutoSignCore {
             String[] failMerged = mergeWords(SignLogic.FAIL_WORDS_DEFAULT, extraFail);
 
             // 2026-11-01 P1：把 targetId 真正传下去（原实现恒传 null → 目标级词表从不生效）
-            SignLogic.StageResult vd = judgeWithScopesStage(accountPrefix(), 0L, 0L, targetId, r);
+            SignLogic.StageResult vd = judgeWithScopesStage(accountPrefix(), 0L, 0L, targetId, r,
+                    SignLogic.BIND_NONE, false, SignLogic.GRADE_NONE);
             int v = vd.verdict;
             String hit = vd.hitWord;
             boolean customHit = JUDGE_USE_CUSTOM && hit.length() > 0
@@ -21123,6 +21125,17 @@ public final class TGAutoSignCore {
         return looseOn(prefix) ? "loose" : "strict";
     }
 
+    /** ReplyMatch.method 字符串 → SignLogic BIND_* 编码（2026-12-13）。未知/空 → NONE。 */
+    private static int bindMethodOf(String method) {
+        if ("REPLY_TO".equals(method)) return SignLogic.BIND_REPLY_TO;
+        if ("BOT_DID".equals(method)) return SignLogic.BIND_BOT_DID;
+        if ("PEER_TTL_NEWEST".equals(method)) return SignLogic.BIND_PEER_TTL_NEWEST;
+        if ("PEER_TTL".equals(method)) return SignLogic.BIND_PEER_TTL;
+        if ("FALLBACK".equals(method)) return SignLogic.BIND_FALLBACK;
+        if ("AMBIGUOUS".equals(method)) return SignLogic.BIND_AMBIGUOUS;
+        return SignLogic.BIND_NONE;
+    }
+
     /**
      * 统一阶段判定（M3，2026-11-01）。
      *
@@ -21139,7 +21152,8 @@ public final class TGAutoSignCore {
      * D/E/F/C 四入口全部切换到此统一入口，生产链不再有第二套判定逻辑。
      */
     private SignLogic.StageResult judgeWithScopesStage(String prefix, long did, long botDid,
-                                                        String targetId, String reply) {
+                                                        String targetId, String reply,
+                                                        int bindMethod, boolean taskInFlight, int evidenceGrade) {
         try {
             if (reply == null || reply.length() == 0) {
                 return new SignLogic.StageResult(SignLogic.V_UNKNOWN, SignLogic.STAGE_NONE, "", "");
@@ -21189,6 +21203,9 @@ public final class TGAutoSignCore {
             in.failWords = failAll;
             in.dupWords = null;             // 用内置 DUP
             in.userFailWords = (userFail != null && userFail.length > 0) ? userFail : null;
+            in.bindMethod = bindMethod;
+            in.taskInFlight = taskInFlight;
+            in.evidenceGrade = evidenceGrade;
             return SignLogic.decideByStage(in);
         } catch (Throwable t) {
             noteSwallowed("judgeWithScopesStage", t);
@@ -24444,7 +24461,7 @@ public final class TGAutoSignCore {
 
     /** 用一段回复文本对某个目标做判定（短消息路径用；与长消息判定链同源）。 */
     private void handleReplyText(String prefix, int account, Map<String, Object> m, String text) {
-        handleReplyText(prefix, account, m, text, false);
+        handleReplyText(prefix, account, m, text, false, SignLogic.BIND_NONE, false, SignLogic.GRADE_NONE);
     }
 
     /** 用一段回复文本对某个目标做判定；isMedia=true 表示这是媒体消息（图/贴纸/视频…）。
@@ -24462,7 +24479,8 @@ public final class TGAutoSignCore {
      *    未绑定账号、额度不足…）一律算成成功 —— 用户第二天直接断签。
      *    用户当场质疑「签到失败呢？」，质疑成立。
      */
-    private void handleReplyText(String prefix, int account, Map<String, Object> m, String text, boolean isMedia) {
+    private void handleReplyText(String prefix, int account, Map<String, Object> m, String text, boolean isMedia,
+                                 int bindMethod, boolean taskInFlight, int evidenceGrade) {
         try {
             String id = entryId(m);
             long did = entryDid(m);
@@ -24486,7 +24504,7 @@ public final class TGAutoSignCore {
 
             // ① 统一判定链：失败优先，含所有内置词与用户自定义词
             try {
-                SignLogic.StageResult vd = judgeWithScopesStage(prefix, did, 0L, id, text);
+                SignLogic.StageResult vd = judgeWithScopesStage(prefix, did, 0L, id, text, bindMethod, taskInFlight, evidenceGrade);
                 int v = vd.verdict;
                 String hit = vd.hitWord;
                 if (v == SignLogic.V_SIGNED) {
@@ -24671,6 +24689,7 @@ public final class TGAutoSignCore {
                 return 0;
             }
             int hitAcc = -1; String hitPrefix = null; Map<String, Object> hitTarget = null;
+            boolean hitByReplyTo = false;
             // ── 精确优先：引用回复按 msg_id_ 对上「我们发出的那条」──
             if (replyToId > 0) {
                 for (int slot : accountSlots()) {
@@ -24682,7 +24701,7 @@ public final class TGAutoSignCore {
                         String rid = entryId(m);
                         if (!(isSentPendingFresh(pfx, rid) || isPendingFresh(pfx, rid))) continue;
                         int sent = prefs.getInt(pfx + "msg_id_" + rid, 0);
-                        if (sent > 0 && sent == replyToId) { hitAcc = slot; hitPrefix = pfx; hitTarget = m; break; }
+                        if (sent > 0 && sent == replyToId) { hitAcc = slot; hitPrefix = pfx; hitTarget = m; hitByReplyTo = true; break; }
                     }
                     if (hitTarget != null) break;
                 }
@@ -24738,8 +24757,11 @@ public final class TGAutoSignCore {
             final boolean _isMedia = source != null && source.contains("media");
             jlog("[" + source + "] 命中在等的目标 " + entryId(_tg) + " @" + accountLabel(_acc)
                  + " 正文=" + clip(_txt, 60) + (_isMedia ? "（媒体）" : ""));
+            final int _bindMethod = hitByReplyTo ? SignLogic.BIND_REPLY_TO
+                    : (peerUid > 0L ? SignLogic.BIND_BOT_DID : SignLogic.BIND_PEER_TTL);
+            final boolean _taskInFlight = isSentPendingFresh(_pfx, entryId(_tg));
             mainHandler.post(new Runnable() { @Override public void run() {
-                try { handleReplyText(_pfx, _acc, _tg, _txt, _isMedia); }
+                try { handleReplyText(_pfx, _acc, _tg, _txt, _isMedia, _bindMethod, _taskInFlight, SignLogic.GRADE_CORR); }
                 catch (Throwable t) { noteSwallowed("judgeReplyByPeer.handle", t); }
             } });
             return 1;
@@ -25426,6 +25448,7 @@ public final class TGAutoSignCore {
             // lambda 捕获要求 effectively final：这里做快照
             final long fFromUid = fromUid;
             final boolean fIsGroupPeer = isGroupPeer;
+            final String _rmMethod = rm.method;
             mainHandler.post(() -> {
                 try {
                     // 用 hook 实例锁定的账号；拿不到（旧调用点）才回退全局值
@@ -25631,7 +25654,8 @@ public final class TGAutoSignCore {
                     // verdictDetailScoped 三级都不命中时回退 verdictDetail（含
                     // PERMANENT_FAIL / EXHAUSTED / NON_CONCLUSION / 组合判定），
                     // 因此不削弱原有安全逻辑（失败优先、否定守卫、非结论词）。
-                    SignLogic.StageResult vd = judgeWithScopesStage(prefix, did, scopeBotDid, scopeTargetId, replyText);
+                    SignLogic.StageResult vd = judgeWithScopesStage(prefix, did, scopeBotDid, scopeTargetId, replyText,
+                            bindMethodOf(_rmMethod), isSentPendingFresh(prefix, scopeTargetId), SignLogic.GRADE_CORR);
                     int verdict = vd.verdict;
                     String hitWord = vd.hitWord;
                     logd("[判定] target=" + (scopeTargetId == null ? String.valueOf(did) : scopeTargetId)

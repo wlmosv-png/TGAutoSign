@@ -539,6 +539,19 @@ public final class SignLogic {
     public static final int V_EXHAUSTED = 3;
 
     // ════════════════════════════════════════════════════════════════
+    //  回复关联方式编码（2026-12-13 触发语境修复）
+    //  与 TGAutoSignCore.ReplyMatch.method 对应；判定引擎只消费其编码，
+    //  不重复实现消息关联。仅用于「补足签到语境」，绝不代替成功证据。
+    // ════════════════════════════════════════════════════════════════
+    public static final int BIND_NONE            = 0;  // 无关联 / 关联失败
+    public static final int BIND_REPLY_TO        = 1;  // 消息级精确关联（引用回复对上发出 msgId）
+    public static final int BIND_BOT_DID         = 2;  // 发送者是目标 bot（需配合在途确认任务归属）
+    public static final int BIND_PEER_TTL        = 3;  // 会话+时间窗+唯一性（不直接放行）
+    public static final int BIND_PEER_TTL_NEWEST = 4;  // 多候选取最新鲜（不直接放行）
+    public static final int BIND_FALLBACK        = 5;  // 仅私聊兜底（不放行）
+    public static final int BIND_AMBIGUOUS       = 6;  // 多候选无法唯一关联（不放行）
+
+    // ════════════════════════════════════════════════════════════════
     //  声明式判定阶段表（M2，2026-11-01）
     //
     //  目的：把「判定优先级」从两条链里**分散的代码书写顺序**，
@@ -619,6 +632,12 @@ public final class SignLogic {
         public String[] failWords;
         /** 判定某词是否为「用户显式添加」（用于失败侧豁免）。null = 无用户词。 */
         public String[] userFailWords;
+        /** 回复关联方式（BIND_*，0=NONE）。仅补足签到语境，不代替成功证据。 */
+        public int bindMethod = 0;
+        /** 当前任务是否在途（发出未结论且未超 TTL）。BOT_DID 放行的归属校验依据。 */
+        public boolean taskInFlight = false;
+        /** 关联证据等级（GRADE_*）。语境放行要求 >= GRADE_CORR，防止未关联就补语境。 */
+        public int evidenceGrade = 0;
     }
 
     /**
@@ -864,6 +883,10 @@ public final class SignLogic {
         String[] dup  = hasWords(in.dupWords)  ? in.dupWords  : DUP_WORDS_DEFAULT;
         String[] ok   = hasWords(in.okWords)   ? in.okWords   : OK_WORDS_DEFAULT;
 
+        // 触发语境是否由可靠关联补足（2026-12-13）。只影响成功侧的「签到语境」门槛，
+        // 不代替成功证据，不改变失败/否定/公告/教程等任何守卫的优先级。
+        boolean ctxReleased = contextReleased(in.bindMethod, in.taskInFlight, in.evidenceGrade);
+
         // ── S0 FAIL_HARD：明确失败（含业务动词，不可被语境翻案）──
         String m = matched(lower, fail);
         if (m != null) {
@@ -1013,14 +1036,27 @@ public final class SignLogic {
                 // 事故：M2 阶段表漏了 isBuiltinOkWord 前缀，导致用户自定义的、
                 // 不含「签到」字样的成功词（如「灵石已入库」「星砂已归位」）被
                 // okWordNeedsContext 误拦 —— 生产 scoped 判 SIGNED、阶段表判 UNKNOWN。
-                && !(isBuiltinOkWord(m) && okWordNeedsContext(m) && (!hasSignContext(lower) || hasTrailingNegation(lower)))
-                && !(isGenericOkWord(m) && !hasSuccessShape(lower))) {
+                && !(isBuiltinOkWord(m) && okWordNeedsContext(m) && (!hasSignContextEx(lower, ctxReleased) || hasTrailingNegation(lower)))
+                && !(isGenericOkWord(m) && !hasSuccessShape(lower, ctxReleased))) {
             return new StageResult(V_SIGNED, STAGE_SUCCESS, m, clauseOfHit(in.reply, m));
+        }
+
+        // ── S6b COMPLETION：动作完成类证据（仅触发语境补足时生效）──
+        // 「操作成功/已完成/已处理」等不含签到字样，但陈述动作已做完。只有关联补足了
+        // 签到语境（ctxReleased）时才作为成功证据；否则落 UNKNOWN，绝不靠模糊完成词
+        // 制造假成功。「收到/好的/已受理」不在 COMPLETION_RESULT，仍走 UNKNOWN→待确认。
+        // 失败/否定/公告/教程等守卫在前面阶段已裁决，此处不再放宽。
+        if (ctxReleased) {
+            String cw = matchedStrongest(lower, COMPLETION_RESULT);
+            if (cw != null && !negated(lower, cw) && !isLikelyAnnouncement(in.reply)
+                    && !hitInNonSuccessClause(in.reply, cw) && !looksLikeDocOrPanel(lower)) {
+                return new StageResult(V_SIGNED, STAGE_SUCCESS, cw, clauseOfHit(in.reply, cw));
+            }
         }
 
         // ── S7 COMBO：动作词 × 结果词同现（不是无条件兜底）──
         String cm = comboSuccess(lower);
-        if (cm != null && !negated(lower, cm.split("\\+")[0]) && hasSuccessShape(lower)
+        if (cm != null && !negated(lower, cm.split("\\+")[0]) && hasSuccessShape(lower, ctxReleased)
                 && !hitInNonResultClause(in.reply, cm.split("\\+")[0])) {
             return new StageResult(V_SIGNED, STAGE_COMBO, cm, clauseOfHit(in.reply, cm));
         }
@@ -4287,14 +4323,28 @@ public final class SignLogic {
      *
      * 反例（必须判 false）：账户面板、帮助菜单、欢迎语、广告面板、查询说明。
      */
+    /** 文档/教程/帮助/面板类文本：不构成签到结果（成功侧统一守卫，S6/S6b 共用）。 */
+    static boolean looksLikeDocOrPanel(String lower) {
+        if (lower == null) return false;
+        if (looksLikeTutorialOrHelp(lower)) return true;
+        for (String w : HELP_DESC_WORDS) if (lower.contains(w)) return true;
+        for (String p : PANEL_HINT) if (lower.contains(p)) return true;
+        return false;
+    }
+
     static boolean hasSuccessShape(String lower) {
+        return hasSuccessShape(lower, false);
+    }
+
+    /**
+     * @param ctxReleased 触发语境是否已由可靠关联补足。为 true 时不再要求回复文本
+     *        含签到词；其余守卫（教程/帮助/面板/公告/业务数字）原样保留。
+     *        仅由 decideByStage 的成功侧传入；公告过滤路径仍用无参版本（不放宽）。
+     */
+    static boolean hasSuccessShape(String lower, boolean ctxReleased) {
         if (lower == null || lower.length() == 0) return false;
-        if (!hasSignContextEx(lower)) return false;
-        if (looksLikeTutorialOrHelp(lower)) return false;
-        // 2026-12-13 P01：功能说明 / 帮助语域同样不构成签到结果（见 HELP_DESC_WORDS）
-        for (String w : HELP_DESC_WORDS) if (lower.contains(w)) return false;
-        // 面板/账户类：展示信息，不是签到结论（否则"当前积分：49 分"会因 积分+数字 被放行）
-        for (String p : PANEL_HINT) if (lower.contains(p)) return false;
+        if (!hasSignContextEx(lower, ctxReleased)) return false;
+        if (looksLikeDocOrPanel(lower)) return false;   // 教程/帮助/面板：不构成签到结果
         for (String w : STRONG_RESULT) if (lower.contains(w)) return true;
         for (String w : DONE_STATE) if (lower.contains(w)) return true;
         return hasBusinessNumber(lower);
@@ -4302,11 +4352,51 @@ public final class SignLogic {
 
     /** 签到语境（比 hasSignContext 多认“配给 / qd”这类账号私有说法）。 */
     static boolean hasSignContextEx(String lower) {
+        return hasSignContextEx(lower, false);
+    }
+
+    /**
+     * @param ctxReleased true = 触发语境由可靠关联补足，直接成立，不再要求回复文本含签到词。
+     *        这是「触发侧建立语境、回复侧提供证据」分离的核心：语境不靠回复文本里的关键词。
+     */
+    static boolean hasSignContextEx(String lower, boolean ctxReleased) {
+        if (ctxReleased) return true;
         if (hasSignContext(lower)) return true;
         String[] EXTRA = {"配给", "qd", "盒能", "积分"};
         for (String c : EXTRA) if (lower.contains(c)) return true;
         return false;
     }
+
+    /**
+     * 触发语境是否可由关联补足（2026-12-13）。只摘掉「回复文本必须含签到词」这一层，
+     * 不代替成功证据，也不放宽任何安全守卫。
+     *
+     * 裁定（用户确认）：
+     *   · REPLY_TO            消息级精确关联 → 允许；
+     *   · BOT_DID + 在途      发送者是目标 bot 且当前任务确实在等 → 允许；
+     *   · PEER_TTL / NEWEST   会话+时间窗启发式 → 不放行（群聊可能串到别的 bot/人）；
+     *   · FALLBACK/AMBIGUOUS/NONE → 保守，不放行。
+     * 另要求证据等级 >= GRADE_CORR：未成功关联的回复不补语境。
+     */
+    static boolean contextReleased(int bindMethod, boolean taskInFlight, int evidenceGrade) {
+        if (evidenceGrade < GRADE_CORR) return false;
+        if (bindMethod == BIND_REPLY_TO) return true;
+        if (bindMethod == BIND_BOT_DID && taskInFlight) return true;
+        return false;
+    }
+
+    /**
+     * 「动作完成」类证据（2026-12-13）。陈述「这次操作已做完」，但不含签到字样。
+     * **仅在触发语境由关联补足（contextReleased）时**作为成功证据 —— 它们证明的是
+     * 「动作完成」，补语境后才等价于「签到完成」。无可靠关联时不生效（落 UNKNOWN），
+     * 绝不靠模糊完成词制造假成功。
+     *
+     * 刻意不收「收到/好的/已受理/正在处理」这类受理语 —— 那是 PENDING，不是完成。
+     */
+    private static final String[] COMPLETION_RESULT = {
+            "操作成功", "操作完成", "操作完毕", "执行成功", "办理成功", "办理完成", "办理完毕",
+            "已完成", "已处理", "处理完成", "办妥", "办妥了"
+    };
 
     /** 文本里是否有“业务数字”证据（积分/盒能/奖励/服役/天数/次数/加号）。 */
     static boolean hasBusinessNumber(String lower) {
