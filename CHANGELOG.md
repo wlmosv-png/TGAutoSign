@@ -1,6 +1,56 @@
 # 更新日志
 
-## 1.7.4 (174) — 2026-12-01
+## 1.7.5 (175) — 2026-12-15
+
+> 本版重构签到回复判定体系，将「签到语境」与「成功证据」分离：签到语境由触发动作与回复关联建立，不再强制要求回复文本包含签到关键词；同时保留全部失败、否定、公告、教程等安全守卫，杜绝关联推测或模糊完成词造成的假成功。
+
+### 判定体系 · Verdict
+
+- **重构签到回复判定，将签到语境与成功证据分离**
+  *Reworked sign-in reply verdict to separate sign context from success evidence.*
+  此前判定要求回复文本本身包含签到关键词（签到/打卡/领取等），导致 Bot 已真实签到、但回复不含签到词时被误判为「判断不出」。现在签到语境由触发动作建立，不再依赖回复文本中的关键词。
+
+- **新增回复关联上下文透传，覆盖全部判定入口**
+  *Added reply-association context pass-through across all verdict entry points.*
+  为判定引擎注入回复关联方式、任务在途状态与关联证据等级；就地对答、规则测试器、短消息、长消息链四条入口统一透传，避免遗漏路径静默退化。
+
+- **新增可靠关联的语境放行裁定**
+  *Added a context-release decision for reliable reply association.*
+  仅消息级精确关联（引用回复对上发出消息）与「绑定 Bot 且当前任务在途」两类关联可补足签到语境；会话时间窗、兜底、多候选冲突等启发式关联一律保守不放行。
+
+- **新增动作完成类成功证据**
+  *Added action-completion as a success evidence class.*
+  在可靠关联补足语境的前提下，「操作成功」「已完成」「已处理」「办妥」等陈述动作完成、但不含签到关键词的回复可识别为签到成功；不再依赖逐 Bot 追加关键词。
+
+- **明确受理与完成的边界，受理不判成功**
+  *Clarified the boundary between acknowledgment and completion; acknowledgment is not treated as success.*
+  「收到」「好的」「已受理」「正在处理」等受理类回复不判为成功，维持「判断不出」并进入待确认流程，杜绝把请求受理误判为签到完成。
+
+### 安全守卫 · Safety
+
+- **保留并强化失败证据优先级**
+  *Preserved and reinforced failure-evidence priority.*
+  明确失败、永久失败、次数耗尽、未完成等判定阶段优先于成功侧；关联绑定不能推翻失败证据。
+
+- **保留否定、公告、教程、帮助、面板过滤**
+  *Preserved negation, announcement, tutorial, help, and panel filtering.*
+  关联语境放行仅摘除「回复必须含签到词」这一层，其余安全守卫原样生效，公告、教程、帮助文本不会因关联被误判为成功。
+
+- **强化持久化安全门控**
+  *Strengthened persistence safety gating.*
+  仅合法成功判定进入签到成功持久化流程；受理、判断不出、失败等结果不更新签到状态、成功统计与任务游标，避免误持久化。
+
+### 测试与验证 · Testing
+
+- **新增触发语境绑定专项测试**
+  *Added dedicated tests for trigger-context binding.*
+  覆盖可靠关联与完成词、受理回复、失败回复、延迟回复、多账号、多任务并发、公告与教程等场景，同时校验判定结果、证据等级与持久化门控。
+
+- **完成真机运行验证**
+  *Completed on-device verification.*
+  验证修复版本安装、模块运行、既有判定链与安全闸门；确认真实签到成功可识别、菜单与命令类回复不被误判为成功，多账号隔离与重试行为正常。
+
+
 
 > 本版针对两类问题进行修复：Telegram 13.4 起宿主内部类结构调整导致的兼容性失效，以及多账号场景下账号数量与签到目标统计不一致。
 
