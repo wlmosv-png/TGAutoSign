@@ -269,6 +269,8 @@ public final class TGAutoSignCore {
     private final Random random = new Random();
     private int DAILY_CAP = 60;                  // 每账号每日动作上限（防风控），/jmb 设置里可改
     private volatile long lastPaceAt = 0L;        // 连发节奏锁（jitter 用）
+    /** 上一次「认领/发出」的时刻。2026-12-29 新增：跨 Doze 的发送节奏闸（见 SignLogic.claimEmitSlot）。 */
+    private volatile long lastEmitAt = 0L;
     private String WAKE_CMD = "";
     private String WINDOW = "";
     private boolean TIMER_ENABLED = false;       // 定时签到模式：开=只在窗口内按当日时刻表逐个签 / 关=全天自动补签
@@ -7822,6 +7824,18 @@ public final class TGAutoSignCore {
      *         调用方应据此提示用户，不要无条件 toast"已发起"。
      */
     private int sendSign(Map<String, Object> entry, AccountManager.Ctx ctx, boolean manual) {
+        return sendSign0(entry, ctx, manual, false);
+    }
+
+    /**
+     * sendSign 的实现（2026-12-29 加 slotClaimed：本条调用是否已经认领过发送槽位）。
+     *
+     * 为什么要「认领」而不是「到点再判断」：Doze 冻结后 27 个 runnable 同一秒执行，
+     * 若每条都只判断「距上次够不够」而不预留，它们会互相看到同一个 lastEmitAt
+     * → 全都认为"不够，延后"→ 到点又同时进来 → 再次全部延后（或全部放行）。
+     * 见 SignLogic.claimEmitSlot 的注释。
+     */
+    private int sendSign0(Map<String, Object> entry, AccountManager.Ctx ctx, boolean manual, boolean slotClaimed) {
         // 2026-11-08 F7：发送开始事件（与"在途写回"配对，用于量化重试盲区）
         try {
             String _id = entryId(entry);
@@ -7878,6 +7892,41 @@ public final class TGAutoSignCore {
             logd("目标 " + id + " 跳过发送（" + SignLogic.skipLabel(_skip) + "）");
             return _skip;
         }
+
+        // ── 2026-12-29 发送节奏闸（跨 Doze 冻结也有效）──
+        //   事故：App 被 Doze 冻结后，trySignAllFor 里 3~10 秒的 postDelayed
+        //   全部到期 → 回前台时 27 个 runnable 在同一秒一起执行（日志实证
+        //   10:01:09，27 条 send 在 169 毫秒内发完）→ Telegram 服务端限流 →
+        //   24 个 bot 的回复没能回来 → sweep 判「bot 未回复」→ 一片待处理。
+        //   修法：真正发送前先**认领一个发送槽位**（SignLogic.claimEmitSlot）。
+        //   认领即生效（后来者排在它后面），所以 27 个一起进来也会被抻成
+        //   每 1.5 秒一条 —— 约 40 秒发完，不再是 169 毫秒内 27 条。
+        if (!slotClaimed) {
+            final long _slotAt;
+            synchronized (TLOCK) {
+                long _nowE = System.currentTimeMillis();
+                long _mine = SignLogic.claimEmitSlot(lastEmitAt, _nowE, SignLogic.MIN_EMIT_GAP_MS);
+                lastEmitAt = _mine;                 // 认领：后来者从 _mine 之后排
+                _slotAt = _mine;
+            }
+            long _wait = SignLogic.emitWaitMs(_slotAt, System.currentTimeMillis());
+            if (_wait > 0L) {
+                logd("发送节奏闸：距上次发出太近，延后 " + _wait + "ms 再发 " + id
+                     + "（防止同秒爆发导致服务端限流）");
+                final Map<String, Object> fEntry = entry;
+                final AccountManager.Ctx fCtx = ctx;
+                final boolean fManual = manual;
+                mainHandler.postDelayed(new Runnable() { @Override public void run() {
+                    try {
+                        // 重排时 slotClaimed=true：槽位已认领，不再认领（否则无限后推）
+                        sendSign0(fEntry, fCtx, fManual, true);
+                    } catch (Throwable _eSG) { noteSwallowed("sendSign.slotRetry", _eSG); }
+                } }, _wait);
+                return SignLogic.SKIP_NONE;     // 已排队，调用方 toast「已发起签到」合理
+            }
+            // 到点就立刻发 → 下面继续走真正发送；lastEmitAt 已在上面认领为「现在」
+        }
+
         // 递归熔断（1.6.1 加的硬闸）：同一 id 在 3 秒内被 sendSign 进入 5 次以上，
         // 说明存在调用环（历史事故：sendSign ↔ onPanelRefreshedForWaiting 互递归，
         // 一秒刷出 6 万条日志）。宁可这次不签，也不能让日志与配额被烧穿。

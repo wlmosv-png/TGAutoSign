@@ -3503,6 +3503,46 @@ public final class SignLogic {
     /** 距发出多久之后，"仍在等"要显示为"未确定"（只影响措辞，绝不用于判定未回复）。 */
     public static final long UNCONFIRMED_AFTER_MS = 90L * 1000L;
 
+    // ══════════════════════════════════════════════════════════════════
+    //  发送节奏闸（2026-12-29 修「App 被 Doze 冻结后一次性 27 条同秒发出」）
+    //
+    //  真机事故（12-28 10:01:09）：`trySignAllFor` 里 3~10 秒的 postDelayed 间隔
+    //  只对「派发时刻」有效。App 在后台被 Doze 冻结 13 分钟，回前台时 27 个
+    //  已到期的 runnable 在同一秒全部执行 → Telegram 服务端限流 →
+    //  24 个 bot 的回复没能回来 → 10:30 sweep 判「bot 未回复」→ 一片待处理。
+    //
+    //  修法：不再依赖 postDelayed 的"派发时刻"，改为**认领发送槽位** ——
+    //  sendSign 真正发出前，从全局 `lastEmitAt` 里认领一个不早于
+    //  `prev + gap` 的时刻（认领即生效，后来的人排在它后面）。
+    //  到点前就延后（postDelayed）重排 —— 跨 Doze 也有效。
+    //
+    //  纯逻辑抽到这里以便单测：claimEmitSlot(prev, now, gap) → 本次应发的时刻。
+    // ══════════════════════════════════════════════════════════════════
+
+    /** 相邻两次「真实发出」的最小间隔。 */
+    public static final long MIN_EMIT_GAP_MS = 1500L;
+
+    /**
+     * 认领一个发送槽位。
+     *
+     * @param prevLastAt 上次认领/发出的时刻（毫秒；0 = 从未）
+     * @param now        现在（毫秒）
+     * @param gap        最小间隔（毫秒）
+     * @return 本次应发的时刻。等于 now 或更早 → 立刻发；晚于 now → 需延后到该时刻。
+     */
+    public static long claimEmitSlot(long prevLastAt, long now, long gap) {
+        if (gap <= 0L) return now;
+        if (prevLastAt <= 0L) return now;              // 第一次：立刻发
+        long floor = prevLastAt + gap;
+        return floor > now ? floor : now;
+    }
+
+    /** 该槽位还需等多久（0 = 立刻可发）。 */
+    public static long emitWaitMs(long slotAt, long now) {
+        long w = slotAt - now;
+        return w > 0L ? w : 0L;
+    }
+
     /**
      * 待处理归因。判据顺序 = **证据 → 明确归类 → 时间**。
      *

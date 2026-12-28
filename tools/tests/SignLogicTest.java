@@ -36,6 +36,7 @@ public final class SignLogicTest {
         navButton();
         extras();
         signGate();
+        emitSlot();
         accountClamp();
         permanentFail();
         sentPhaseLifecycle();
@@ -2036,5 +2037,49 @@ public final class SignLogicTest {
         eq("want 负数→0", Integer.valueOf(SignLogic.resolveSignMinute(-1, win)[0]), Integer.valueOf(0));
     }
 
+    /** 2026-12-29：发送节奏闸（跨 Doze 冻结后 27 条同秒发出的修复）的纯逻辑单测。 */
+    private static void emitSlot() {
+        long GAP = SignLogic.MIN_EMIT_GAP_MS;
+
+        // 第一次（prevLastAt=0）→ 立刻发
+        eq("槽位·首次立刻发", Long.valueOf(SignLogic.claimEmitSlot(0L, 1000L, GAP)), Long.valueOf(1000L));
+        // gap<=0 → 立刻发
+        eq("槽位·gap=0立刻发", Long.valueOf(SignLogic.claimEmitSlot(5000L, 1000L, 0L)), Long.valueOf(1000L));
+        // 距上次足够久 → 立刻发
+        eq("槽位·够久立刻发",
+           Long.valueOf(SignLogic.claimEmitSlot(1000L, 1000L + GAP + 1L, GAP)),
+           Long.valueOf(1000L + GAP + 1L));
+        // 距上次太近 → 延后到 prev+gap
+        eq("槽位·太近顺延",
+           Long.valueOf(SignLogic.claimEmitSlot(1000L, 1000L + GAP - 100L, GAP)),
+           Long.valueOf(1000L + GAP));
+        // 临界：正好等于 prev+gap → 立刻发（不额外等）
+        eq("槽位·临界立刻发",
+           Long.valueOf(SignLogic.claimEmitSlot(1000L, 1000L + GAP, GAP)),
+           Long.valueOf(1000L + GAP));
+
+        // 27 条同秒涌入（同一 now）→ 认领的槽位应被抻成 N 条相隔 GAP（不再同秒）
+        long now = 2_000_000L;
+        long last = 0L;
+        long[] slots = new long[27];
+        for (int i = 0; i < slots.length; i++) {
+            slots[i] = SignLogic.claimEmitSlot(last, now, GAP);
+            last = slots[i];
+        }
+        eq("槽位·27条首条立刻", Long.valueOf(slots[0]), Long.valueOf(now));
+        eq("槽位·27条第2条延后", Long.valueOf(slots[1]), Long.valueOf(now + GAP));
+        eq("槽位·27条第27条", Long.valueOf(slots[26]), Long.valueOf(now + 26L * GAP));
+        // 相邻两条间隔都 >= GAP（没有同秒爆发）
+        boolean ok = true;
+        for (int i = 1; i < slots.length; i++) {
+            if (slots[i] - slots[i - 1] < GAP) { ok = false; break; }
+        }
+        tru("槽位·27条相邻间隔均>=GAP", ok);
+
+        // emitWaitMs：到点=0，未到=差额，已过=0
+        eq("等待·未到", Long.valueOf(SignLogic.emitWaitMs(1000L + GAP, 1000L)), Long.valueOf(GAP));
+        eq("等待·已到", Long.valueOf(SignLogic.emitWaitMs(1000L, 1000L)), Long.valueOf(0L));
+        eq("等待·已过", Long.valueOf(SignLogic.emitWaitMs(1000L, 9999L)), Long.valueOf(0L));
+    }
 
 }
