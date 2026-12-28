@@ -18075,6 +18075,7 @@ public final class TGAutoSignCore {
     private int sweepStalePendingConfirm() {
         int n = 0;
         int nAuto = 0;   // 2026-12-29：自动解除（冷却到期）单独计数 —— 与「跨天残留清理」区分开
+        java.util.TreeSet<Integer> autoRetryAccs = new java.util.TreeSet<Integer>();  // 命中账号（解除后立刻排发送）
         try {
             String today = todayStr();
             // 2026-12-01：删掉未使用的 accN —— 它按 activatedAccounts() 算，
@@ -18147,6 +18148,7 @@ public final class TGAutoSignCore {
                             //   的事实证据（按天存日期），mayMarkNoReply 的证据门要用它
                             //   区分「回复判不出」与「bot 未回复」。清掉会把前者降级成后者。
                             nAuto++;
+                            try { autoRetryAccs.add(Integer.valueOf(accountOfPrefix(prefix))); } catch (Throwable ignored) {}
                             jlog("[自动重试] 待确认已冷却 " + SignLogic.PENDING_AUTO_RETRY_MS / 60000L
                                  + " 分钟且今日发送未满 " + SignLogic.MAX_SEND_ATTEMPTS
                                  + " 次 → 解除待确认（并清 silent 计数），等心跳自动重发：" + id);
@@ -18177,10 +18179,35 @@ public final class TGAutoSignCore {
                 n++;
                 continue;
             }
-            if (n > 0) e.apply();
+            // 2026-12-29：有「自动解除」时必须 commit()（同步落盘）——
+            //   紧接着就要排发送，而发送前的闸（decideSign）要读 opt_/sent_at_/
+            //   pendcfm_ 研判能不能发。apply() 是异步的，马上读到的还是旧值 →
+            //   闸门仍按「待确认」拦下 → 这次解除就白做了。
+            if (nAuto > 0) e.commit(); else if (n > 0) e.apply();
         } catch (Throwable t) { noteSwallowed("sweepStalePendingConfirm", t); }
         if (n > 0) jlog("清理跨天残留的「待确认」标记 " + n + " 个");
-        if (nAuto > 0) jlog("[自动重试] 本轮解除「待确认」" + nAuto + " 个（冷却到期）");
+        if (nAuto > 0) {
+            jlog("[自动重试] 本轮解除「待确认」" + nAuto + " 个（冷却到期）");
+            // 2026-12-29：**不等下一次心跳** —— 窗口外心跳 15 分钟一轮
+            //   （nextTickInterval → TICK_OFFHOURS_MS）。20 分钟冷却到点时
+            //   很容易刚好错过一轮（真机 22:51 到点、22:52 仍无动作）。
+            //   这里解完立刻给命中账号排一次自动批量签，省掉那 15 分钟。
+            try {
+                for (Integer ai : autoRetryAccs) {
+                    final int fAcc2 = ai.intValue();
+                    if (!isAccountEnabled(fAcc2)) continue;
+                    mainHandler.postDelayed(new Runnable() { @Override public void run() {
+                        // force=true ：绕开 decideTrigger 的「自动检查冷却」（AUTO_CHECK_MIN_GAP_MS
+                        //   = 10 分钟）—— 用户刚开过 TG 的话此刻正处在冷却里，
+                        //   force=false 会被判 T_SKIP 直接返回（真机 22:52 就是「按策略跳过
+                        //   （无事可做/冷却中）」）。manual 分支仍会查 sendAttemptsExhausted /
+                        //   retryExhausted / inBackoff / disabled，不会绕掉这些保护。
+                        try { trySignAllFor("自动重试", true, fAcc2); }
+                        catch (Throwable _eAR2) { noteSwallowed("pendingAutoRetry.kick", _eAR2); }
+                    } }, 3000L + (long) (random.nextInt(4000)));
+                }
+            } catch (Throwable _eARk) { noteSwallowed("pendingAutoRetry.kick", _eARk); }
+        }
         return n;
     }
 
