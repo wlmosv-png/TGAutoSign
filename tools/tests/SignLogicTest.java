@@ -2095,9 +2095,18 @@ public final class SignLogicTest {
         // 冷却刚到 → 解除
         tru("待确认·冷却到解除",
             SignLogic.pendingAutoRetryDue(T0, T0 + GAP, 1, 0, 5));
-        // 无时间戳 → 不猜（保守，不解除）
-        tru("待确认·无时间戳不解除",
+        // 无时间戳 + 无兜底起点 → 不猜（保守，不解除）
+        tru("待确认·无时间戳无兜底不解除",
             !SignLogic.pendingAutoRetryDue(0L, T0 + 24 * 60 * 60_000L, 1, 0, 5));
+        // 2026-12-29：无时间戳 + 有当天起点兜底 → 可解除（老数据，否则永远卡死）
+        tru("待确认·老数据用当天零点兜底可解除",
+            SignLogic.pendingAutoRetryDue(0L, T0 + 24 * 60 * 60_000L, 1, 0, 5, T0));
+        // 兜底起点也还没到冷却 → 不解除
+        tru("待确认·兜底起点未到冷却不解除",
+            !SignLogic.pendingAutoRetryDue(0L, T0 + GAP - 1L, 1, 0, 5, T0));
+        // 有真实时间戳时，兜底起点不参与（不被错误地提前放行）
+        tru("待确认·有真实时间戳时兜底不生效",
+            !SignLogic.pendingAutoRetryDue(T0, T0 + GAP - 1L, 1, 0, 5, T0 - 1_000_000L));
         // 今日发送次数用尽 → 不解除（回到「等人处置」）
         tru("待确认·次数用尽不解除",
             !SignLogic.pendingAutoRetryDue(T0, T0 + GAP + 1, SignLogic.MAX_SEND_ATTEMPTS, 0, 5));

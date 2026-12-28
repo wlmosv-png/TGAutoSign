@@ -18112,19 +18112,37 @@ public final class TGAutoSignCore {
                         int _att = sendAttemptsToday(prefix, id);
                         boolean _retryDayToday = today.equals(prefs.getString(kRetryDay(prefix, id), ""));
                         int _retryToday = _retryDayToday ? prefs.getInt(kRetry(prefix, id), 0) : 0;
+                        // 2026-12-29：_pendAt 缺失（老数据，本次才加 pendcfm_at_ 之前标的）
+                        //   → 传 startOfTodayMs() 作保守起点：那天亲手写的 pendcfm_day_
+                        //   就是「今天标的」的证据，冷却必然已过。否则 9056177964 这类
+                        //   遗留待确认永远解不开（真机 12-28 21:16 标、至今卡着）。
+                        long _todayStart = 0L;
+                        try { _todayStart = startOfTodayMs(); } catch (Throwable _eTS2) { noteSwallowed("pendingAutoRetry.todayStart", _eTS2); }
                         if (SignLogic.pendingAutoRetryDue(_pendAt, System.currentTimeMillis(), _att,
-                                                          _retryToday, RETRY_LIMIT)) {
+                                                          _retryToday, RETRY_LIMIT, _todayStart)) {
                             e.remove(k);
                             e.remove(prefix + "pendcfm_day_" + id);
                             e.remove(prefix + "pendcfm_note_" + id);
                             e.remove(prefix + "pendcfm_result_" + id);
                             e.remove(Keys.pendingAt(prefix, id));
-                            // 2026-12-29：**必须连 silent_ 一起清**（与用户手点「重试」的
-                            //   resetRoundStateForRetry 同语义）。
-                            //   不清的话：解除后重发一次仍无回复 → silentN 立刻又 >= 3
-                            //   → 再次打回待确认 → 自动重试只兑现 1 次而不是 3 次。
-                            e.remove(prefix + "silent_" + id);
+                            // 2026-12-29：解除时**必须把「上一轮在途残留」一并清掉**
+                            //   （对齐 resetRoundStateForRetry 的清理口径）。
+                            //   真机实证（22:31:14 解除 → 22:31:18 又被打回）：
+                            //   sweep 只删了 pendcfm 家族，而 opt_/sent_at_ 还是 21:16
+                            //   那次发送的残留 → 同一轮心跳里的 promoteSilentToPendingAll
+                            //   看到「今天发过 + 已过 10 分钟」→ 立刻重新判「bot 未回复」→
+                            //   刚解开的待确认 4 秒后又锁上。自动重试等于白做。
+                            e.remove(Keys.opt(prefix, id));
+                            e.remove(prefix + "sent_at_" + id);
+                            e.remove(Keys.retry(prefix, id));
+                            e.remove(Keys.retryAt(prefix, id));
+                            e.remove(prefix + "retry_day_" + id);
+                            e.remove(prefix + "panelstale_" + id);
+                            e.remove(prefix + "panelstale_day_" + id);
+                            e.remove(Keys.silent(prefix, id));
                             e.remove(prefix + "silent_day_" + id);
+                            e.remove(Keys.answered(prefix, id));
+                            e.remove(Keys.noReplyOk(prefix, id));
                             n++;
                             jlog("[自动重试] 待确认已冷却 " + SignLogic.PENDING_AUTO_RETRY_MS / 60000L
                                  + " 分钟且今日发送未满 " + SignLogic.MAX_SEND_ATTEMPTS
