@@ -695,6 +695,9 @@ public final class TGAutoSignCore {
         if (k.contains("sign") || k.contains("primary") || k.contains("ok")) return Theme.termGreen(c);
         if (k.contains("del") || k.contains("clear") || k.contains("remove") || k.contains("danger")) return Theme.termPink(c);
         if (k.contains("warn")) return Theme.termAmber(c);
+        // 2026-12-29：排除/屏蔽类入口用琥珀 —— 它的语义是「要留意、会被我拦掉」，
+        // 既不是破坏性（粉）也不是普通配置（青）。跟「删除目标」的粉要分开。
+        if (k.contains("exclude") || k.contains("block")) return Theme.termAmber(c);
         return Theme.termCyan(c);
     }
 
@@ -1348,6 +1351,65 @@ public final class TGAutoSignCore {
     private LinearLayout roundProbBox = null;
     private Object roundProbDlg = null;
 
+    /**
+     * 打开某个目标的 Telegram 会话界面（2026-12-29）。
+     *
+     * 为什么要这个：用户看「卡住的目标 / 待处理」列表时，最自然的下一个动作是
+     * 「去那个 bot 的会话里看一眼到底怎么回事」—— 现在只能自己翻聊天列表找。
+     *
+     * 做法（按可靠性降序）：
+     *   ① username → https://t.me/<username>（ACTION_VIEW）
+     *      零反射、任何客户端都通，且失败时系统会提示「没有应用可打开」。
+     *   ② 没有 username 时用 tg://openmessage?user_id=<did>（部分客户端支持）。
+     *   ③ 都不行 → toast 提示，不静默。
+     *
+     * 为什么不用 startActivity 直接启 ChatActivity：
+     *   官方 13.2+ 把 org.telegram.ui.ChatActivity 混淆成 vn，第三方客户端更是
+     *   各不相同（见 TGAutoSignEntry 的注释）—— 拿类名会「时灵时不灵」，
+     *   反而给用户「点了没反应」的坏印象。
+     */
+    private void openTargetChat(long did, String id) {
+        try {
+            String uname = null;
+            try { uname = botUsername(did); } catch (Throwable ignored) {}
+            if (uname == null || uname.length() == 0) {
+                // 兜底：条目里存过的 uname_（botUsername 拿不到时它可能还在）
+                try {
+                    int acc = currentAccount();
+                    if (id != null && id.length() > 0) {
+                        String v = prefs.getString("acc" + acc + "_uname_" + id, "");
+                        if (v != null && v.length() > 0 && !"null".equals(v)) uname = v;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            // 2026-12-29 修（用户反馈「跳浏览器了」）：
+            //   原来优先 https://t.me/<username> → 系统把它当普通网址，
+            //   弹出浏览器选择器（用户：「我有打开浏览器的时间手动打开也够了」）。
+            //   正确做法是走 **Telegram 自己的 tg:// scheme** —— 宿主 manifest 里
+            //   有 <data android:scheme="tg"/> 的 intent-filter，所以它会被
+            //   Telegram 直接接住、在应用内打开会话，不会离开 TG。
+            //   优先级：tg://openmessage?user_id=<did>（有 did 就能用，最稳）
+            //         → tg://resolve?domain=<uname>（did 拿不到时）
+            //         → https://t.me/<uname>（最后兜底）
+            String url = null;
+            if (did > 0) {
+                url = "tg://openmessage?user_id=" + did;
+            } else if (uname != null && uname.length() > 0) {
+                url = "tg://resolve?domain=" + uname;
+            }
+            if (url == null) { toast(Lang.tr("没有这个 bot 的用户名，打不开会话")); return; }
+            android.content.Intent i = new android.content.Intent(
+                    android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            appContext.startActivity(i);
+            jlog("[界面] 打开目标会话 did=" + did + " url=" + url);
+        } catch (Throwable t) {
+            // 没有能处理这个 URL 的应用（或客户端不支持 tg://）→ 明确告诉用户
+            toast(Lang.tf("打不开会话：{0}", String.valueOf(t)));
+            jlog("[界面] 打开目标会话失败 did=" + did + " err=" + t);
+        }
+    }
+
     /** 只渲染「卡住的目标」列表内容到给定容器（可反复调用，不产生新窗口）。 */
     private void renderRoundProblems(final LinearLayout box, final Activity act,
                                      final String prefix, final String accName) {
@@ -1382,6 +1444,13 @@ public final class TGAutoSignCore {
                 card.setBackground(termBorder(act, Theme.termCard(act),
                         Theme.withAlpha(Theme.termAmber(act), 0x33)));
 
+                // 2026-12-29：标题行改成「名字 + 右侧 ›」可点击 → 直接跳到该 bot 的
+                // 会话界面（用户要求：有问题时能一键去看它到底怎么回事）。
+                LinearLayout titleRow = new LinearLayout(act);
+                titleRow.setOrientation(LinearLayout.HORIZONTAL);
+                titleRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                titleRow.setBackground(controlBg(act, 0x00000000));   // 无水波纹也保留可点反馈
+
                 TextView t1 = new TextView(act);
                 t1.setTextSize(Theme.TS_SUBTITLE);
                 t1.setTextColor(Theme.termTxt(act));
@@ -1389,7 +1458,18 @@ public final class TGAutoSignCore {
                 t1.setSingleLine(true);
                 t1.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 t1.setText(targetTitle(rs.did));
-                card.addView(t1);
+                titleRow.addView(t1, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                TextView goChat = new TextView(act);
+                goChat.setTextSize(Theme.TS_CAPTION);
+                goChat.setTextColor(Theme.termCyan(act));
+                goChat.setTypeface(Theme.mono());
+                goChat.setText(Lang.tr("打开会话 ›"));
+                goChat.setPadding(dp(8), dp(2), dp(2), dp(2));
+                titleRow.addView(goChat, new LinearLayout.LayoutParams(-2, -2));
+
+                titleRow.setOnClickListener(v -> openTargetChat(rs.did, rs.id));
+                card.addView(titleRow);
 
                 TextView t2 = new TextView(act);
                 t2.setTextSize(Theme.TS_CAPTION);
@@ -10525,6 +10605,11 @@ public final class TGAutoSignCore {
             addTile(g1, act, "layers", "预设模板", "一键添加", "presets");
             addTile(g1, act, "dice", "emoji 签到", "骰子·表情指令", "emoji_sign");
             addTile(g1, act, "trash", "删除目标", "不可撤销", "del");
+            // 2026-12-29：排除管理从主菜单签到区挪到这里（用户要求）。
+            // 它属于「改配置」而不是「发消息」，所以归配置组，不跟「签全部账号」同组。
+            // 图标用 warn（琥珀=需留意）：原来跟「删除目标」共用 trash，两者并排
+            // 长得一模一样、误触代价又不同（删除不可撤销），必须区分开。
+            addTile(g1, act, "warn", "排除管理", "规则·排除 bot·待添加", "exclude");
 
             // 执行：会立即对外发消息，与配置操作分开、单独分组
             sectionHeader(root, act, "▍执行");
@@ -11216,7 +11301,7 @@ public final class TGAutoSignCore {
         addTile(g1, act, "clock", "今日计划", "几点签·补签", "todayplan");
         addTile(g1, act, "doc", "运行日志", "搜索·筛选·清空", "log");
         addTile(g1, act, "sliders", "设置", "定时·窗口·间隔", "settings");
-        addTile(g1, act, "trash", "排除管理", "规则·排除 bot·待添加", "exclude");
+        addTile(g1, act, "megaphone", "群发文本", "一句话 · 发给多个 bot", "batch_send");
         // 2026-11-12 P0：副标题必须与点进去之后的**同一口径**。
         //   事故：这里用 activatedAccounts()（宿主 getActivatedAccountsCount()，
         //   含未登录的预分配幽灵槽）→ 面板写「4 个账号」，用户实际只登录 2 个；
@@ -13760,6 +13845,7 @@ public final class TGAutoSignCore {
         if ("import".equals(action)) { showImportPicker(act); return; }
         if ("clear_all".equals(action)) { confirmClearAll(act); return; }
         if ("add_text".equals(action)) { showAdd(act); return; }
+        if ("batch_send".equals(action)) { showBatchSend(act); return; }
         if ("add_bot".equals(action)) { showAddChooserBot(act); return; }
         if ("add_group".equals(action)) { showAddGroup(act); return; }
         if ("datastats".equals(action)) { showDataStats(act); return; }
@@ -14334,12 +14420,25 @@ public final class TGAutoSignCore {
             } });
 
             // ── 底部：保存 ─────────────────────────────────────────
+            // 2026-12-29：文案改「保存规则」—— 只有 ① 的规则文本需要手动保存；
+            // ③ 排除整只 bot 与 ④ 待确认是**点了就生效**（picker 里直接写 prefs）。
+            // 原按钮写「保存排除规则」会让人以为上面选的 bot 也得再点一下才存，
+            // 甚至以为没保存就退出 → 反复操作。这里在按钮上方加一行说明。
+            TextView saveTip = new TextView(act);
+            saveTip.setTextSize(Theme.TS_CAPTION);
+            saveTip.setTextColor(Theme.txtMuted(act));
+            saveTip.setTypeface(Theme.text());
+            saveTip.setText(Lang.tr("只有上面这段规则需要点保存；第 ③④ 步选完即生效"));
+            LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(-1, -2);
+            stlp.topMargin = dp(10);
+            box.addView(saveTip, stlp);
+
             Button save = mkBtnPrimary(act);
-            withIconText(act, save, "save", "保存排除规则", Theme.onPrimary(act));
+            withIconText(act, save, "save", "保存规则", Theme.onPrimary(act));
             save.setOnClickListener(new View.OnClickListener(){ @Override public void onClick(View v){
                 LEARN_EXCLUDE = String.valueOf(ex.getText()).trim();
                 prefs.edit().putString(kExclude(), LEARN_EXCLUDE).apply();
-                toast("排除规则已保存");
+                toast("规则已保存");
             } });
             LinearLayout.LayoutParams svlp = new LinearLayout.LayoutParams(-1, -2);
             svlp.topMargin = dp(14);
@@ -14437,7 +14536,12 @@ public final class TGAutoSignCore {
                     card.setBackground(termBorder(act, Theme.termCard(act), Theme.withAlpha(Theme.termCyan(act), 0x22)));
                     card.setPadding(dp(12), dp(10), dp(12), dp(10));
 
-                    /* row 1: bot name */
+                    /* row 1: bot name —— 2026-12-29 改成可点击（右侧「打开会话 ›」）
+                       → 直接跳到该 bot 的会话界面看它到底怎么回事 */
+                    LinearLayout nmRow = new LinearLayout(act);
+                    nmRow.setOrientation(LinearLayout.HORIZONTAL);
+                    nmRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+
                     TextView nm = new TextView(act);
                     nm.setTextSize(Theme.TS_SUBTITLE);
                     nm.setTextColor(Theme.termTxt(act));
@@ -14445,7 +14549,20 @@ public final class TGAutoSignCore {
                     nm.setText(targetTitle(did));
                     nm.setSingleLine(true);
                     nm.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                    card.addView(nm);
+                    nmRow.addView(nm, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                    TextView goChat2 = new TextView(act);
+                    goChat2.setTextSize(Theme.TS_CAPTION);
+                    goChat2.setTextColor(Theme.termCyan(act));
+                    goChat2.setTypeface(Theme.mono());
+                    goChat2.setText(Lang.tr("打开会话 ›"));
+                    goChat2.setPadding(dp(8), dp(2), dp(2), dp(2));
+                    nmRow.addView(goChat2, new LinearLayout.LayoutParams(-2, -2));
+
+                    nmRow.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) { openTargetChat(did, null); }
+                    });
+                    card.addView(nmRow);
 
                     /* row 2: button/command text */
                     if (text.length() > 0) {
@@ -28393,5 +28510,529 @@ public final class TGAutoSignCore {
         box.addView(card3);
 
     }
+
+    // ══════════════════ 批量群发（BatchSend）══════════════════
+    // 设计要点见 BatchSend.java 顶部注释。这里只做三件事：
+    //   ① 发一条群发消息并拿回执（sendBatchOne，用 TL_messages_sendMessage）
+    //   ② 顺序调度整批（startBatchSend，独立线程 + 抖动间隔 + 可取消）
+    //   ③ 界面（showBatchSend：输入一句话 → 勾选 bot → 一键发送 → 进度页）
+    //
+    // 红线（别踩）：
+    //   · 只发给私聊 bot —— 群/频道在 entry 里就过滤掉；
+    //   · 不写签到状态（last_/opt_/retry_/sent_at_/round_ 一个都不碰），
+    //     否则会把被群发的 bot 的签到状态污染成「已发待判」；
+    //   · 模块自己发出的文本必须 markSelfSentText，否则会被 learnFromNetwork
+    //     学成「待添加」目标。
+
+    /** 群发专用：发一条文本，回调里回报 (响应, 错误)。不写任何签到键。 */
+    private void sendBatchOne(final BatchTask task, final int idx, final BatchSend.Recipient r, final long delayMs) {
+        try {
+            final int account = task.account();
+            final Map<String, Object> entry = findEntryById(r.id, account);
+            Object peer = null;
+            if (entry != null) peer = resolveInputPeerAny(entryDid(entry), account, entryPeerKind(entry));
+            if (peer == null) peer = resolveInputPeerAny(r.did, account, "user");
+            if (peer == null) peer = resolveInputPeer(r.did, account);
+            if (peer == null) {
+                task.markFailed(idx, Lang.tr("取不到该 bot 的会话数据（进会话发一条再试）"));
+                return;
+            }
+            Class<?> sendCls = classEx("org.telegram.tgnet.TLRPC$TL_messages_sendMessage");
+            Object req = newTlObject(sendCls);
+            setFieldVal(req, "peer", peer);
+            setFieldVal(req, "message", task.text());
+            setFieldVal(req, "random_id", random.nextLong());
+            // 自己发的文本要登记，否则网络层 hook 会把它学成新目标
+            try { markSelfSentText(account, r.did, task.text()); } catch (Throwable ignored) {}
+            Object cm = staticInvoke(classEx("org.telegram.tgnet.ConnectionsManager"), "getInstance",
+                    new Class<?>[]{int.class}, new Object[]{account});
+            final int fIdx = idx;
+            Object delegate = newRequestDelegate(new InvocationHandler() {
+                @Override public Object invoke(Object p, Method mm, Object[] a) {
+                    if ("run".equals(mm.getName()) && a != null && a.length >= 2) {
+                        final Object resp = a[0], err = a[1];
+                        mainHandler.post(new Runnable() { @Override public void run() {
+                            try {
+                                if (err != null) {
+                                    int code = 0;
+                                    try { Object c = getFieldValSafe(err, "code"); if (c instanceof Number) code = ((Number)c).intValue(); } catch (Throwable ignored) {}
+                                    String label = BatchSend.errorLabel(code);
+                                    String et = "";
+                                    try { et = strOr(getFieldValSafe(err, "text"), ""); } catch (Throwable ignored) {}
+                                    String why = (label != null ? label : "发送失败") + (et.length() > 0 ? "：" + et : "");
+                                    task.markFailed(fIdx, why);
+                                    logw("[群发] " + r.title + " 失败: " + why);
+                                } else {
+                                    int mid = 0;
+                                    try { mid = extractSentMsgId(resp, account); } catch (Throwable ignored) {}
+                                    task.markSent(fIdx, mid);
+                                    logd("[群发] " + r.title + " 已发送 msg=" + mid);
+                                }
+                            } catch (Throwable t) { noteSwallowed("sendBatchOne.cb", t); }
+                            refreshBatchDialog(task);
+                            // 真·完成判定：全部条目都有结果（成功或失败），
+                            // 且只结算一次（finished 闸）。
+                            if (!task.finished() && task.cursor() >= task.size()) {
+                                task.markFinished();
+                                finishBatch(task);
+                                refreshBatchDialog(task);
+                            }
+                        } });
+                    }
+                    return null;
+                }
+            });
+            invoke(cm, "sendRequest",
+                    new Class<?>[]{classEx("org.telegram.tgnet.TLObject"), classEx("org.telegram.tgnet.RequestDelegate")},
+                    new Object[]{req, delegate});
+        } catch (Throwable t) {
+            task.markFailed(idx, Lang.tf("发送异常: {0}", t));
+            logw("[群发] " + (r == null ? "?" : r.title) + " 异常: " + t);
+            refreshBatchDialog(task);
+            if (!task.finished() && task.cursor() >= task.size()) {
+                task.markFinished();
+                finishBatch(task);
+                refreshBatchDialog(task);
+            }
+        }
+    }
+
+    /** 队列式发送：串行、带抖动间隔、可取消。返回是否真的启动了。 */
+    private boolean startBatchSend(final BatchTask task) {
+        if (task == null || task.size() == 0) return false;
+        if (BatchTask.current() != null && !BatchTask.current().finished()) {
+            toast(Lang.tr("上一次群发还没结束，先等它完成或取消"));
+            return false;
+        }
+        BatchTask.setCurrent(task);
+        Thread th = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    for (int i = 0; i < task.size(); i++) {
+                        if (task.cancelled()) break;
+                        final BatchSend.Recipient r = new BatchSend.Recipient(
+                                task.get(i).id, task.get(i).did, task.get(i).title, "user");
+                        long d = BatchSend.delayFor(i);
+                        try { if (d > 0) Thread.sleep(d); } catch (InterruptedException ie) { break; }
+                        if (task.cancelled()) break;
+                        final int idx = i;
+                        mainHandler.post(new Runnable() { @Override public void run() {
+                            try { sendBatchOne(task, idx, r, 0L); } catch (Throwable t) { noteSwallowed("batch.send", t); }
+                            refreshBatchDialog(task);
+                        } });
+                    }
+                } catch (Throwable t) { noteSwallowed("startBatchSend", t); }
+                // 2026-12-28 修：这里**不要**直接 markFinished。
+                // 原实现让「循环结束」= 「任务完成」，但此时最后几条的 sendRequest
+                // 回调还没回来（每条间隔 3~5s，是异步的），于是界面立刻显示
+                // 「已完成」而条目仍是「排队中」—— 用户看到的就是「一直排队」。
+                // 完成只能由「全部条目都有结果」这个事实触发（见 sendBatchOne 回调）。
+                refreshBatchDialog(task);
+            }
+        }, "tgas-batch-send");
+        try { th.setDaemon(true); } catch (Throwable ignored) {}
+        th.start();
+        return true;
+    }
+
+    /** 当前正在展示的群发进度任务（用于跨线程刷新判归属；null = 没打开）。 */
+    private volatile BatchTask batchDlgTask = null;
+
+    /**
+     * 进度刷新：如果在看这张任务，就重画列表与统计行。
+     *
+     * 2026-12-28 修：原来判 `batchDlg == null` 就 return —— 但该字段只在
+     * showDialog 返回 Dialog 时才赋值，而且 showDialog 内部的 pushDlg 会
+     * 覆盖 onDismissListener（同一个 Dialog 只允许一个监听器），导致关闭
+     * 后字段清不掉 / 没赋值时整个刷新被跳过。现在**以视图还在窗口上为准**：
+     * batchProgressList 非 null 且 attached，就说明进度页还开着。
+     */
+    private void refreshBatchDialog(final BatchTask task) {
+        try {
+            if (task == null || task != batchDlgTask) return;
+            final LinearLayout list = batchProgressList;
+            if (list == null) return;
+            if (!isAttachedToWindow(list)) return;   // 对话框已关 → 不刷
+            rebuildBatchDialog(task);
+        } catch (Throwable t) { noteSwallowed("refreshBatchDialog", t); }
+    }
+
+    /** 视图是否还挂在窗口上（对话框已关会返回 false）。 */
+    private static boolean isAttachedToWindow(android.view.View v) {
+        try {
+            if (v == null) return false;
+            if (v.isAttachedToWindow()) return true;
+            android.view.ViewParent p = v.getParent();
+            while (p != null) {
+                if (p instanceof android.view.View && ((android.view.View) p).isAttachedToWindow()) return true;
+                p = p.getParent();
+            }
+            return false;
+        } catch (Throwable t) { return false; }
+    }
+
+    /** 一轮结束：汇总一条 toast + 一句日志。 */
+    private void finishBatch(final BatchTask task) {
+        try {
+            int[] c = task.tally();
+            String msg = task.cancelled()
+                    ? Lang.tf("群发已取消：成功 {0} · 失败 {1}", c[0], c[1])
+                    : Lang.tf("群发完成：成功 {0} · 失败 {1}", c[0], c[1]);
+            toast(msg);
+            jlog("[群发] " + msg + " · 目标 " + task.size() + " 个 · 账号=" + accountLabel(task.account()));
+        } catch (Throwable ignored) {}
+    }
+
+    // ── 群发界面 ────────────────────────────────────────────────
+    // 结构（从下往上）：
+    //   showBatchSend  →  composeBatch（输入一句话 + 勾选 bot + 发送）
+    //                   ↘ 确认对话框 → 建 BatchTask → startBatchSend
+    //                   ↘ 进度对话框（rebuildBatchDialog 逐条刷新）
+
+    /** 进度页的列表容器：重画时只替换它的子视图，不重建整个对话框。 */
+    private volatile LinearLayout batchProgressList = null;
+    private volatile TextView batchProgressHead = null;
+
+    /** 进度对话框（打开 = 监视一个 BatchTask）。 */
+    private void showBatchProgress(final Activity act, final BatchTask task) {
+        LinearLayout box = new LinearLayout(act);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Theme.dp(act, 14), Theme.dp(act, 8), Theme.dp(act, 14), Theme.dp(act, 8));
+
+        // 顶部：一句话预览（被发给所有人，加引号区分「这是内容」）
+        TextView txt = new TextView(act);
+        txt.setTextSize(Theme.TS_BODY);
+        txt.setTextColor(Theme.termTxt(act));
+        txt.setTypeface(Theme.mono());
+        String t = task.text();
+        if (t.length() > 64) t = t.substring(0, 64) + "…";
+        txt.setText("- " + t + " -");
+        txt.setPadding(Theme.dp(act, 6), 0, Theme.dp(act, 6), Theme.dp(act, 8));
+        box.addView(txt);
+
+        TextView head = new TextView(act);
+        head.setTextSize(Theme.TS_CAPTION);
+        head.setTextColor(Theme.termMuted(act));
+        head.setTypeface(Theme.mono());
+        box.addView(head);
+        batchProgressHead = head;
+
+        LinearLayout list = new LinearLayout(act);
+        list.setOrientation(LinearLayout.VERTICAL);
+        box.addView(list);
+        batchProgressList = list;
+
+        // 底部：取消（只有进行中才可点）
+        LinearLayout foot = new LinearLayout(act);
+        foot.setOrientation(LinearLayout.HORIZONTAL);
+        foot.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        foot.setPadding(0, Theme.dp(act, 10), 0, 0);
+        Button cancel = mkBtn(act);
+        withIconText(act, cancel, "x", "取消剩余");
+        cancel.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                task.cancel();
+                // 取消后：未发出的条永远停在 QUEUED，cursor() 追不上 size() ——
+                // 若不主动收尾，界面会一直停在「发送中」。这里立刻结算一次。
+                if (!task.finished()) {
+                    task.markFinished();
+                    finishBatch(task);
+                }
+                rebuildBatchDialog(task);
+            }
+        });
+        foot.addView(cancel, new LinearLayout.LayoutParams(0, -2, 1f));
+        box.addView(foot);
+
+        android.widget.ScrollView scv = new android.widget.ScrollView(act);
+        scv.addView(box);
+        // 注意：showDialog 内部的 pushDlg 会覆盖同一个 Dialog 的 dismiss 监听器，
+        // 所以这里不靠 onClose 清理 —— 刷新改用「视图是否还挂在窗口上」判断。
+        showDialog(act, "群发进度", scv, "关闭");
+        batchDlgTask = task;
+        rebuildBatchDialog(task);
+    }
+
+    /** 逐条重画进度（同一任务）。dialog 关掉后自动停止刷新。 */
+    private void rebuildBatchDialog(final BatchTask task) {
+        try {
+            final LinearLayout list = batchProgressList;
+            final TextView head = batchProgressHead;
+            if (list == null || task == null || batchDlgTask != task) return;
+            if (!isAttachedToWindow(list)) return;   // 对话框已关：不再重画
+            final Activity act = (Activity) list.getContext();
+            final int[] c = task.tally();
+            final int total = task.size();
+            final int done = c[0] + c[1];
+            final int cur = task.cursor();
+            if (head != null) {
+                String st = task.cancelled() ? "已取消" : (task.finished() ? "已完成" : "发送中");
+                head.setText(Lang.tf("第 {0}/{1} 条 · 成功 {2} · 失败 {3} · {4}",
+                        Math.min(cur, total), total, c[0], c[1], st));
+            }
+            list.removeAllViews();
+            java.util.List<BatchTask.Item> snap = task.snapshot();
+            for (int i = 0; i < snap.size(); i++) {
+                final BatchTask.Item it = snap.get(i);
+                LinearLayout row = new LinearLayout(act);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                row.setPadding(Theme.dp(act, 4), Theme.dp(act, 7), Theme.dp(act, 4), Theme.dp(act, 7));
+
+                // 状态点
+                TextView dot = new TextView(act);
+                dot.setTextSize(Theme.TS_CAPTION);
+                dot.setTypeface(Theme.mono());
+                int col = it.isSent() ? Theme.termGreen(act)
+                        : it.isFailed() ? Theme.termPink(act) : Theme.termMuted(act);
+                dot.setTextColor(col);
+                dot.setText(it.isSent() ? "●" : (it.isFailed() ? "✕" : "○"));
+                dot.setPadding(0, 0, Theme.dp(act, 8), 0);
+                row.addView(dot, new LinearLayout.LayoutParams(-2, -2));
+
+                // 名字 + 状态
+                LinearLayout mid = new LinearLayout(act);
+                mid.setOrientation(LinearLayout.VERTICAL);
+                TextView nm = new TextView(act);
+                nm.setTextSize(Theme.TS_BODY);
+                nm.setTextColor(it.isFailed() ? Theme.termMuted(act) : Theme.termTxt(act));
+                nm.setTypeface(Theme.mono());
+                nm.setSingleLine(true);
+                nm.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                nm.setText(it.title == null || it.title.length() == 0 ? ("#" + it.did) : it.title);
+                mid.addView(nm);
+                TextView sub = new TextView(act);
+                sub.setTextSize(Theme.TS_CAPTION);
+                sub.setTextColor(it.isFailed() ? Theme.termPink(act) : Theme.termMuted(act));
+                sub.setTypeface(Theme.text());
+                sub.setSingleLine(true);
+                sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                sub.setText(it.isFailed() ? (it.err == null ? Lang.tr("失败") : it.err)
+                        : (it.isSent() ? Lang.tr("已发送") : Lang.tr("排队中")));
+                mid.addView(sub);
+                row.addView(mid, new LinearLayout.LayoutParams(0, -2, 1f));
+                list.addView(row);
+
+                View div = new View(act);
+                div.setBackgroundColor(Theme.line(act));
+                list.addView(div, new LinearLayout.LayoutParams(-1, 1));
+            }
+            if (done >= total && total > 0) {
+                // 全部收尾：把取消按钮换成完成提示
+                if (head != null) {
+                    head.setText(Lang.tf("全部完成 · 成功 {0} · 失败 {1}", c[0], c[1]));
+                }
+            }
+        } catch (Throwable t) { noteSwallowed("rebuildBatchDialog", t); }
+    }
+
+    /** 群发入口：一句话 + 勾选 bot + 一键发送。 */
+    private void showBatchSend(final Activity act) {
+        if (act == null) { toast("请在 TG 界面使用 /jmb"); return; }
+        // 上一条还在跑：直接切到进度页（而不是让用户以为点没反应）
+        BatchTask running = BatchTask.current();
+        if (running != null && !running.finished()) { showBatchProgress(act, running); return; }
+
+        final int account = currentAccount();
+        final List<Map<String, Object>> all = new ArrayList<Map<String, Object>>();
+        try { loadTargetsInto(accountPrefix(account), all); } catch (Throwable ignored) {}
+        // 只留私聊 bot（群/频道一律不参与群发）
+        final List<BatchSend.Recipient> pool = new ArrayList<BatchSend.Recipient>();
+        final List<Map<String, Object>> raw = new ArrayList<Map<String, Object>>();
+        for (Map<String, Object> m : all) {
+            if ("chat".equals(entryPeerKind(m))) continue;
+            long did = entryDid(m);
+            if (did <= 0) continue;
+            String title = targetTitle(did);
+            pool.add(new BatchSend.Recipient(entryId(m), did, title, "user"));
+            raw.add(m);
+        }
+        if (pool.isEmpty()) {
+            toast(Lang.tr("当前账号还没有私聊 bot 目标，先去「添加目标」加几个"));
+            return;
+        }
+
+        LinearLayout box = new LinearLayout(act);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Theme.dp(act, 14), Theme.dp(act, 8), Theme.dp(act, 14), Theme.dp(act, 8));
+
+        // ① 一句话输入（多行，等宽——和项目整体终端风一致）
+        sectionHeader(box, act, "发送内容");
+        final EditText input = adInput(act, "例如：今天有空吗？", 3);
+        input.setMinLines(2);
+        input.setMaxLines(5);
+        box.addView(input, new LinearLayout.LayoutParams(-1, -2));
+
+        final TextView count = new TextView(act);
+        count.setTextSize(Theme.TS_CAPTION);
+        count.setTextColor(Theme.termMuted(act));
+        count.setTypeface(Theme.mono());
+        count.setPadding(Theme.dp(act, 4), Theme.dp(act, 4), 0, 0);
+        count.setText(Lang.tf("0 / {0} 字", BatchSend.MAX_TEXT));
+        box.addView(count);
+
+        // ② 收件人
+        sectionHeader(box, act, "发给谁");
+        final TextView picked = new TextView(act);
+        picked.setTextSize(Theme.TS_CAPTION);
+        picked.setTextColor(Theme.termMuted(act));
+        picked.setTypeface(Theme.mono());
+        picked.setText(Lang.tf("已选 0 / {0} 个 bot", pool.size()));
+        picked.setPadding(Theme.dp(act, 2), 0, 0, Theme.dp(act, 6));
+        box.addView(picked);
+
+        final List<android.widget.CheckBox> cbs = new ArrayList<android.widget.CheckBox>();
+        final Runnable refreshPicked = new Runnable() {
+            @Override public void run() {
+                int n = 0;
+                for (android.widget.CheckBox c : cbs) if (c.isChecked()) n++;
+                picked.setText(Lang.tf("已选 {0} / {1} 个 bot", n, pool.size()));
+                picked.setTextColor(n > 0 ? Theme.termCyan(act) : Theme.termMuted(act));
+            }
+        };
+
+        for (int i = 0; i < pool.size(); i++) {
+            final BatchSend.Recipient r = pool.get(i);
+            android.widget.CheckBox cb = new android.widget.CheckBox(act);
+            String label = (r.title == null || r.title.length() == 0 ? String.valueOf(r.did) : r.title)
+                    + "  (" + r.did + ")";
+            cb.setText(label);
+            cb.setTextSize(Theme.TS_SECOND);
+            cb.setTextColor(Theme.termTxt(act));
+            cb.setTypeface(Theme.mono());
+            cb.setPadding(Theme.dp(act, 4), Theme.dp(act, 6), Theme.dp(act, 4), Theme.dp(act, 6));
+            cb.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean on) { refreshPicked.run(); }
+            });
+            // 默认全选？不 —— 默认一个都不选，避免用户没看清就全发。
+            cbs.add(cb);
+        }
+
+        // 工具行：全选 / 全不选
+        LinearLayout tools = new LinearLayout(act);
+        tools.setOrientation(LinearLayout.HORIZONTAL);
+        tools.setPadding(0, 0, 0, Theme.dp(act, 4));
+        Button selAll = mkBtn(act);
+        selAll.setText(Lang.tr("全选"));
+        selAll.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { for (android.widget.CheckBox c : cbs) c.setChecked(true); refreshPicked.run(); }
+        });
+        Button selNone = mkBtn(act);
+        selNone.setText(Lang.tr("全不选"));
+        selNone.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { for (android.widget.CheckBox c : cbs) c.setChecked(false); refreshPicked.run(); }
+        });
+        tools.addView(selAll, new LinearLayout.LayoutParams(0, -2, 1f));
+        tools.addView(new android.widget.Space(act), new LinearLayout.LayoutParams(Theme.dp(act, 8), 1));
+        tools.addView(selNone, new LinearLayout.LayoutParams(0, -2, 1f));
+        box.addView(tools);
+
+        android.widget.ScrollView listScroll = new android.widget.ScrollView(act);
+        LinearLayout listBox = new LinearLayout(act);
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        for (android.widget.CheckBox c : cbs) listBox.addView(c);
+        listScroll.addView(listBox);
+        int listH = Math.min(Theme.dp(act, 240), Theme.dp(act, 46 * Math.min(cbs.size(), 6)));
+        box.addView(listScroll, new LinearLayout.LayoutParams(-1, listH));
+
+        // ③ 发送按钮
+        Button send = mkBtnPrimary(act);
+        withIconText(act, send, "bolt", "发送", Theme.onPrimary(act));
+        send.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                final String text = input.getText() == null ? "" : input.getText().toString();
+                String prob = BatchSend.textProblem(text);
+                if (prob != null) { toast(Lang.tr(prob)); return; }
+                List<BatchSend.Recipient> chosen = new ArrayList<BatchSend.Recipient>();
+                for (int i = 0; i < cbs.size(); i++) if (cbs.get(i).isChecked()) chosen.add(pool.get(i));
+                List<BatchSend.Recipient> finalList = BatchSend.toRecipients(chosen);
+                if (finalList.isEmpty()) { toast(Lang.tr("还没勾选任何 bot")); return; }
+                confirmBatchSend(act, text, finalList);
+            }
+        });
+        box.addView(send);
+
+        // 一段提示（说明只发私聊 bot、有间隔）
+        TextView tip = new TextView(act);
+        tip.setTextSize(Theme.TS_CAPTION);
+        tip.setTextColor(Theme.termMuted(act));
+        tip.setTypeface(Theme.text());
+        tip.setPadding(0, Theme.dp(act, 8), 0, 0);
+        tip.setText(Lang.tr("只发私聊 bot，不发群。每条间隔几秒，避免触发限流。"));
+        box.addView(tip);
+
+        // 输入框字数计数
+        input.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(android.text.Editable e) {
+                int n = e == null ? 0 : e.length();
+                count.setText(Lang.tf("{0} / {1} 字", n, BatchSend.MAX_TEXT));
+                count.setTextColor(n > BatchSend.MAX_TEXT ? Theme.termPink(act) : Theme.termMuted(act));
+            }
+        });
+
+        showDialog(act, "群发文本", box, "关闭");
+    }
+
+    /** 确认后：建任务 → 起线程 → 切进度页。 */
+    private void confirmBatchSend(final Activity act, final String text, final List<BatchSend.Recipient> list) {
+        // 二次确认：把「发给谁」完整列出来（不只显示 N 个）
+        StringBuilder names = new StringBuilder();
+        int show = Math.min(list.size(), 12);
+        for (int i = 0; i < show; i++) {
+            BatchSend.Recipient r = list.get(i);
+            if (names.length() > 0) names.append("\n");
+            names.append("· ").append(r.title == null || r.title.length() == 0 ? ("#" + r.did) : r.title);
+        }
+        if (list.size() > show) names.append("\n· …还有 ").append(list.size() - show).append(" 个");
+
+        LinearLayout box = new LinearLayout(act);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Theme.dp(act, 16), Theme.dp(act, 8), Theme.dp(act, 16), Theme.dp(act, 8));
+
+        TextView q = new TextView(act);
+        q.setTextSize(Theme.TS_BODY);
+        q.setTextColor(Theme.termTxt(act));
+        q.setTypeface(Theme.mono());
+        String shown = text.length() > 80 ? text.substring(0, 80) + "…" : text;
+        q.setText(Lang.tf("将向 {0} 个 bot 发送：\n{1}", list.size(), shown));
+        box.addView(q);
+
+        TextView who = new TextView(act);
+        who.setTextSize(Theme.TS_CAPTION);
+        who.setTextColor(Theme.termMuted(act));
+        who.setTypeface(Theme.mono());
+        who.setText(names.toString());
+        who.setPadding(0, Theme.dp(act, 8), 0, Theme.dp(act, 8));
+        box.addView(who);
+
+        TextView est = new TextView(act);
+        est.setTextSize(Theme.TS_CAPTION);
+        est.setTextColor(Theme.termCyan(act));
+        est.setTypeface(Theme.mono());
+        est.setText(Lang.tf("预计耗时约 {0} 秒 · 期间可取消", BatchSend.estimateSeconds(list.size())));
+        box.addView(est);
+
+        Button go = mkBtnPrimary(act);
+        withIconText(act, go, "bolt", "确认发送", Theme.onPrimary(act));
+        go.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    final BatchTask task = new BatchTask(System.currentTimeMillis(), text, accountOfCurrent());
+                    for (BatchSend.Recipient r : list) task.add(r.id, r.did, r.title);
+                    showBatchProgress(act, task);
+                    startBatchSend(task);
+                } catch (Throwable t) {
+                    toast(Lang.tf("群发启动失败: {0}", t));
+                }
+            }
+        });
+        box.addView(go);
+        showDialog(act, "确认群发", box, "取消");
+    }
+
+    /** 当前账号（确认后任务钉死账号，执行时不再读 currentAccount）。 */
+    private int accountOfCurrent() { return currentAccount(); }
 
 }

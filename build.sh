@@ -161,6 +161,29 @@ if [ "${TGAS_SKIP_LOGROT:-0}" != 1 ]; then
   fi
 fi
 
+# ── 批量群发纯逻辑测试组（2026-12-15 新增）──
+# BatchSend（收件人过滤/去重/上限、文本校验、节奏、错误分类）
+# BatchTask（任务状态机、取消、快照副本）—— 都是纯 JVM 类，不碰 Android。
+# 跳过：TGAS_SKIP_BATCH=1
+if [ "${TGAS_SKIP_BATCH:-0}" != 1 ]; then
+  echo "== 批量群发纯逻辑测试组 =="
+  _bcls="${TMPDIR:-/tmp}/tgas-bcls-$$"
+  rm -rf "$_bcls"; mkdir -p "$_bcls"
+  _bsrc="$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign"
+  if javac -nowarn -encoding UTF-8 -d "$_bcls" \
+        "$_bsrc/BatchSend.java" "$_bsrc/BatchTask.java" \
+        "$TGAS_SRC/tools/tests/BatchSendTest.java" 2>&1; then
+    if ! java -cp "$_bcls" io.github.wlmosv_png.tgautosign.BatchSendTest; then
+      rm -rf "$_bcls"
+      echo "FATAL: 批量群发纯逻辑测试组失败（临时跳过：TGAS_SKIP_BATCH=1）" >&2; exit 1
+    fi
+    rm -rf "$_bcls"
+  else
+    rm -rf "$_bcls"
+    echo "FATAL: 批量群发纯逻辑测试组编译失败（临时跳过：TGAS_SKIP_BATCH=1）" >&2; exit 1
+  fi
+fi
+
 # ── 跨天状态泄漏 / 判定词顺序 单测（2026-11-12 P0，事故驱动）──
 # 事故：① 回复尾部带「📝 使用说明」→ 整条判「回复判不出」
 #        （真机 7999853294 / 8353929739，prefs 里 last_unk_ 有原始回复）；

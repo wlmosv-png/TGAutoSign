@@ -24,7 +24,26 @@ final class Icons {
     private Icons() {}
 
     /** 默认线宽（24 网格单位）。调细只减小视觉重量，不改图形几何。 */
-    static final float DEF_STROKE = 1.35f;
+    static final float DEF_STROKE = 1.20f;
+
+    /**
+     * 线宽随显示尺寸的补偿系数（2026-12-29）。
+     *
+     * 这是「图标看起来太粗」的根因：24 格的图形被画到 20dp 时，unit = 20/24 = 0.83，
+     * 线宽 1.35 随之变成 1.12dp —— 但 20dp 的面积比 24dp 小 30%，同样的绝对线宽
+     * 在视觉上占比更大，于是「显粗、发白、糊成一坨」。
+     *
+     * 正确的做法是让线宽有**最小视觉占比下限**：小尺寸时再收一档。
+     * 24dp 及以上不补偿（按原样）；18~22dp 收 12%；14~17dp 收 18%；
+     * 13dp 以下再收一档。系数跟着尺寸走，和调用点无关，改一处全站生效。
+     */
+    static float strokeScale(float sizeDp) {
+        if (sizeDp >= 23f) return 1.0f;
+        if (sizeDp >= 18f) return 0.90f;
+        if (sizeDp >= 14f) return 0.84f;
+        if (sizeDp >= 11f) return 0.78f;
+        return 0.72f;
+    }
 
     /** 已知图标名（用于区分"该画图标"与"就写这个字"） */
     private static final java.util.Set<String> NAMES = new java.util.HashSet<>(java.util.Arrays.asList(
@@ -140,8 +159,13 @@ final class Icons {
                 circle(s, 12f, 12f, 8.2f);
                 break;
             case "doc":
-                poly(s, new float[]{7f, 3f, 14.5f, 3f, 19f, 7.5f, 19f, 21f, 7f, 21f}, true);
-                poly(s, new float[]{14.5f, 3f, 14.5f, 7.5f, 19f, 7.5f}, false);
+                // 2026-12-29 重绘：原版只有「方框+折角」，与 calendar/book/receipt
+                // 在 20dp 下同样是个方框 —— 用户反馈「很多图标重复」就指这个。
+                // 现在折角更大并补两条内容线，一眼是「文档」而不是「容器」。
+                poly(s, new float[]{6.5f, 3f, 13.5f, 3f, 19.5f, 9f, 19.5f, 21f, 6.5f, 21f}, true);
+                poly(s, new float[]{13.5f, 3f, 13.5f, 9f, 19.5f, 9f}, false);
+                poly(s, new float[]{10f, 13.5f, 16.5f, 13.5f}, false);
+                poly(s, new float[]{10f, 17f, 14.5f, 17f}, false);
                 break;
             case "sliders":
                 poly(s, new float[]{4.5f, 8.5f, 19.5f, 8.5f}, false);
@@ -176,10 +200,15 @@ final class Icons {
                 poly(s, new float[]{4f, 17.5f, 12f, 21.5f, 20f, 17.5f}, false);
                 break;
             case "receipt":
+                // 2026-12-29：与 doc 一样被读成「方框」。锯齿底边保留（收据特征），
+                // 上面的线改成两段短横（金额行），再加一条右对齐的短横（合计）。
                 poly(s, new float[]{6f, 3f, 18f, 3f, 18f, 21.5f, 16.5f, 19.8f, 15f, 21.5f, 13.5f, 19.8f,
                         12f, 21.5f, 10.5f, 19.8f, 9f, 21.5f, 7.5f, 19.8f, 6f, 21.5f}, true);
-                poly(s, new float[]{9f, 8f, 15f, 8f}, false);
-                poly(s, new float[]{9f, 12f, 15f, 12f}, false);
+                poly(s, new float[]{9f, 7.5f, 15f, 7.5f}, false);
+                poly(s, new float[]{9f, 11f, 12f, 11f}, false);
+                poly(s, new float[]{14f, 11f, 15f, 11f}, false);
+                poly(s, new float[]{9f, 14f, 12f, 14f}, false);
+                poly(s, new float[]{14f, 14f, 15f, 14f}, false);
                 break;
             case "upload":
                 poly(s, new float[]{5f, 20.5f, 19f, 20.5f}, false);
@@ -341,11 +370,14 @@ final class Icons {
                 poly(s, new float[]{17.5f, 6.5f, 6.5f, 17.5f}, false);
                 break;
             case "calendar":
+                // 2026-12-29 重绘：原来下半部只有一个圆点，读作「空白画布 + 点」。
+                // 改成 2x2 小格（每格一个点），才读作「有日期的日历」。
                 poly(s, new float[]{4f, 6f, 20f, 6f, 20f, 20.5f, 4f, 20.5f}, true);
                 poly(s, new float[]{4f, 10.5f, 20f, 10.5f}, false);
                 poly(s, new float[]{8.5f, 3f, 8.5f, 7.5f}, false);
                 poly(s, new float[]{15.5f, 3f, 15.5f, 7.5f}, false);
-                dot(f, 12f, 15.8f, 1.75f);
+                dot(f, 9f, 14.2f, 1.5f); dot(f, 15f, 14.2f, 1.5f);
+                dot(f, 9f, 17.6f, 1.5f); dot(f, 15f, 17.6f, 1.5f);
                 break;
             // ── 今日状态四态（2026-10-01）──
             // 设计约定：统一 24 网格、与既有图标同线宽，**纯几何、不含文字/emoji**，
@@ -406,7 +438,8 @@ final class Icons {
         G g = spec(name);
         if (g == null) return null;
         int px = Theme.dp(c, dpSize);
-        return new IconDrawable(g, px, color, stroke);
+        // 2026-12-29：小尺寸补偿（见 strokeScale 的注释）
+        return new IconDrawable(g, px, color, stroke * strokeScale(dpSize));
     }
 
     /**
@@ -928,7 +961,11 @@ final class Icons {
             strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
             strokePaint.setStyle(Paint.Style.STROKE);
             strokePaint.setColor(color);
-            strokePaint.setStrokeWidth(Math.max(1f, strokeW * unit));
+            // 2026-12-29：下限 1f → 0.7f。
+            // 原来 max(1f, ...) 把 20dp 及以下的线宽**一律兜到 1px** ——
+            // 「小图标也不许更细」正是它显粗的根因之一：11dp 的图标也画 1px 线，
+            // 视觉上等于 24dp 图标用 2.2px。0.7px 在 3x 屏≈2.1 物理像素，仍清晰。
+            strokePaint.setStrokeWidth(Math.max(0.7f, strokeW * unit));
             strokePaint.setStrokeCap(Paint.Cap.ROUND);
             strokePaint.setStrokeJoin(Paint.Join.ROUND);
             fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -936,9 +973,18 @@ final class Icons {
             fillPaint.setColor(color);
         }
 
+        /** 绘制时把 24 格图面整体内缩的系数（2026-12-29）。
+         *  很多图标的坐标贴到 3~21.5，在 24 格里只剩 1.5~3 的边距 —— 再叠上
+         *  线宽，矛盾的是「线越粗越显得图形顶到框」。统一内缩 0.93 让四周
+         *  至少留出 1.5 格的呼吸空间，观感立刻松下来。 */
+        static final float INSET = 0.93f;
+
         @Override public void draw(Canvas canvas) {
             int save = canvas.save();
-            canvas.scale(unit, unit);
+            // 先平移到中心、缩 0.93、再回到 24 格坐标系画（== 图形整体内缩）
+            canvas.translate(sizePx / 2f, sizePx / 2f);
+            canvas.scale(unit * INSET, unit * INSET);
+            canvas.translate(-12f, -12f);
             if (!strokePath.isEmpty()) canvas.drawPath(strokePath, strokePaint);
             if (!fillPath.isEmpty()) canvas.drawPath(fillPath, fillPaint);
             canvas.restoreToCount(save);
