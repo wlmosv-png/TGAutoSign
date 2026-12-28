@@ -18202,7 +18202,11 @@ public final class TGAutoSignCore {
                         //   force=false 会被判 T_SKIP 直接返回（真机 22:52 就是「按策略跳过
                         //   （无事可做/冷却中）」）。manual 分支仍会查 sendAttemptsExhausted /
                         //   retryExhausted / inBackoff / disabled，不会绕掉这些保护。
-                        try { trySignAllFor("自动重试", true, fAcc2); }
+                        // ★ 必须 4 参 + skipSigned=true（与「手动全部」按钮同口径）：
+                        //   3 参版 skipSigned=false → manual 分支放行「今天已签」的目标
+                        //   → **整账号当天签过的全部被重发**（真机 22:56:26 实测 10 条）。
+                        //   force=true 只是为了绕开「自动检查冷却」，不能连 skipSigned 一起放掉。
+                        try { trySignAllFor("自动重试", true, fAcc2, true); }
                         catch (Throwable _eAR2) { noteSwallowed("pendingAutoRetry.kick", _eAR2); }
                     } }, 3000L + (long) (random.nextInt(4000)));
                 }

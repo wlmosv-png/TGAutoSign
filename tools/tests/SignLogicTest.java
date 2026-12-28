@@ -39,6 +39,7 @@ public final class SignLogicTest {
         emitSlot();
         pendingAutoRetry();
         pendingAtWrittenEverywhere();
+        forcedBatchMustSkipSigned();
         accountClamp();
         permanentFail();
         sentPhaseLifecycle();
@@ -2153,6 +2154,57 @@ public final class SignLogicTest {
             }
         }
         tru("每处 pendcfm_ 置位都写了 pendcfm_at_（共 " + sites + " 处）", sites >= 4 && missing == 0);
+    }
+
+    /**
+     * 2026-12-29 回归守卫（真机血案：17 条重复发送，22:56:26–22:58:17）。
+     *
+     * `trySignAllFor(reason, force=true, acc)` —— 3 参版 → skipSigned=false →
+     * decideSign 的 manual 分支**放行「今天已签」的目标** → 整账号当天签过的
+     * 全部被重发。自动重试那次就是这么把 17 个目标全刷了一遍。
+     *
+     * 规则：**凡是 force=true 的调用，第 4 参必须显式给 skipSigned=true**。
+     * （force=false 的自动路径走非 manual 分支，skipSigned 无所谓，不在此列。）
+     */
+    private static void forcedBatchMustSkipSigned() {
+        String src = readSrc("app/src/main/java/io/github/wlmosv_png/tgautosign/TGAutoSignCore.java");
+        int checked = 0, bad = 0;
+        int i = 0;
+        while ((i = src.indexOf("trySignAllFor(", i)) >= 0) {
+            int lineStart = src.lastIndexOf('\n', i) + 1;
+            int lineEnd = src.indexOf('\n', i);
+            String line = src.substring(lineStart, lineEnd < 0 ? src.length() : lineEnd);
+            // 跳过方法声明（返回类型 int 的那几行）
+            if (line.contains("int trySignAllFor(") || line.contains("return trySignAllFor(")) {
+                i += 14; continue;
+            }
+            // 取本次调用到下一个 ';' 的整段（跨行）
+            int semi = src.indexOf(';', i);
+            String call = src.substring(i, semi < 0 ? src.length() : semi);
+            boolean forceTrue = call.contains(", true,") || call.contains(", true)");
+            if (forceTrue) {
+                checked++;
+                // 需要 4 个参数：调用里应出现第 4 个实参（逗号个数 >= 3）
+                int sigStart = call.indexOf('(');
+                String args = call.substring(sigStart + 1);
+                int depth = 0, commas = 0;
+                for (int k = 0; k < args.length(); k++) {
+                    char c = args.charAt(k);
+                    if (c == '(') depth++;
+                    else if (c == ')') { if (depth == 0) break; depth--; }
+                    else if (c == ',' && depth == 0) commas++;
+                }
+                boolean hasSkipTrue = commas >= 3;   // 4 个实参 = 3 个逗号
+                if (!hasSkipTrue) {
+                    bad++;
+                    System.out.println("  [force=true 但未传 skipSigned=true] 第 "
+                            + (src.substring(0, i).split("\n").length) + " 行");
+                }
+            }
+            i = semi < 0 ? src.length() : semi;
+        }
+        tru("force=true 的 trySignAllFor 都传了 skipSigned=true（共 " + checked + " 处）",
+                checked >= 2 && bad == 0);
     }
 
     private static String readSrc(String rel) {
