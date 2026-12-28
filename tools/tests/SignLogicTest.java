@@ -40,6 +40,7 @@ public final class SignLogicTest {
         pendingAutoRetry();
         pendingAtWrittenEverywhere();
         forcedBatchMustSkipSigned();
+        autoRetryMustHonorFixedTime();
         accountClamp();
         permanentFail();
         sentPhaseLifecycle();
@@ -2205,6 +2206,36 @@ public final class SignLogicTest {
         }
         tru("force=true 的 trySignAllFor 都传了 skipSigned=true（共 " + checked + " 处）",
                 checked >= 2 && bad == 0);
+    }
+
+    /**
+     * 2026-12-29 回归守卫（真机 00:37:02 血案：2 个 12:00 固定时刻目标被提前签掉）。
+     *
+     * 链路：待确认冷却 20 分钟到期 → sweepStalePendingConfirm 解除 →
+     *   trySignAllFor("自动重试", true, acc, true) → force=true →
+     *   `if (!force && fixedMinuteNotReached(...))` 被整条绕过 →
+     *   两个设了 12:00 固定时刻的目标在 00:37 被发出。
+     *
+     * 规则：自动重试的 force=true 只为绕开自动检查冷却，**不得**绕过目标固定时刻。
+     *   源码级断言：fixedMinuteNotReached 的调用条件里必须出现「自动重试」判定，
+     *   且不再是裸的 `!force`。
+     */
+    private static void autoRetryMustHonorFixedTime() {
+        String src = readSrc("app/src/main/java/io/github/wlmosv_png/tgautosign/TGAutoSignCore.java");
+        int idx = src.indexOf("fixedMinuteNotReached(prefix, account, id, dialogId)");
+        tru("fixedMinuteNotReached 调用点存在", idx >= 0);
+        if (idx >= 0) {
+            int ls = src.lastIndexOf('\n', idx) + 1;
+            String line = src.substring(ls, src.indexOf('\n', idx));
+            tru("固定时刻过滤不再被 force 整条绕过（条件含 _fixedTimeGate）",
+                    line.contains("_fixedTimeGate"));
+            int gateDecl = src.indexOf("_fixedTimeGate");
+            String decl = src.substring(gateDecl, Math.min(src.length(), gateDecl + 200));
+            tru("_fixedTimeGate 定义含「自动重试」例外",
+                    decl.contains("\"自动重试\"") || decl.contains("自动重试"));
+            tru("_fixedTimeGate = !force || 自动重试",
+                    decl.contains("!force") );
+        }
     }
 
     private static String readSrc(String rel) {

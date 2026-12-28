@@ -8675,7 +8675,12 @@ public final class TGAutoSignCore {
         //
         // 语义：只要还有「设了固定时刻且今天没签」的目标没到点，本次就不发。
         // 手动（force=true）不受限 —— 用户点了「立即签到」就该发。
-        if (!force) {
+        // 2026-12-29：自动重试（force=true 只为绕开自动检查冷却）**必须**仍遵守目标固定时刻。
+        //   真机 00:37:02 日志：待确认冷却到期解除 → trySignAllFor("自动重试", true, acc, true)
+        //   → force=true 绕过 fixedMinuteNotReached → 两个设了 12:00 固定时刻的目标在 00:37 被签掉。
+        //   「自动重试」不是用户点「立即签到」，不该享有 manual 的「固定时刻也照发」特权。
+        final boolean _fixedTimeGate = !force || "自动重试".equals(reason);
+        if (_fixedTimeGate) {
             // 2026-11-12（用户明确要求）：固定时刻改为**目标级**语义。
             //   改前：只要账号内**任一**目标设了固定时刻（如 12:00）且未到点，
             //   整批目标都不发 —— 真机实测 09:35 出现「未到目标固定时刻 12:00」，
@@ -8744,7 +8749,7 @@ public final class TGAutoSignCore {
             String id = entryId(m);
             try {
                 // 2026-11-12：**目标级**固定时刻过滤 —— 只跳过没到点的它，不影响别的目标。
-                if (!force && fixedMinuteNotReached(prefix, account, id, dialogId)) continue;
+                if (_fixedTimeGate && fixedMinuteNotReached(prefix, account, id, dialogId)) continue;
                 // 跨天重置重试计数（副作用，保留在筛选阶段）
                 String retryDay = prefs.getString(kRetryDay(prefix, id), "");
                 int retries = prefs.getInt(kRetry(prefix, id), 0);
