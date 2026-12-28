@@ -19578,6 +19578,10 @@ public final class TGAutoSignCore {
         //   · 定时关 → 只看目标级固定时刻（那时刻表根本不生成）
         // 两者都为 -1 时退化为旧行为（窗口内即签）。
         c.earliestPlanMin = earliestPlanMinToday2(acc);
+        // 2026-12-29：与 trySignAllFor 的统一闸同语义（11-12 改目标级，这里当时漏了）——
+        // 还有没设固定时刻的未签目标时，decideTrigger 的 earliestPlanMin 门槛不得压整批；
+        // 未到点的那几个由 fixedMinuteNotReached 逐目标过滤。
+        c.hasFreeUnsignedTarget = hasUnsignedTargetWithoutFixedMin(accountPrefix(acc), acc);
         return c;
     }
 

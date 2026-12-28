@@ -268,6 +268,26 @@ public final class SignLogic {
          * &lt;0 = 没有任何已设固定时刻的未签目标 → 退化为旧行为（窗口内即签）。
          */
         public int     earliestPlanMin = -1;
+
+        /**
+         * 账号内是否还有「**没设**固定时刻」的未签目标（2026-12-29）。
+         *
+         * 事故（真机 12-29 00:00:14 日志实测）：
+         *   定时关 + 窗口 06:35-19:37 + 未签目标里 2 个设了 12:00 固定时刻、
+         *   其余 35 个没设。0 点「网络恢复」触发 →
+         *   decideTrigger 的 earliestPlanMin 门槛（账号级）判 T_QUEUE
+         *   「排队至 12:00（本次不发送）」—— 整批 35 个被两个固定时刻目标压住。
+         *   直到 00:05 的「启动」被 startupTrigger&&catchupOnOpen 短路才签上。
+         *
+         *   同一份语义 2026-11-12 已经在 trySignAllFor 的统一闸改成了**目标级**
+         *   （hasUnsignedTargetWithoutFixedMin），但 decideTrigger 里这条
+         *   账号级门槛没跟上 —— 两处判据不一致，bug 从窗口外触发这条路径漏回来。
+         *
+         * 语义：true = 还有没设固定时刻的目标 → earliestPlanMin 不得压整批
+         *       （未到点的那几个由 fixedMinuteNotReached 逐目标过滤）。
+         * 默认 false = 旧行为（要求全部未签目标都有固定时刻才压整批）。
+         */
+        public boolean hasFreeUnsignedTarget = false;
     }
 
     /**
@@ -315,7 +335,7 @@ public final class SignLogic {
         // v2：门槛只看 earliestPlanMin（由宿主按「固定时刻目标」填充，
         //   **与账号级定时开关无关**）。无固定时刻目标时宿主填 -1 → 零影响。
         // 语义：设了 08:00 的目标，在 08:00 之前绝不该被签 —— 无论全局定时开没开。
-        if (c.earliestPlanMin >= 0 && c.nowMin < c.earliestPlanMin) {
+        if (c.earliestPlanMin >= 0 && c.nowMin < c.earliestPlanMin && !c.hasFreeUnsignedTarget) {
             if (c.autoCooldownMs > 0L && c.sinceLastAutoCheckMs >= 0L
                     && c.sinceLastAutoCheckMs < c.autoCooldownMs) return T_SKIP;
             return T_QUEUE;
@@ -349,7 +369,8 @@ public final class SignLogic {
      */
     public static int nextAllowedMin(TriggerCtx c) {
         if (c == null) return -1;
-        if (c.earliestPlanMin >= 0 && c.nowMin < c.earliestPlanMin) return c.earliestPlanMin;
+        if (c.earliestPlanMin >= 0 && c.nowMin < c.earliestPlanMin && !c.hasFreeUnsignedTarget)
+            return c.earliestPlanMin;
         int[] any = c.windowAny;
         if (any == null) return -1;
         return any[0];     // 定时开 + 窗口前 / 截止后 → 等下一个窗口开始
