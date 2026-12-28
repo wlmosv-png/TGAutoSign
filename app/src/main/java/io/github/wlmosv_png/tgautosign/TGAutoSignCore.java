@@ -7863,6 +7863,11 @@ public final class TGAutoSignCore {
         // 历史问题：去重分散在 4 处（节流 / pendingSigns / kLast / 排队时间戳），
         // 彼此不知道对方存在 → 同一 bot 连发两条（用户实测 1.5.8）。
         final String _pfx = ctx.prefix;   // Ctx 已锁定账号前缀
+        // 2026-12-29：槽位闸「延后重排」回来时（slotClaimed=true），先把排队登记
+        //   的 pendingSigns 摘掉 —— 否则下面的 inFlight 闸会把它自己拦住。
+        if (slotClaimed) {
+            try { pendingSigns.remove(_pfx + id); } catch (Throwable ignored) {}
+        }
         SignLogic.SignGate _gate = new SignLogic.SignGate();
         _gate.manual = manual;
         _gate.inFlight = isPendingFresh(_pfx, id);
@@ -7911,6 +7916,10 @@ public final class TGAutoSignCore {
             }
             long _wait = SignLogic.emitWaitMs(_slotAt, System.currentTimeMillis());
             if (_wait > 0L) {
+                // 2026-12-29：延后期间登记 pendingSigns —— 防止「用户在等这 1.5 秒里
+                //   又点了重试」时同一 id 被排两次（pendingSigns 是 inFlight 闸的判据）。
+                //   重排回来时上面会摘掉它，不拦住自己。
+                try { pendingSigns.add(_pfx + id); } catch (Throwable ignored) {}
                 logd("发送节奏闸：距上次发出太近，延后 " + _wait + "ms 再发 " + id
                      + "（防止同秒爆发导致服务端限流）");
                 final Map<String, Object> fEntry = entry;
@@ -19426,9 +19435,21 @@ public final class TGAutoSignCore {
      *
      * 现在：组装**本账号**的 TriggerCtx → SignLogic.decideTrigger → requestAutoSign 统一出口。
      */
-    private void timerHook(String reason) {
+    private void timerHook(String reason) { timerHook(reason, currentAccount()); }
+
+    /**
+     * 带账号的 timerHook（2026-12-29 修「先签账号2 再签账号1」）。
+     *
+     * 事故（真机 13:05:56 日志）：`onSendRequest` 里 `timerHook("TG活动")` 用的是
+     *   `currentAccount()`（用户界面停在账号1）。但那次请求是从**账号2 的连接**
+     *   发出的（hookAccount=3）→ 触发的却是账号1 的签到；用户看到「先签账号2、
+     *   再签账号1」，且账号1 那次像「我手动点的」。
+     *   修法：由调用方把 `hookAccount` 传进来（发起这次请求的连接所属账号）。
+     *   拿不到（旧调用点）才退回 currentAccount()。
+     */
+    private void timerHook(String reason, int hookAcc) {
         try {
-            final int acc = currentAccount();
+            final int acc = hookAcc >= 0 ? hookAcc : currentAccount();
             if (!isAccountEnabled(acc)) {
                 logw("[触发] " + reason + " 账号已停用，跳过");
                 return;
@@ -24493,7 +24514,7 @@ public final class TGAutoSignCore {
                             } else {
                                 logd("[活动] 非模块发起的回调，不乐观标记 " + u);
                             }
-                            timerHook("TG活动");
+                            timerHook("TG活动", hookAccount);
                             // 用户手动点过但按钮 hook 未捕获时，网络层兜底学习。
                             // 改革：官方版 TG 用 R8 混淆，UI 层 didPressedBotButton 匹配 0 个方法（hook 失效），
                             // 因此网络层这条兜底就是官方版唯一的回调学习入口。
@@ -24581,7 +24602,7 @@ public final class TGAutoSignCore {
                 long _pd2 = resolveDialogIdFromPeer(peer);
                 if (_pd2 != 0L) uid = Long.valueOf(_pd2);
                 if (uid != null) {
-                    timerHook("TG活动");
+                    timerHook("TG活动", hookAccount);
                     final Object fUid = uid;
                     final Object fMsg = msg;
                     mainHandler.post(() -> {
