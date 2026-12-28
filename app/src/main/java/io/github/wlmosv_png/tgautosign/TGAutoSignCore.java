@@ -18144,6 +18144,21 @@ public final class TGAutoSignCore {
                             e.remove(Keys.silent(prefix, id));
                             e.remove(prefix + "silent_day_" + id);
                             e.remove(Keys.noReplyOk(prefix, id));
+                            // 2026-12-29：补两样 —— 与 resetRoundStateForRetry 对齐。
+                            //   ① 轮次 +1：否则 result_round_ 还等于当前 round_ →
+                            //      resultOf 仍返回旧轮的「未回复」，界面显示「bot 未回复」
+                            //      而其实已解除待确认准备重发（两处打架）。
+                            //   ② 清 nr_/nrday_（连续未回复天数）：用户手点重试也会清；
+                            //      不清的话「解除→重发仍无回复」会把 nr_ 累到 3 被标
+                            //      「从不应答」（明明是个会回话的 bot）。
+                            try {
+                                int _rd3 = 0;
+                                try { _rd3 = prefs.getInt(Keys.round(prefix, id), 0); } catch (Throwable ignored) {}
+                                e.putInt(Keys.round(prefix, id), _rd3 + 1);
+                                e.putString(Keys.roundDay(prefix, id), today);
+                            } catch (Throwable _eRD) { noteSwallowed("pendingAutoRetry.round", _eRD); }
+                            e.remove("nr_" + prefix + id);
+                            e.remove("nrday_" + prefix + id);
                             // 注意：**不动 answered_** —— 它是「今天 bot 确实回过话」
                             //   的事实证据（按天存日期），mayMarkNoReply 的证据门要用它
                             //   区分「回复判不出」与「bot 未回复」。清掉会把前者降级成后者。
