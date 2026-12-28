@@ -38,6 +38,7 @@ public final class SignLogicTest {
         signGate();
         emitSlot();
         pendingAutoRetry();
+        pendingAtWrittenEverywhere();
         accountClamp();
         permanentFail();
         sentPhaseLifecycle();
@@ -2105,6 +2106,54 @@ public final class SignLogicTest {
         // 用户点了「忽略今天」（retry 写到上限）→ 不解除
         tru("待确认·忽略今天不解除",
             !SignLogic.pendingAutoRetryDue(T0, T0 + GAP + 1, 1, 5, 5));
+    }
+
+    /**
+     * 2026-12-29 回归：**每一个**写 pendcfm_ 的地方都必须同时写 pendcfm_at_。
+     *
+     * pendingAutoRetryDue 第一句就是「无时间戳 → 不猜」——漏写那一刻的待确认
+     * 会永久冻结、永不自动解除。真机 12-28 那 27 条走的正是 promoteSilentToPending。
+     * 本测是源码级守卫：从 Core 里找所有「putBoolean(kPendingConfirm(..., true)）」
+     * 的语句块，检查同一段里是否出现 Keys.pendingAt / pendcfm_at_。
+     */
+    private static void pendingAtWrittenEverywhere() {
+        String src = readSrc("app/src/main/java/io/github/wlmosv_png/tgautosign/TGAutoSignCore.java");
+        String src2 = readSrc("app/src/main/java/io/github/wlmosv_png/tgautosign/SignStateStore.java");
+        int sites = 0, missing = 0;
+        for (String s : new String[]{src, src2}) {
+            // 两种写法都要覆盖：Core 用 kPendingConfirm(...)，Store 用 Keys.pendingCfm(...)
+            for (String call : new String[]{"kPendingConfirm(", "pendingCfm("}) {
+                int i = 0;
+                while ((i = s.indexOf(call, i)) >= 0) {
+                    // 只看置 true 的语句：向后 60 字符内出现 ", true)"
+                    int tail = s.indexOf(", true)", i);
+                    if (tail < 0 || tail - i > 60) { i += call.length(); continue; }
+                    // 语句块范围：从本行起到其后 900 字符
+                    int lineStart = s.lastIndexOf('\n', i) + 1;
+                    String block = s.substring(lineStart, Math.min(s.length(), lineStart + 900));
+                    // 该块内必须出现 pendingAt（Keys.pendingAt(...) 或 pendingAt 形参）
+                    boolean hasAt = block.contains("Keys.pendingAt(") || block.contains("pendingAt(");
+                    sites++;
+                    if (!hasAt) {
+                        missing++;
+                        System.out.println("  [缺 pendingAt] 第 "
+                                + (s.substring(0, i).split("\n").length) + " 行附近");
+                    }
+                    i = tail;
+                }
+            }
+        }
+        tru("每处 pendcfm_ 置位都写了 pendcfm_at_（共 " + sites + " 处）", sites >= 4 && missing == 0);
+    }
+
+    private static String readSrc(String rel) {
+        try {
+            return new String(java.nio.file.Files.readAllBytes(
+                    java.nio.file.Paths.get(rel)), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            System.out.println("  [readSrc 失败] " + rel + " : " + t);
+            return "";
+        }
     }
 
 }

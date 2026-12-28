@@ -7928,7 +7928,12 @@ public final class TGAutoSignCore {
                 mainHandler.postDelayed(new Runnable() { @Override public void run() {
                     try {
                         // 重排时 slotClaimed=true：槽位已认领，不再认领（否则无限后推）
-                        sendSign0(fEntry, fCtx, fManual, true);
+                        int _rc2 = sendSign0(fEntry, fCtx, fManual, true);
+                        // 2026-12-29：调用方此刻已 toast 过「已发起签到」，若这一轮被闸拦下
+                        //   （1.5 秒内状态变了/用户又点了重试），必须补一句，否则就是
+                        //   「说发了其实没发」的静默失败。
+                        try { if (_rc2 != SignLogic.SKIP_NONE) toastAfterSign(_rc2, fEntry); }
+                        catch (Throwable _eTS) { noteSwallowed("sendSign.slotRetryToast", _eTS); }
                     } catch (Throwable _eSG) { noteSwallowed("sendSign.slotRetry", _eSG); }
                 } }, _wait);
                 return SignLogic.SKIP_NONE;     // 已排队，调用方 toast「已发起签到」合理
@@ -8346,6 +8351,9 @@ public final class TGAutoSignCore {
                                         // 用户自己看一眼决定（手动点一次，或有回复了再判）。
                                         prefs.edit().putBoolean(kPendingConfirm(fPrefix, fId), true)
                                              .putString(Keys.pendingDay(fPrefix, fId), todayStr())
+                                             // 2026-12-29：待确认置位时刻 —— 缺它 pendingAutoRetryDue 恒为 false
+                                             //   （「无时间戳 → 不猜」），这条路径标的待确认将永不自动解除。
+                                             .putLong(Keys.pendingAt(fPrefix, fId), System.currentTimeMillis())
                                              .putInt(kRetry(fPrefix, fId), 0)
                                              .remove(kRetryAt(fPrefix, fId))
                                              .remove(kRetryDay(fPrefix, fId))
@@ -8402,6 +8410,8 @@ public final class TGAutoSignCore {
                                         if (silentN >= 3) {
                                             prefs.edit().putBoolean(kPendingConfirm(fPrefix, fId), true)
                                                  .putString(Keys.pendingDay(fPrefix, fId), todayStr())
+                                                 // 同上：补 pendingAt，否则该待确认永不自动解除。
+                                                 .putLong(Keys.pendingAt(fPrefix, fId), System.currentTimeMillis())
                                                  .putInt(kRetry(fPrefix, fId), 0)
                                                  .remove(kRetryAt(fPrefix, fId))
                                                  .remove(kRetryDay(fPrefix, fId)).commit();
@@ -17487,6 +17497,9 @@ public final class TGAutoSignCore {
                  // 不写这个日期，sweepStalePendingConfirm 下次启动就会把
                  // 今天刚标的待确认当成隔天残留清掉 → 闸放行 → 重发（实测 13 次）。
                  .putString(Keys.pendingDay(prefix, id), todayStr())
+                 // 2026-12-29：**这里是 12-28 那 27 条走的路**。pendingAutoRetryDue 的
+                 //   第一条就是「无时间戳 → 不猜」，不写它等于自动重试一次都不会发生。
+                 .putLong(Keys.pendingAt(prefix, id), System.currentTimeMillis())
                  .putInt(kRetry(prefix, id), 0)
                  .remove(kRetryAt(prefix, id))
                  .remove(kRetryDay(prefix, id))
@@ -18106,10 +18119,16 @@ public final class TGAutoSignCore {
                             e.remove(prefix + "pendcfm_note_" + id);
                             e.remove(prefix + "pendcfm_result_" + id);
                             e.remove(Keys.pendingAt(prefix, id));
+                            // 2026-12-29：**必须连 silent_ 一起清**（与用户手点「重试」的
+                            //   resetRoundStateForRetry 同语义）。
+                            //   不清的话：解除后重发一次仍无回复 → silentN 立刻又 >= 3
+                            //   → 再次打回待确认 → 自动重试只兑现 1 次而不是 3 次。
+                            e.remove(prefix + "silent_" + id);
+                            e.remove(prefix + "silent_day_" + id);
                             n++;
                             jlog("[自动重试] 待确认已冷却 " + SignLogic.PENDING_AUTO_RETRY_MS / 60000L
                                  + " 分钟且今日发送未满 " + SignLogic.MAX_SEND_ATTEMPTS
-                                 + " 次 → 解除待确认，等心跳自动重发：" + id);
+                                 + " 次 → 解除待确认（并清 silent 计数），等心跳自动重发：" + id);
                             continue;
                         }
                     } catch (Throwable _eAR) { noteSwallowed("pendingAutoRetry", _eAR); }
