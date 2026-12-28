@@ -320,15 +320,29 @@ public final class TriggerPolicyTest {
         setF(c, "windowAny", W_0635_1937);
         tg("心跳·开了打开就签(非启动) → QUEUE", c, "T_QUEUE");
 
-        // 即时模式也受冷却防抖约束（切后台秒回不退化成重复发）
+        // 2026-12-29（用户 A 方案）：**「用户主动打开 TG」不再被冷却拦**。
+        //   真机 12-28 19:44/19:46/19:49/19:51 连开四次全被冷却挡掉（「按策略跳过
+        //   （无事可做/冷却中）」），到 19:56 才签上。用户：「没设定时 = 打开就签，
+        //   不存在窗口内外」。防重复交给下游 enqueueTry 的 90 秒合并 + decideSign
+        //   的「今天已签 / 在途」闸，不靠这里的冷却。
         c = ctx("启动补签·即时+冷却中");
-        setF(c, "timerEnabled", Boolean.TRUE);
+        setF(c, "timerEnabled", Boolean.FALSE);
         setF(c, "catchupOnOpen", Boolean.TRUE);
         setF(c, "startupTrigger", Boolean.TRUE);
         setF(c, "nowMin", Integer.valueOf(300));
         setF(c, "windowAny", W_0635_1937);
         setF(c, "sinceLastAutoCheckMs", Long.valueOf(30L * 1000));  // 刚查过
-        tg("启动补签·即时+冷却中 → SKIP", c, "T_SKIP");
+        tg("启动补签·即时+冷却中 → RUN_NOW（打开就签不受冷却挡）", c, "T_RUN_NOW");
+
+        // 反例：非「打开 TG」触发的即时模式仍受冷却防抖约束（心跳/网络恢复不放大招）
+        c = ctx("非打开触发·冷却中");
+        setF(c, "timerEnabled", Boolean.FALSE);
+        setF(c, "catchupOnOpen", Boolean.TRUE);
+        setF(c, "startupTrigger", Boolean.FALSE);
+        setF(c, "nowMin", Integer.valueOf(300));
+        setF(c, "windowAny", W_0635_1937);
+        setF(c, "sinceLastAutoCheckMs", Long.valueOf(30L * 1000));
+        tg("非打开触发·冷却中 → SKIP", c, "T_SKIP");
 
         // 已有在途 / 待确认（pendingToday=false）时，打开 TG 不得重复发
         c = ctx("启动补签·已有在途");

@@ -296,8 +296,13 @@ public final class SignLogic {
         // 不看窗口、不看目标固定时刻。只保留自动检查冷却防抖（切后台秒回不重复发）。
         // 定时派用户不受影响：不开「打开就签到」时，走下面的时刻表/窗口逻辑。
         if (c.startupTrigger && c.catchupOnOpen) {
-            if (c.autoCooldownMs > 0L && c.sinceLastAutoCheckMs >= 0L
-                    && c.sinceLastAutoCheckMs < c.autoCooldownMs) return T_SKIP;
+            // 2026-12-29（用户 A 方案）：**「用户主动打开 TG」不再被冷却拦**。
+            //   冷却本意是「切后台秒回不重复触发」的防抖，但它连「用户亲手打开」
+            //   一起挡了 —— 真机 12-28 19:44/19:46/19:49/19:51 连开四次 TG 全部
+            //   「按策略跳过（无事可做/冷却中）」，到 19:56 才签上。
+            //   用户诉求：「没设定时 = 打开就签到，不存在窗口内外」。
+            //   所以这里直接放行；防重复交给下游的 enqueueTry 90 秒合并 +
+            //   decideSign 的「今天已签 / 在途」闸（真重签不会发生）。
             return T_RUN_NOW;
         }
 
