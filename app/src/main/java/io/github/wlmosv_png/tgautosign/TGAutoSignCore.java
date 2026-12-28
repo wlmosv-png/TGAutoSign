@@ -18074,6 +18074,7 @@ public final class TGAutoSignCore {
 
     private int sweepStalePendingConfirm() {
         int n = 0;
+        int nAuto = 0;   // 2026-12-29：自动解除（冷却到期）单独计数 —— 与「跨天残留清理」区分开
         try {
             String today = todayStr();
             // 2026-12-01：删掉未使用的 accN —— 它按 activatedAccounts() 算，
@@ -18141,9 +18142,11 @@ public final class TGAutoSignCore {
                             e.remove(prefix + "panelstale_day_" + id);
                             e.remove(Keys.silent(prefix, id));
                             e.remove(prefix + "silent_day_" + id);
-                            e.remove(Keys.answered(prefix, id));
                             e.remove(Keys.noReplyOk(prefix, id));
-                            n++;
+                            // 注意：**不动 answered_** —— 它是「今天 bot 确实回过话」
+                            //   的事实证据（按天存日期），mayMarkNoReply 的证据门要用它
+                            //   区分「回复判不出」与「bot 未回复」。清掉会把前者降级成后者。
+                            nAuto++;
                             jlog("[自动重试] 待确认已冷却 " + SignLogic.PENDING_AUTO_RETRY_MS / 60000L
                                  + " 分钟且今日发送未满 " + SignLogic.MAX_SEND_ATTEMPTS
                                  + " 次 → 解除待确认（并清 silent 计数），等心跳自动重发：" + id);
@@ -18177,6 +18180,7 @@ public final class TGAutoSignCore {
             if (n > 0) e.apply();
         } catch (Throwable t) { noteSwallowed("sweepStalePendingConfirm", t); }
         if (n > 0) jlog("清理跨天残留的「待确认」标记 " + n + " 个");
+        if (nAuto > 0) jlog("[自动重试] 本轮解除「待确认」" + nAuto + " 个（冷却到期）");
         return n;
     }
 
