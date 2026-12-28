@@ -37,6 +37,7 @@ public final class SignLogicTest {
         extras();
         signGate();
         emitSlot();
+        pendingAutoRetry();
         accountClamp();
         permanentFail();
         sentPhaseLifecycle();
@@ -2080,6 +2081,30 @@ public final class SignLogicTest {
         eq("等待·未到", Long.valueOf(SignLogic.emitWaitMs(1000L + GAP, 1000L)), Long.valueOf(GAP));
         eq("等待·已到", Long.valueOf(SignLogic.emitWaitMs(1000L, 1000L)), Long.valueOf(0L));
         eq("等待·已过", Long.valueOf(SignLogic.emitWaitMs(1000L, 9999L)), Long.valueOf(0L));
+    }
+
+    /** 2026-12-29：待确认「冷却到期 → 自动重试」的纯逻辑单测。 */
+    private static void pendingAutoRetry() {
+        final long GAP = SignLogic.PENDING_AUTO_RETRY_MS;
+        final long T0 = 1_000_000L;
+
+        // 冷却未到 → 不解除
+        tru("待确认·冷却未到不解除",
+            !SignLogic.pendingAutoRetryDue(T0, T0 + GAP - 1L, 1, 0, 5));
+        // 冷却刚到 → 解除
+        tru("待确认·冷却到解除",
+            SignLogic.pendingAutoRetryDue(T0, T0 + GAP, 1, 0, 5));
+        // 无时间戳 → 不猜（保守，不解除）
+        tru("待确认·无时间戳不解除",
+            !SignLogic.pendingAutoRetryDue(0L, T0 + 24 * 60 * 60_000L, 1, 0, 5));
+        // 今日发送次数用尽 → 不解除（回到「等人处置」）
+        tru("待确认·次数用尽不解除",
+            !SignLogic.pendingAutoRetryDue(T0, T0 + GAP + 1, SignLogic.MAX_SEND_ATTEMPTS, 0, 5));
+        tru("待确认·次数未满可解除",
+            SignLogic.pendingAutoRetryDue(T0, T0 + GAP + 1, SignLogic.MAX_SEND_ATTEMPTS - 1, 0, 5));
+        // 用户点了「忽略今天」（retry 写到上限）→ 不解除
+        tru("待确认·忽略今天不解除",
+            !SignLogic.pendingAutoRetryDue(T0, T0 + GAP + 1, 1, 5, 5));
     }
 
 }

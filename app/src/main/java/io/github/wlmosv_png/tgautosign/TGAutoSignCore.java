@@ -18077,7 +18077,35 @@ public final class TGAutoSignCore {
                 // 旧逻辑据此判"隔天残留"，导致每次重启都把当天刚标的待确认清掉，
                 // 状态回到「待签」→ 闸放行 → 重发（实测群目标被刷 13 次）。
                 String markedDay = prefs.getString(prefix + "pendcfm_day_" + id, "");
-                if (today.equals(markedDay)) continue;            // 今天标的，保留
+                if (today.equals(markedDay)) {
+                    // ── 2026-12-29：待确认「冷却到期 → 自动重试」──
+                    //   真机事故：10:01 发 27 条 → 10:30 判「bot 未回复」→ 一片待处理；
+                    //   原先待确认 = 永久冻结（心跳跳过 + decideSign 拦住）→
+                    //   用户只能手点（16:53 点重试才拿到「请勿重复签到」）。
+                    //   「自动重试 3 次的机会」在第一次没回复后就没了。
+                    //   现在：pending 满 PENDING_AUTO_RETRY_MS 且今日未发满
+                    //   MAX_SEND_ATTEMPTS → 解除待确认，心跳下一轮自然重发。
+                    try {
+                        long _pendAt = prefs.getLong(Keys.pendingAt(prefix, id), 0L);
+                        int _att = sendAttemptsToday(prefix, id);
+                        boolean _retryDayToday = today.equals(prefs.getString(kRetryDay(prefix, id), ""));
+                        int _retryToday = _retryDayToday ? prefs.getInt(kRetry(prefix, id), 0) : 0;
+                        if (SignLogic.pendingAutoRetryDue(_pendAt, System.currentTimeMillis(), _att,
+                                                          _retryToday, RETRY_LIMIT)) {
+                            e.remove(k);
+                            e.remove(prefix + "pendcfm_day_" + id);
+                            e.remove(prefix + "pendcfm_note_" + id);
+                            e.remove(prefix + "pendcfm_result_" + id);
+                            e.remove(Keys.pendingAt(prefix, id));
+                            n++;
+                            jlog("[自动重试] 待确认已冷却 " + SignLogic.PENDING_AUTO_RETRY_MS / 60000L
+                                 + " 分钟且今日发送未满 " + SignLogic.MAX_SEND_ATTEMPTS
+                                 + " 次 → 解除待确认，等心跳自动重发：" + id);
+                            continue;
+                        }
+                    } catch (Throwable _eAR) { noteSwallowed("pendingAutoRetry", _eAR); }
+                    continue;                                   // 今天标的，保留
+                }
                 if (markedDay.length() > 0) {                     // 明确是旧日期 → 真残留
                     e.remove(k);
                     e.remove(prefix + "pendcfm_day_" + id);
@@ -18983,8 +19011,11 @@ public final class TGAutoSignCore {
                     String _swDay = todayStr();
                     if (!_swDay.equals(lastPendingSweepDay)) {
                         lastPendingSweepDay = _swDay;
-                        sweepStalePendingConfirm();
                     }
+                    // 2026-12-29：每轮心跳都跑（不再只跨天）—— 这个函数里新增了
+                    //   「待确认冷却到期 → 自动解除」的判断（pendingAutoRetryDue）。
+                    //   原实现只在日期变化时跑 → 待确认的自动重试永远不会发生。
+                    sweepStalePendingConfirm();
                 } catch (Throwable _eSw) { noteSwallowed("tick-pending-sweep", _eSw); }
                 // 2026-11-08 F0：每 60 秒输出一次 Hook 生命周期表与计数汇总
                 diagTick();

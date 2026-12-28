@@ -79,6 +79,8 @@ public final class Keys {
      * 判据只看"是不是今天标的"，与 sent_at_ 存不存在无关。
      */
     public static String pendingDay(String p, String id){ return p + "pendcfm_day_" + id; }
+    /** 待确认置位时刻（毫秒）。2026-12-29 新增：待确认「冷却到期 → 自动重试」的判据。 */
+    public static String pendingAt(String p, String id) { return p + "pendcfm_at_" + id; }
     public static String pendingNote(String p, String id){ return p + "pendcfm_note_" + id; }
     /**
      * **执行结果归类码**（resultCode 串）。

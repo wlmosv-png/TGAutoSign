@@ -211,6 +211,9 @@ public final class SignStateStore {
                 }
                 if (SignLogic.needsAttention(result)) {
                     ed.putBoolean(Keys.pendingCfm(prefix, id), true);
+                    // 2026-12-29：记「待确认置位时刻」—— 待确认冷却到期后可自动重试
+                    //   （SignLogic.pendingAutoRetryDue）。
+                    ed.putLong(Keys.pendingAt(prefix, id), System.currentTimeMillis());
                     // 同时记"哪天标的"：sweepStalePendingConfirm 靠它区分
                     // 「今天刚标」与「隔天残留」。没有它就只能靠 sent_at_，
                     // 而 sent_at_ 恰恰被这一步删掉了（13 次重复发送的根因）。
@@ -220,6 +223,7 @@ public final class SignStateStore {
                     ed.remove(Keys.pendingCfm(prefix, id));
                     ed.remove(Keys.pendingDay(prefix, id));
                     ed.remove(Keys.pendingResult(prefix, id));
+                    ed.remove(Keys.pendingAt(prefix, id));
                 }
             });
         } catch (Throwable t) { swallow("markResult", t); }
@@ -418,6 +422,7 @@ public final class SignStateStore {
           .remove(Keys.pendingDay(prefix, id))
           .remove(Keys.pendingNote(prefix, id))
           .remove(Keys.pendingResult(prefix, id))
+          .remove(Keys.pendingAt(prefix, id))
           .remove(Keys.panelStale(prefix, id))
           .remove(Keys.panelStaleDay(prefix, id))
           .remove(Keys.silent(prefix, id))
@@ -448,6 +453,7 @@ public final class SignStateStore {
                     .remove(Keys.pendingDay(prefix, id))
                     .remove(Keys.pendingNote(prefix, id))
                     .remove(Keys.pendingResult(prefix, id))
+                    .remove(Keys.pendingAt(prefix, id))
                     .remove(Keys.panelStale(prefix, id))
                     .remove(Keys.panelStaleDay(prefix, id))
                     .remove(Keys.silent(prefix, id))

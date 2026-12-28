@@ -3664,6 +3664,44 @@ public final class SignLogic {
         return markedDay.equals(today);
     }
 
+    // ══════════════════════════════════════════════════════════════════
+    //  待确认「冷却到期 → 自动重试」（2026-12-29 修「没有自动重试、天天要手点」）
+    // ══════════════════════════════════════════════════════════════════
+    //  用户原话：「模块没有自动重试也不智能」「每天都要点很多次重试」。
+    //  现状（真机 12-28 实证）：10:01 发 27 条 → 10:30 sweep 判「bot 未回复」→
+    //    pendcfm_ 置位 → isPendingConfirm 为真 → 心跳(accountHasUnsigned)
+    //    把它跳过、decideSign 也拦住 → **永久冻结，只能人手点重试**
+    //    （16:53 用户点重试才拿到「请勿重复签到」）。
+    //  即：MAX_SEND_ATTEMPTS=3 那 3 次机会在第一次没回复后就没了 —— 因为
+    //    promoteSilentToPending 只发了 1 次就转待确认（时间闸 10 分钟）。
+    //
+    //  修法：待确认不是「一辈子」，而是「冷却」——
+    //    待确认满 PENDING_AUTO_RETRY_MS 且今日发送次数还不到 MAX_SEND_ATTEMPTS
+    //    → 自动解除待确认（清 pendcfm_ 等），心跳下一轮自然重发。
+    //    次数用尽（或用户点了「忽略今天」写 RETRY_LIMIT）→ 不再自动重试（保持旧语义）。
+
+    /** 待确认后多久允许自动重试一次。 */
+    public static final long PENDING_AUTO_RETRY_MS = 20L * 60 * 1000;
+
+    /**
+     * 待确认是否「冷却到期、可以自动解除并重试」。
+     *
+     * @param pendingAtMs 待确认置位时刻（毫秒；0 = 没记 → 不认，保守）
+     * @param nowMs       当前时刻
+     * @param attempts    今日已发送次数（send_n_）
+     * @param retryToday  今日重试计数（用户点「忽略今天」会写 RETRY_LIMIT）
+     * @param retryLimit  今日重试上限
+     * @return true = 可以自动解除待确认 → 让它有机会再发一次
+     */
+    public static boolean pendingAutoRetryDue(long pendingAtMs, long nowMs, int attempts,
+                                               int retryToday, int retryLimit) {
+        if (pendingAtMs <= 0L) return false;                  // 无时间戳 → 不猜
+        if (retryToday >= retryLimit) return false;            // 用户已放弃 / 次数用尽
+        if (attempts >= MAX_SEND_ATTEMPTS) return false;      // 今日发送次数硬闸
+        if (nowMs - pendingAtMs < PENDING_AUTO_RETRY_MS) return false;
+        return true;
+    }
+
     /**
      * 一条「判不出」的回复，是否**有资格**升级成「待确认」。
      *
