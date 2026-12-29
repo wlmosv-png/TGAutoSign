@@ -1,5 +1,85 @@
 # 更新日志
 
+## 1.7.6 (176) — 2026-12-29
+
+> 本版围绕「自动完成签到、减少人工干预」重做失败后的重试链路，并修正触发决策、发送节奏与固定时刻约束中的若干缺陷；同时新增批量群发文本与目标会话跳转。
+
+### 新增功能 · Added
+
+- **新增批量群发文本**
+  *Added batch text messaging.*
+  在管理面板「签到」区新增「群发文本」入口，可为当前账号下的目标批量发送同一段文本，支持任务排队、取消与刷新结算。
+
+- **新增目标会话跳转**
+  *Added opening a target's chat.*
+  目标列表提供「打开会话」操作，优先使用应用内深链跳转至对应 Bot 对话，失败时回退系统解析链接，不再跳出到外部客户端。
+
+- **新增待确认冷却到期自动解除**
+  *Added automatic release of pending-confirmation targets after cooldown.*
+  被标记「待确认」的目标不再永久冻结：置位后经过 20 分钟冷却且当日发送次数未达上限时自动解除状态，由心跳重新发送。此前待确认只能由用户手动重试解除。
+
+- **新增自动重试的独立触发通道**
+  *Added a dedicated trigger path for automatic retry.*
+  自动解除后立即排定一次发送，不再等待下一轮心跳；该通道不受自动检查冷却限制，同时仍受发送次数上限、重试次数上限、退避与账号停用等闸门约束。
+
+### 改进 · Changed
+
+- **自动重试遵守目标固定时刻**
+  *Automatic retry now respects per-target fixed times.*
+  「自动重试」不再享有手动签到的豁免，设有固定时刻的目标不会因自动重试而提前发送。
+
+- **用户主动打开 TG 不再被自动检查冷却拦截**
+  *Opening Telegram no longer gets blocked by the auto-check cooldown.*
+  定时关闭且开启上线即查时，每次打开 TG 均立即执行检查与补签；重复触发由 90 秒合并窗口与已签、在途、发送上限闸门约束。心跳、网络恢复等非打开触发的冷却保持不变。
+
+- **固定时刻改为目标级判定**
+  *Fixed-time gating is now evaluated per target.*
+  账号内只要还存在未设固定时刻的未签目标，就不会因个别目标的固定时刻而整批延后；未到点的目标仍逐个跳过。
+
+- **菜单与图标整理**
+  *Menu and icon reorganization.*
+  「排除管理」移入「更多功能 → 目标」；文档、日历、账单类图标按描边自适应缩放并内缩重绘。
+
+### 修复 · Fixed
+
+- **修复发送间隔约束在系统冻结恢复后失效**
+  *Fixed send spacing failing after the process resumes from system freeze.*
+  发送间隔改由真正的发送动作认领槽位控制，相邻发送不少于 1.5 秒；进程被冻结后积压的任务依次执行，不再同秒集中发出触发服务端限流。
+
+- **修复发送触发的账号归属错误**
+  *Fixed wrong account attribution for send-triggered checks.*
+  网络请求触发的检查改为使用该请求所属的连接账号，不再使用界面当前账号，避免在一个账号的请求中触发另一个账号的签到。
+
+- **修复自动重试重复发送当日已签目标**
+  *Fixed automatic retry re-sending targets already signed today.*
+  自动重试与「全部签到」使用同一跳过规则，当日已签目标不再被重复发送。
+
+- **修复自动解除后目标被重新标记为待确认**
+  *Fixed targets being re-marked pending right after automatic release.*
+  解除时同步清理上一轮的发送记录、退避与静默计数、轮次证据及连续未回复计数，并与手动重试的清理范围对齐；「Bot 已回复」这一事实证据保留不变。
+
+- **修复待确认置位时间缺失导致无法自动解除**
+  *Fixed missing pending timestamps preventing automatic release.*
+  所有待确认写入点均记录置位时间；对缺少该时间的历史数据以当日零点作为起点判定冷却。
+
+- **修复删除目标后残留待确认时间戳键**
+  *Fixed leftover pending-timestamp keys after target deletion.*
+  待确认时间戳键纳入孤儿键清理范围。
+
+- **修复批量群发长期停留在排队状态**
+  *Fixed batch messaging getting stuck in queued state.*
+  修正任务状态流转，以及取消、刷新时的结算逻辑。
+
+- **修复槽位等待期间重复触发同一目标**
+  *Fixed duplicate queueing of the same target during the send-slot wait.*
+  等待发送槽位期间将目标登记为在途，短时间内的重复点击不会再次排入。
+
+### 测试 · Testing
+
+- **补充逻辑测试与源码守卫**
+  *Added logic tests and source-level guards.*
+  覆盖发送槽位间隔、待确认冷却判定、触发策略（固定时刻与冷却分支）、批量任务状态流转，以及待确认时间戳、自动重试跳过已签、自动重试遵守固定时刻等必须满足的约束。
+
 ## 1.7.5 (175) — 2026-12-15
 
 > 本版重构签到回复判定体系，将「签到语境」与「成功证据」分离：签到语境由触发动作与回复关联建立，不再强制要求回复文本包含签到关键词；同时保留全部失败、否定、公告、教程等安全守卫，杜绝关联推测或模糊完成词造成的假成功。
