@@ -147,6 +147,19 @@ public final class HostSymbols {
                 {"org.telegram.messenger.UserNameResolver", "syb"},
         });
 
+        // NagramX 13.4.6（versionCode 1268）：R8 全混淆（messenger 包名保留、类名压成短名，
+        // 多数进了默认包）。本档由运行时自愈定位后固化（9/9），启动即命中，不再等 1.5s 扫描。
+        CLASS_MAPS_BY_PKG.put("xyz.nextalone.nagram|1200", new String[][]{
+                {"org.telegram.messenger.MessagesController", "w28"},
+                {"org.telegram.messenger.NotificationCenter", "org.telegram.messenger.s1"},
+                {"org.telegram.messenger.BaseController", "org.telegram.messenger.a"},
+                {"org.telegram.messenger.UserConfig", "zbd"},
+                {"org.telegram.messenger.SharedConfig", "heb"},
+                {"org.telegram.messenger.MessagesStorage", "l58"},
+                {"org.telegram.messenger.DialogObject", "nq3"},
+                {"org.telegram.messenger.SendMessagesHelper", "e6b"},
+                {"org.telegram.messenger.UserNameResolver", "ncd"},
+        });
         CLASS_MAPS.put(73000L, new String[][]{
                 {"org.telegram.messenger.MessagesController", "org.telegram.messenger.wp"},
                 {"org.telegram.messenger.NotificationCenter", "org.telegram.messenger.zs"},
@@ -210,6 +223,11 @@ public final class HostSymbols {
         h("org.telegram.messenger.MessagesController", "getChannel", "(java.lang.Long)", "org.telegram.tgnet.TLRPC$Chat");
         h("org.telegram.messenger.MessagesController", "getDialog", "(long)", "org.telegram.tgnet.TLRPC$Dialog");
         h("org.telegram.messenger.MessagesController", "getDialogs", "(int)", "java.util.ArrayList");
+        // 2026-12-31：/jmb 拦截后把本地临时消息从聊天里摘掉用（只传负 id，不发网络请求）。
+        //   混淆宿主上方法名被改写，只能靠参数表结构定位（13.4.6 实测唯一命中）。
+        h("org.telegram.messenger.MessagesController", "deleteMessages",
+                "(java.util.ArrayList,java.util.ArrayList,org.telegram.tgnet.TLRPC$EncryptedChat,long,int,boolean,int)",
+                "void");
         h("org.telegram.messenger.MessagesController", "getInputPeer", "(org.telegram.tgnet.TLObject)", "org.telegram.tgnet.TLRPC$InputPeer");
         h("org.telegram.messenger.MessagesController", "getInputPeer", "(long)", "org.telegram.tgnet.TLRPC$InputPeer");
         h("org.telegram.messenger.MessagesStorage", "getInstance", "(int)", "@self");
@@ -227,7 +245,7 @@ public final class HostSymbols {
         h("org.telegram.messenger.DialogObject", "getPeerDialogId", "(org.telegram.tgnet.TLRPC$Peer)", "long");
         h("org.telegram.messenger.SendMessagesHelper", "getInstance", "(int)", "@self");
         h("org.telegram.messenger.SendMessagesHelper", "getSendingMessageId", "(long)", "long");
-        h("org.telegram.messenger.SendMessagesHelper", "removeFromSendingMessages", "(int,boolean)", "void");
+        h("org.telegram.messenger.SendMessagesHelper", "removeFromSendingMessages", "(int,boolean)", "org.telegram.tgnet.TLRPC$Message");
     }
 
     private static void h(String cls, String name, String params, String ret) {

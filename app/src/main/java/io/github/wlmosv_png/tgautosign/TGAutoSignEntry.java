@@ -162,6 +162,12 @@ public final class TGAutoSignEntry extends XposedModule {
                 }
             }
         }
+        // 2026-12-31：Nagram 13.4.6（混淆宿主）冷启动崩溃兜底 ——
+        //   ApplicationLoader.onCreate 之后会跑 s()：`SharedConfig.activeAccounts.iterator()`，
+        //   而 activeAccounts（CopyOnWriteArraySet）在配置加载前可能还是 null → NPE 崩在 Application.onCreate。
+        //   旧版靠 ProxyRotationController.initInternal 补空集合；13.4.6 该类已被改名/合并。
+        //   这里在 attach 阶段（早于 onCreate）按「静态 CopyOnWriteArraySet 字段」结构补一个空集合。
+        ensureNagramActiveAccounts();
         CORE.start();
         installBusinessHooks();
         // 2026-12-01（13.4 事故根治）：自愈是**后台线程**，它跑完时 hook 早就装过了。
@@ -251,6 +257,7 @@ public final class TGAutoSignEntry extends XposedModule {
 
     // ---------------- 业务 hook（与 jmb界面版 插件一致） ----------------
     private void installBusinessHooks() {
+        try { ensureNagramActiveAccounts(); } catch (Throwable ignored) {}
         hookBotButtonEnterView();
         hookBotButtonCell();
         hookSendRequest();
@@ -260,6 +267,35 @@ public final class TGAutoSignEntry extends XposedModule {
         hookPostNotification();
         hookLaunchActivity();
         hookNagramProxyRotationFix();
+    }
+
+    /**
+     * Nagram（新旧版本）启动兜底：把 SharedConfig.activeAccounts 预置为空集合。
+     *
+     * 为什么：Nagram 的 ApplicationLoader 初始化线程里会直接遍历
+     *   SharedConfig.activeAccounts（13.4.6 混淆名 heb.s1）。配置尚未加载时该字段可能是
+     *   null → 冷启动 NPE（应用直接闪退，模块根本没机会工作）。
+     * 为什么按结构找：13.4.6 起 SharedConfig 类名/字段名都被 R8 改写，不能按名取；
+     *   而「静态、类型是 CopyOnWriteArraySet」在该类里唯一，可稳定命中。
+     * 只在为空时补，不覆盖已有值；非 Nagram 宿主没有该字段时静默跳过。
+     */
+    private void ensureNagramActiveAccounts() {
+        try {
+            Class<?> sc = loadClass("org.telegram.messenger.SharedConfig");
+            if (sc == null) { logInfo("[兼容] activeAccounts 预置：SharedConfig 类解析为空"); return; }
+            for (java.lang.reflect.Field f : sc.getDeclaredFields()) {
+                if (!java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                if (!java.util.concurrent.CopyOnWriteArraySet.class.isAssignableFrom(f.getType())) continue;
+                f.setAccessible(true);
+                Object v = f.get(null);
+                if (v == null) {
+                    f.set(null, new java.util.concurrent.CopyOnWriteArraySet<Object>());
+                    logInfo("[兼容] SharedConfig.activeAccounts 为空，已补空集合防崩溃（字段 " + f.getName() + "）");
+                }
+            }
+        } catch (Throwable t) {
+            logInfo("[兼容] activeAccounts 预置失败: " + t);
+        }
     }
 
     /**
@@ -533,8 +569,12 @@ public final class TGAutoSignEntry extends XposedModule {
                             .intercept(chain -> {
                                 try {
                                     try { Diag.hookFired("C"); } catch (Throwable ignored) {}
-                            if (CORE.onSendRequest(chain.getArgs().toArray(), chain.getThisObject())) {
-                                        return null; // /jmb 管理命令：拦截不发送
+                                    if (CORE.onSendRequest(chain.getArgs().toArray(), chain.getThisObject())) {
+                                        // /jmb 管理命令：拦截不发送。
+                                        // 2026-12-31：sendRequest 返回 int（请求 id）。原来这里 return null，
+                                        // 宿主拆箱/后续流程拿不到请求 id → 把这条消息判成发送失败 →
+                                        // 聊天里留下红色感叹号。现在回一个不会撞真实 id 的假请求号。
+                                        return interceptedSendReturn(chain);
                                     }
                                 } catch (Throwable ignored) {}
                                 return chain.proceed();
@@ -556,6 +596,34 @@ public final class TGAutoSignEntry extends XposedModule {
         } catch (Throwable t) {
             logError("hook sendRequest failed", t);
         }
+    }
+
+    /** 伪造请求号计数器（拦截请求后回给宿主的假 reqId，避开真实请求 id 段）。 */
+    private static final java.util.concurrent.atomic.AtomicInteger FAKE_REQ_ID =
+            new java.util.concurrent.atomic.AtomicInteger(0x5A000000);
+
+    /**
+     * 被拦截的 sendRequest 该返回什么。
+     *
+     * 为什么不能 return null：ConnectionsManager.sendRequest 返回 int（请求 id），
+     * 调用方会把它存进 message.reqId 等字段；返回 null 会被当成没有发出/失败，
+     * 聊天里那条 /jmb 就会挂上红色感叹号（发送失败）。
+     * 这里按返回类型给一个假 id：同样不发送任何网络请求，但宿主认为是正常的请求。
+     */
+    private static Object interceptedSendReturn(XposedInterface.Chain chain) {
+        try {
+            java.lang.reflect.Executable ex = chain.getExecutable();
+            if (ex instanceof Method) {
+                Class<?> rt = ((Method) ex).getReturnType();
+                if (rt == int.class || rt == Integer.class) {
+                    return Integer.valueOf(FAKE_REQ_ID.incrementAndGet());
+                }
+                if (rt == long.class || rt == Long.class) {
+                    return Long.valueOf(FAKE_REQ_ID.incrementAndGet());
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     // 触发源 3.1：打开聊天补签

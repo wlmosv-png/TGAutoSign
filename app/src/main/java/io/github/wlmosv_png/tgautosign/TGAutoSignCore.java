@@ -21729,34 +21729,52 @@ public final class TGAutoSignCore {
             Object smh = getInst.invoke(null, Integer.valueOf(acc));
             if (smh == null) { diagCmd("getInstance 返回 null"); return; }
 
-            java.lang.reflect.Method getId = HostSymbols.method(c, "getSendingMessageId",
-                    new Class<?>[]{long.class}, null);
-            if (getId == null) for (java.lang.reflect.Method mm : c.getMethods()) {
-                if ("getSendingMessageId".equals(mm.getName())
-                        && mm.getParameterTypes().length == 1
-                        && mm.getParameterTypes()[0] == long.class) {
-                    getId = mm; break;
-                }
+            // 找「正在发送」的那条本地消息：
+            //   旧宿主：SendMessagesHelper.getSendingMessageId(long) 按对话返回 id；
+            //   13.4.6+：该方法已被移除（混淆名也变），改为扫描 SendMessagesHelper 的
+            //   SparseArray 字段（sendingMessages / uploadMessages）里 dialog_id 匹配的本地消息。
+            //   （2026-12-31 真机实测：结构匹配 (long) 会误命中别的同签名 long 方法 → 恒返回 0）
+            Object midObj = null;
+            try {
+                java.lang.reflect.Method getId = c.getMethod("getSendingMessageId", long.class);
+                getId.setAccessible(true);
+                midObj = getId.invoke(smh, Long.valueOf(dialogId));
+            } catch (Throwable ignored) {}
+            Object sendingMsg = null;
+            if (!(midObj instanceof Number)) {
+                sendingMsg = findSendingMessageByDialog(smh, dialogId);
+                if (sendingMsg != null) midObj = getFieldValSafe(sendingMsg, "id");
             }
-            if (getId == null) { diagCmd("getSendingMessageId 方法没找到"); return; }
-            getId.setAccessible(true);
-            Object midObj = getId.invoke(smh, Long.valueOf(dialogId));
-            if (!(midObj instanceof Number)) { diagCmd("getSendingMessageId 返回非数字: " + midObj); return; }
-            final int mid = ((Number) midObj).intValue();
+            int mid0 = (midObj instanceof Number) ? ((Number) midObj).intValue() : 0;
             // 2026-10-09：**只有 0 才代表"没找到"**。
             //   TG 里尚未发出的本地消息 id 是**负数**（临时 id），
             //   实测 getSendingMessageId 返回 -213274 就是那条卡住的 /jmb。
-            //   原来写成 `mid <= 0 视为无效`，把有效值当无效跳过了 ——
-            //   这也是"消息卡最顶部 + 清理不生效"的直接原因。
-            if (mid == 0) { diagCmd("getSendingMessageId=0（该对话没有正在发送的消息）"); return; }
-            diagCmd("拿到 mid=" + mid + " did=" + dialogId);
+            // 2026-12-31：13.4.6 的 putToSendingMessages 在非 UI 线程时会 post 到 UI 线程
+            //   （e0→an.d3），sendRequest 被拦时 map 里可能还没有这条消息 → 这里先不放弃，
+            //   交给下面的 mainHandler.post 在 UI 线程（put 之后再）重扫一遍。
+            diagCmd("拿到 mid=" + mid0 + " did=" + dialogId + (sendingMsg != null ? "（字段扫描）" : ""));
 
             final int fAcc = acc;
             final long fDid = dialogId;
+            final Object fSmh = smh;
+            final Object fSendingMsg = sendingMsg;
+            final int fMid0 = mid0;
+            final Class<?> fSmhCls = c;
             mainHandler.post(new Runnable() { @Override public void run() {
                 try {
                     Object mc = getMessagesController(fAcc);
                     if (mc == null) return;
+                    int mid = fMid0;
+                    Object msgObj = fSendingMsg;
+                    if (mid == 0 || msgObj == null) {
+                        // UI 线程复扫：putToSendingMessages 的 post 已在此前/同时入队
+                        msgObj = findSendingMessageByDialog(fSmh, fDid);
+                        if (msgObj != null) {
+                            Object idv = getFieldValSafe(msgObj, "id");
+                            if (idv instanceof Number) mid = ((Number) idv).intValue();
+                        }
+                    }
+                    if (mid == 0) { diagCmd("找不到正在发送的消息（该对话无 pending） did=" + fDid); return; }
                     java.util.ArrayList<Integer> ids = new java.util.ArrayList<Integer>();
                     ids.add(Integer.valueOf(mid));
                     java.util.ArrayList<Long> peers = new java.util.ArrayList<Long>();
@@ -21768,24 +21786,8 @@ public final class TGAutoSignCore {
                     //   removeFromSendingMessages(int,boolean) 才是对症的：
                     //   其 smali 里 `if-lez p1` 判正负，负数走 sendingMessages 分支。
                     try {
-                        Object smh = null;
-                        Class<?> sc = classEx("org.telegram.messenger.SendMessagesHelper");
-                        java.lang.reflect.Method gi2 = HostSymbols.method(sc, "getInstance",
-                                new Class<?>[]{int.class}, Boolean.TRUE);
-                        if (gi2 != null) {
-                            gi2.setAccessible(true);
-                            smh = gi2.invoke(null, Integer.valueOf(fAcc));
-                        }
-                        if (smh == null) for (java.lang.reflect.Method mm : sc.getDeclaredMethods()) {
-                            if ("getInstance".equals(mm.getName())
-                                    && mm.getParameterTypes().length == 1
-                                    && mm.getParameterTypes()[0] == int.class
-                                    && java.lang.reflect.Modifier.isStatic(mm.getModifiers())) {
-                                mm.setAccessible(true);
-                                smh = mm.invoke(null, Integer.valueOf(fAcc));
-                                break;
-                            }
-                        }
+                        Object smh = fSmh;
+                        Class<?> sc = fSmhCls;
                         if (smh != null) {
                             java.lang.reflect.Method rm = HostSymbols.method(sc, "removeFromSendingMessages",
                                     new Class<?>[]{int.class, boolean.class}, null);
@@ -21799,6 +21801,17 @@ public final class TGAutoSignCore {
                                 Object r = rm.invoke(smh, Integer.valueOf(mid), Boolean.FALSE);
                                 diagCmd("removeFromSendingMessages(" + mid + ") 返回 "
                                         + (r == null ? "null" : "有值"));
+                                // 2026-12-31：拿回的 TLRPC$Message 把 send_state 标回「已发送」(0)。
+                                //   /jmb 请求被拦下后从未有过服务端响应，原状态会停在「发送中」，
+                                //   宿主随后按超时/异常把它判成发送失败 → 红色感叹号。
+                                //   send_state 字段属于 TLRPC（未被 R8 混淆），可稳定写。
+                                if (r != null) msgObj = r;
+                                if (msgObj != null) {
+                                    try {
+                                        setFieldVal(msgObj, "send_state", Integer.valueOf(0));
+                                        diagCmd("send_state -> 0（去掉失败/发送中状态） mid=" + mid);
+                                    } catch (Throwable _se) { diagCmd("set send_state 失败: " + _se); }
+                                }
                                 ok = true;
                             } else {
                                 diagCmd("removeFromSendingMessages 方法没找到");
@@ -21806,31 +21819,80 @@ public final class TGAutoSignCore {
                         }
                     } catch (Throwable t) { diagCmd("removeFromSending 异常: " + t); }
 
-                    // ── ② 再试 MessagesController 的官方删除（正 id 才有效，留作兜底）──
-                    if (!ok) {
-                        try {
-                            invoke(mc, "deleteMessages", new Class<?>[]{
-                                    java.util.ArrayList.class, java.util.ArrayList.class, boolean.class},
-                                    new Object[]{ids, peers, Boolean.TRUE});
-                            ok = true;
-                        } catch (Throwable ignored) {}
-                        if (!ok) {
-                            try {
-                                invoke(mc, "deleteMessages", new Class<?>[]{
-                                        java.util.ArrayList.class, java.util.ArrayList.class,
-                                        boolean.class, long.class},
-                                        new Object[]{ids, peers, Boolean.TRUE, Long.valueOf(0L)});
-                                ok = true;
-                            } catch (Throwable ignored) {}
+                    // ── ② 用 MessagesController.deleteMessages(ids, randoms, encryptedChat,
+                    //   dialogId, 0, true, 0) 把这条本地临时消息从聊天里摘掉 ──
+                    //   只传负 id → 过滤后没有正 id → 不会向服务器发删除请求；
+                    //   该调用会 post NotificationCenter.messagesDeleted，
+                    //   ChatActivity 据此把气泡从列表移除（不再有红色感叹号）。
+                    //   混淆宿主上方法名会被改写，走 HostSymbols 结构解析（见 METHOD_RET_HINTS）。
+                    boolean deleted = false;
+                    try {
+                        Class<?> encCls = classEx("org.telegram.tgnet.TLRPC$EncryptedChat");
+                        if (encCls != null) {
+                            java.lang.reflect.Method dm = HostSymbols.method(mc.getClass(), "deleteMessages",
+                                    new Class<?>[]{java.util.ArrayList.class, java.util.ArrayList.class, encCls,
+                                            long.class, int.class, boolean.class, int.class}, Boolean.FALSE);
+                            if (dm != null) {
+                                dm.setAccessible(true);
+                                dm.invoke(mc, ids, null, null, Long.valueOf(fDid),
+                                        Integer.valueOf(0), Boolean.TRUE, Integer.valueOf(0));
+                                deleted = true;
+                                diagCmd("deleteMessages(负 id) 已调用 mid=" + mid);
+                            } else {
+                                diagCmd("deleteMessages 7 参签名没找到（该宿主可能不同）");
+                            }
+                        } else {
+                            diagCmd("TLRPC$EncryptedChat 类不可用，跳过 deleteMessages");
                         }
-                    }
-                    diagCmd("清理残留消息 mid=" + mid + " did=" + fDid + " 结果=" + ok);
+                    } catch (Throwable _dm) { diagCmd("deleteMessages 异常: " + _dm); }
+                    diagCmd("清理残留消息 mid=" + mid + " did=" + fDid + " 结果=" + ok
+                            + " 移除气泡=" + deleted);
                 } catch (Throwable t) { noteSwallowed("purgePendingCommand(del)", t); }
             } });
         } catch (Throwable t) {
             diagCmd("异常: " + t);
             noteSwallowed("purgePendingCommand", t);
         }
+    }
+
+    /**
+     * 在 SendMessagesHelper 的 SparseArray 字段里，按 dialog_id 找「正在发送」的本地消息。
+     *
+     * 为什么不用 getSendingMessageId：13.4.6 起该方法被移除，混淆宿主的成员名也被改写；
+     *   结构匹配 (long) 会撞到别的同签名 long 方法（实测恒返回 0）。
+     * 做法：遍历 SendMessagesHelper 的实例 SparseArray 字段（sendingMessages / uploadMessages
+     *   / editingMessages...）里的 TLRPC$Message，挑 dialog_id 匹配且 id<0 的那条。
+     *   返回值是 TLRPC$Message（未被混淆，send_state/id/dialog_id 都是稳定字段名）。
+     */
+    private Object findSendingMessageByDialog(Object smh, long dialogId) {
+        if (smh == null) return null;
+        Class<?> msgCls = null;
+        try { msgCls = Class.forName("org.telegram.tgnet.TLRPC$Message", false, cl); } catch (Throwable ignored) {}
+        try {
+            for (java.lang.reflect.Field f : smh.getClass().getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                if (!android.util.SparseArray.class.isAssignableFrom(f.getType())) continue;
+                f.setAccessible(true);
+                Object arrObj = f.get(smh);
+                if (!(arrObj instanceof android.util.SparseArray)) continue;
+                android.util.SparseArray<?> arr = (android.util.SparseArray<?>) arrObj;
+                int n = arr.size();
+                for (int i = 0; i < n; i++) {
+                    Object v = arr.valueAt(i);
+                    if (v == null) continue;
+                    // 注意：运行时是 TLRPC$TL_message 等子类，类名不含 "TLRPC$Message"，
+                    // 不能按类名过滤；用 TLRPC$Message.isInstance 判（子类也成立，MessageObject 不算）。
+                    if (msgCls != null && !msgCls.isInstance(v)) continue;
+                    Object did = getFieldValSafe(v, "dialog_id");
+                    Object idv = getFieldValSafe(v, "id");
+                    if (did instanceof Number && ((Number) did).longValue() == dialogId
+                            && idv instanceof Number && ((Number) idv).intValue() < 0) {
+                        return v;
+                    }
+                }
+            }
+        } catch (Throwable t) { diagCmd("扫描 sendingMessages 失败: " + t); }
+        return null;
     }
 
     /** 命令路径诊断（写 run 日志，用警告级别保证不被降噪丢掉）。 */
