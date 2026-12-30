@@ -3690,6 +3690,16 @@ public final class SignLogic {
         return markedDay.equals(today);
     }
 
+    /**
+     * 用户是否已明确「忽略今天」（日戳 = 今天）。
+     * 语义：待处理（卡住的目标）扫描据此跳过该目标 —— 用户处理完就不该再提示。
+     * 跨天自然失效（只认今天）；空 / 无日戳一律 false（不误伤）。
+     */
+    public static boolean ignoredToday(String ignoredDay, String today) {
+        if (ignoredDay == null || ignoredDay.length() == 0) return false;
+        return today != null && ignoredDay.equals(today);
+    }
+
     // ══════════════════════════════════════════════════════════════════
     //  待确认「冷却到期 → 自动重试」（2026-12-29 修「没有自动重试、天天要手点」）
     // ══════════════════════════════════════════════════════════════════

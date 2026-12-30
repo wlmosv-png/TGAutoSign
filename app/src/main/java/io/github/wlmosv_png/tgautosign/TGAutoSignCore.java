@@ -4374,7 +4374,7 @@ public final class TGAutoSignCore {
     private static final String[] ENTRY_HEADS = {"learned_", "kind_", "did_", "data_", "hash_", "msg_id_",
             "pre_", "loc_", "last_", "opt_", "retry_", "retry_at_", "retry_day_", "sent_at_", "answered_", "send_n_",
             "signed_at_", "miss_at_", "peerkind_",
-            "frozen_", "snooze_", "pendcfm_", "pendcfm_day_", "pendcfm_note_", "pendcfm_result_", "title_",
+            "frozen_", "snooze_", "pendcfm_", "pendcfm_day_", "pendcfm_note_", "pendcfm_result_", "title_", "ignored_today_",
             "fail_streak_", "fail_laststamp_", "fail_alert_", "fail_date_",
             "timer_plan_", "unknown_reply", "sign_days", "streak", "last_sign_date",
             "panelstale_", "panelstale_day_", "silent_", "silent_day_",
@@ -9058,6 +9058,8 @@ public final class TGAutoSignCore {
                 long did = entryDid(m);
                 if (isFrozen(prefix, id) || isSnoozed(prefix, id)) continue;
                 boolean signedToday = today.equals(prefs.getString(kLast(prefix, id), ""));
+                // 用户今天已明确「忽略今天」→ 不再算进待处理（处理完聚合条还在的老 bug）。
+                if (SignLogic.ignoredToday(prefs.getString(Keys.ignoredToday(prefix, id), ""), today)) continue;
                 int state = -1; String note = null;
                 // ══════════════════════════════════════════════════════════
                 //  2026-11-08 P0 修复：**先看证据，再看时间**
@@ -9157,8 +9159,8 @@ public final class TGAutoSignCore {
                 RoundState cur = map.get(rs.id);
                 if (cur == null) { map.put(rs.id, rs); }
                 else { cur.state = rs.state; if (rs.note != null && rs.note.length() > 0) cur.note = rs.note; }
-            } else if (rs.state == RS_SIGNED) {
-                map.remove(rs.id);   // 本轮已签 → 从"需处理"移除
+            } else if (rs.state == RS_SIGNED || rs.state == RS_SKIPPED) {
+                map.remove(rs.id);   // 本轮已签 / 用户今天忽略 → 从"需处理"移除
             }
         }
         java.util.List<RoundState> out = new java.util.ArrayList<RoundState>(map.values());
@@ -17881,8 +17883,9 @@ public final class TGAutoSignCore {
             prefs.edit().remove(kPendingConfirm(prefix, id))
                  .putInt(kRetry(prefix, id), RETRY_LIMIT)      // = 今日放弃，不再自动试
                  .putString(kRetryDay(prefix, id), todayStr())
+                 .putString(Keys.ignoredToday(prefix, id), todayStr())   // 待处理扫描据此跳过（今天）
                  .putString(prefix + "pendcfm_note_" + id, todayStr() + "|用户忽略今天")
-                 .apply();
+                 .commit();
             logs("用户忽略今天（今日不再自动重试）：" + entryLabel(prefix, id));
             toast(Lang.tr("已忽略今天"));
         } catch (Throwable t) { noteSwallowed("pendConfirmIgnoreToday", t); }
@@ -24527,6 +24530,51 @@ public final class TGAutoSignCore {
         } catch (Throwable ignored) {}
     }
 
+    /**
+     * 从 MessageObject 取 dialogId（兼容混淆宿主）。
+     *
+     * 为什么必须结构化兜底：NagramX 13.4.x / Telegram 13.4.x 的 R8 会把
+     * MessageObject 的 getDialogId() 改名为无意义短名（该类不在 9 类自愈映射里），
+     * 纯参数表分辨率 = 12 个无参 long 候选 → 歧义 → 取不到 did →
+     * 点按钮后「取不到 dialogId（MessageObject 缺失），本次不学习」——
+     * 用户看到的就是「自动学习按钮不出现」。消息本体（TLRPC$Message）仍保留
+     * dialog_id / peer_id / id 字段，退回字段即可唯一确定。
+     */
+    private long dialogIdOfMessageObject(Object mo) {
+        if (mo == null) return 0L;
+        try {
+            Object d = call(mo, "getDialogId", new Class<?>[0], new Object[0]);
+            if (d instanceof Number) { long v = ((Number) d).longValue(); if (v != 0L) return v; }
+        } catch (Throwable ignored) {}
+        try {
+            Object msg = HostSymbols.ownerMessage(mo);
+            if (msg != null) {
+                Object dl = getFieldValSafe(msg, "dialog_id");
+                if (dl instanceof Number && ((Number) dl).longValue() != 0L) return ((Number) dl).longValue();
+                long pid = peerIdOf(getFieldValSafe(msg, "peer_id"));
+                if (pid != 0L) return pid;
+            }
+        } catch (Throwable ignored) {}
+        return 0L;
+    }
+
+    /** 从 MessageObject 取消息 id（同上：方法名被混淆时退回 TLRPC$Message.id）。 */
+    private int messageIdOfMessageObject(Object mo) {
+        if (mo == null) return 0;
+        try {
+            Object m = call(mo, "getId", new Class<?>[0], new Object[0]);
+            if (m instanceof Number) { int v = ((Number) m).intValue(); if (v > 0) return v; }
+        } catch (Throwable ignored) {}
+        try {
+            Object msg = HostSymbols.ownerMessage(mo);
+            if (msg != null) {
+                Object id = getFieldValSafe(msg, "id");
+                if (id instanceof Number && ((Number) id).intValue() > 0) return ((Number) id).intValue();
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
     /** 触发源 1：UI 按钮点击学习（ChatActivityEnterView.didPressedBotButton） */
     public void onBotButtonEnterView(Object proto, Object moOrNull) {
         try {
@@ -24534,7 +24582,7 @@ public final class TGAutoSignCore {
             uiBtnFire.incrementAndGet();
             if (captureArmed) { handleTapCapture(proto, moOrNull); return; }
             Object did = null;
-            if (moOrNull != null) { try { did = call(moOrNull, "getDialogId", new Class<?>[0], new Object[0]); } catch (Throwable ignored) {} }
+            if (moOrNull != null) { long _d = dialogIdOfMessageObject(moOrNull); if (_d != 0L) did = Long.valueOf(_d); }
             Object text = buttonText(proto);
             // 2026-10-04：mo 取不到时以前**整段静默跳过**（连日志都没有），
             // 表现就是"点了按钮什么都没发生"。现在补一条可诊断日志。
@@ -24562,7 +24610,7 @@ public final class TGAutoSignCore {
                     byte[] data = buttonData(proto);
                     if (data != null && data.length > 0) {
                         int msgId = 0;
-                        if (moOrNull != null) { try { Object mid = call(moOrNull, "getId", new Class<?>[0], new Object[0]); msgId = mid instanceof Number ? ((Number) mid).intValue() : 0; } catch (Throwable ignored) {} }
+                        if (moOrNull != null) msgId = messageIdOfMessageObject(moOrNull);
                         learnCallback(u, t, data, buttonHash(proto), msgId);
                     } else {
                         logd("[按钮] uid=" + u + " text=" + t + "（无回调 data，可能是链接/游戏按钮，跳过）");
@@ -24587,7 +24635,7 @@ public final class TGAutoSignCore {
             if (cell != null) { try { mo = call(cell, "getMessageObject", new Class<?>[0], new Object[0]); } catch (Throwable ignored) {} }
             if (captureArmed) { handleTapCapture(proto, mo); return; }
             Object did = null;
-            if (mo != null) { try { did = call(mo, "getDialogId", new Class<?>[0], new Object[0]); } catch (Throwable ignored) {} }
+            if (mo != null) { long _d = dialogIdOfMessageObject(mo); if (_d != 0L) did = Long.valueOf(_d); }
             Object text = buttonText(proto);
             if (did != null && text != null) {
                 String t = String.valueOf(text);
@@ -24605,7 +24653,7 @@ public final class TGAutoSignCore {
                     byte[] data = buttonData(proto);
                     if (data != null && data.length > 0) {
                         int msgId = 0;
-                        if (mo != null) { try { Object mid = call(mo, "getId", new Class<?>[0], new Object[0]); msgId = mid instanceof Number ? ((Number) mid).intValue() : 0; } catch (Throwable ignored) {} }
+                        if (mo != null) msgId = messageIdOfMessageObject(mo);
                         learnCallback(u, t, data, buttonHash(proto), msgId);
                     } else {
                         logd("[按钮] uid=" + u + " text=" + t + "（无回调 data，可能是链接/游戏按钮，跳过）");

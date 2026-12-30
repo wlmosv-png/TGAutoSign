@@ -90,6 +90,15 @@ public final class Keys {
      * 两者混用会让归类被覆盖成"2026-09-28|用户点了重试"，解析失败 → 归类丢失。
      */
     public static String pendingResult(String p, String id){ return p + "pendcfm_result_" + id; }
+    /**
+     * 「用户今天明确点了忽略今天」的日戳（yyyy-MM-dd）。
+     *
+     * 为什么需要独立键：忽略今天会清 pendcfm_、写 retry_=上限，
+     * 但 result_（如 replied_unknown）与证据还在 —— 只靠这些键，roundProblemsOf
+     * 仍会把它算成「判不出 → 需要处理」，用户处理完聚合条还挂着（实测反馈
+     * 「待处理处理完了还提示待处理」）。本键只表达一件事：今天别再把它算进待处理。
+     */
+    public static String ignoredToday(String p, String id){ return p + "ignored_today_" + id; }
     public static String sentAt(String p, String id)    { return p + "sent_at_" + id; }
     /** 实际签到成功的时刻（毫秒）。只在 markSigned 首次写入时落库，天然按天覆盖。 */
     public static String signedAt(String p, String id)  { return p + "signed_at_" + id; }
@@ -206,7 +215,7 @@ public final class Keys {
             "learned_", "kind_", "did_", "data_", "hash_", "msg_id_",
             "pre_", "loc_", "last_", "opt_", "retry_", "retry_at_", "retry_day_", "sent_at_", "answered_", "send_n_",
             "signed_at_", "miss_at_", "result_", "result_day_", "result_round_",
-            "frozen_", "snooze_", "pendcfm_", "pendcfm_day_", "pendcfm_note_", "pendcfm_result_", "title_",
+            "frozen_", "snooze_", "pendcfm_", "pendcfm_day_", "pendcfm_note_", "pendcfm_result_", "title_", "ignored_today_",
             "fail_streak_", "fail_laststamp_", "fail_alert_", "fail_date_",
             "fails_today_", "fails_day_", "permfail_",
             "panelstale_", "panelstale_day_", "silent_", "silent_day_", "peerkind_"
@@ -233,7 +242,7 @@ public final class Keys {
             //   → 新目标一创建就被闸判「今日重试已用尽」，当天怎么点都不发。
             //
             // 新增键时：**按长度插入到正确位置**，并跑 check-orphan-prefix.py。
-            "fail_laststamp_", "panelstale_day_", "pendcfm_result_", "pendcfm_note_",
+            "fail_laststamp_", "panelstale_day_", "pendcfm_result_", "ignored_today_", "pendcfm_note_",
             "result_round_", "fail_streak_", "fails_today_", "pendcfm_day_", "fail_alert_",
             "result_day_", "panelstale_", "pendcfm_at_", "silent_day_", "fail_date_", "fails_day_", "retry_day_", "round_day_",
             "signed_at_", "answered_", "ev_grade_", "ev_round_", "peerkind_", "permfail_",

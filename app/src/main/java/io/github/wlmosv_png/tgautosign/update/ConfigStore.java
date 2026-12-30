@@ -181,7 +181,7 @@ public final class ConfigStore {
             // 都被判成「不认识的老键」丢弃，日志里显示为「忽略 14 个」。
             // 注意：「清空配置」的 KEEP_ON_CLEAR 明确保留 acc*_cfg_*，
             // 可见这两个白名单必须保持一致，否则导出→清空→导入就会丢配置。
-            "result_day_", "result_round_", "result_", "cfg_", "timer_"};
+            "result_day_", "result_round_", "result_", "ignored_today_", "cfg_", "timer_"};
 
     /** 是不是目标/状态键（含不带 acc 前缀的老格式）；不是的就是设置项 */
     public static boolean isEntryKey(String k) {

@@ -38,6 +38,11 @@ public final class AutoRetryIsolationTest {
         b.skipSigned=false;ok(SignLogic.decideSign(b)==SignLogic.SKIP_PENDING_CONFIRM,"not relying on skipSigned");
         ok(SignLogic.pendingAutoRetryDue(now-1200000,now,1,0,5),"exact 20 minute boundary");
         ok(!SignLogic.pendingAutoRetryDue(now-1199999,now,1,0,5),"one millisecond early");
+        // 「忽略今天」日戳：只认今天；跨天/空/无日戳不生效（处理完待处理必须消失）
+        ok(SignLogic.ignoredToday("2026-12-31","2026-12-31"),"ignored today");
+        ok(!SignLogic.ignoredToday("2026-12-30","2026-12-31"),"ignored yesterday expired");
+        ok(!SignLogic.ignoredToday("","2026-12-31"),"no stamp");
+        ok(!SignLogic.ignoredToday(null,"2026-12-31"),"null stamp");
         System.out.println("AutoRetryIsolationTest PASS "+n);
     }
 }
