@@ -30,8 +30,8 @@ TGAutoSign 是一个运行在 Telegram 进程内的 LSPosed 模块。这个形�
 
 ### 模块不做的防护
 
-- ❌ **不防止 Telegram 自身被攻破**。如果攻击者已能控制 Telegram 进程，模块的存在不增加也不减少风险。
-- ❌ **不加密本地状态**。签到状态写在 Telegram 私有目录，依赖 Android 的沙箱隔离。设备已被 root 且攻击者有 root 权限时，这些数据可被读取 —— 但它们本身不含敏感内容（见 [PRIVACY.md](PRIVACY.md)）。
+- ❌ **不防止 Telegram 自身被攻破**。如果攻击者已能控制 Telegram 进程，不能依靠本模块保护已经被控制的宿主进程。
+- ❌ **不加密本地状态**。签到状态写在 Telegram 私有目录，依赖 Android 的沙箱隔离。设备已被 root 且攻击者有 root 权限时，这些数据可被读取 ；目标、配置、日志与通知地址可能敏感，应按 [PRIVACY.md](PRIVACY.md) 处理。
 - ❌ **不验证 Telegram APK 签名**。模块按包名与标志类判定宿主，不校验签名。若有人用同包名的重打包版本，模块会照常注入。
 
 ### 模块主动做的防护
@@ -39,7 +39,7 @@ TGAutoSign 是一个运行在 Telegram 进程内的 LSPosed 模块。这个形�
 - ✅ **更新检查走 HTTPS**，且不携带任何签到数据。
 - ✅ **不执行远端下发的代码**。模块没有任何动态加载或热更新机制。
 - ✅ **反射失败时明确报错而非静默降级**。宿主符号解析失败会输出「宿主未适配」并停用数据与事件功能，不会用错类名硬跑。
-- ✅ **不写 Telegram 自己的配置**。模块只读写自己的 `tg_autosign_gen` 偏好文件，不修改 Telegram 的任何设置。
+- ✅ **不写 Telegram 自己的配置**。模块配置、状态以及备份／导出／同步文件由模块管理；这不表示所有读写都局限于一个偏好文件。
 
 ## 已知的非安全问题
 
@@ -48,7 +48,7 @@ TGAutoSign 是一个运行在 Telegram 进程内的 LSPosed 模块。这个形�
 | 现象 | 原因 |
 |---|---|
 | 模块能读到我的聊天记录 | 这是 Xposed 模块的固有能力，见 [PRIVACY.md](PRIVACY.md)。模块只用其中极小一部分。 |
-| 有 root 权限就能看到我的签到目标 | 有 root 就能看到一切。签到目标不含敏感信息。 |
+| 有 root 权限就能看到我的签到目标 | Root 权限可绕过应用存储隔离；签到目标、回复片段和通知地址仍可能敏感，应妥善保护。 |
 | 重打包的 APK 也能装 | 请用官方 Release 的 sha256 校验，见 README |
 | 第三方站点提供的「修改版」 | 非官方分发，不在支持范围 |
 
@@ -58,7 +58,7 @@ TGAutoSign 是一个运行在 Telegram 进程内的 LSPosed 模块。这个形�
   - [Xposed-Modules-Repo/io.github.wlmosv_png.tgautosign](https://github.com/Xposed-Modules-Repo/io.github.wlmosv_png.tgautosign/releases)
   - [wlmosv-png/TGAutoSign](https://github.com/wlmosv-png/TGAutoSign/releases)
 - 每个 Release 附带 `sha256sum.txt`。
-- 签名证书 SHA-256：`af5524cd554ae6ede3ec2747c7bed159b09bc4f6a43244a68b4622e9463225c8`，自 v1.0 未变。
+- 签名证书 SHA-256：`af5524cd554ae6ede3ec2747c7bed159b09bc4f6a43244a68b4622e9463225c8`。此为签名证书指纹，不是每个版本 APK 的文件哈希。
 - 若你下载的 APK 指纹不一致，**不要安装**。
 
 ## 依赖

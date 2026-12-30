@@ -1,86 +1,61 @@
-# 隐私说明
+# 隐私与数据说明
 
-本文件说明 TGAutoSign 会接触哪些数据、用来做什么、存在哪里。
+本说明依据当前正式版 **1.7.6（176）** 的功能与源码整理，区分模块的技术能力、实际用途和用户主动开启的联网／导出行为。
 
-**一句话：模块运行在 Telegram 进程内，技术上能读到你所有的聊天消息；但它只比对「你已发出的签到目标」的回复，不记录、不上传任何聊天内容。**
+## 运行位置与能力边界
 
-## 为什么需要这个文件
+TGAutoSign 是注入 Telegram 进程的 LSPosed 模块，没有独立账号登录或账号托管服务。它使用宿主的内存、存储和执行能力，因此**技术上具备接触宿主消息的能力**；不能把“不会上传聊天历史”理解为“技术上看不到任何聊天”。
 
-TGAutoSign 是一个 LSPosed 模块，它运行在 Telegram 自己的进程里。这种工作方式意味着它**具备**读取消息的能力 —— 这一点无法回避，也不该含糊。
+签到逻辑主要使用目标标识、按钮／指令、当前任务及相关 Bot／群回复，来学习目标、发送签到、匹配回复和记录结果。不要求你另行提供验证码、账号密码或 Telegram API 凭据。
 
-下面把「能做什么」和「实际做什么」分开写清楚。
+## 会处理和保存的数据
 
-## 模块能接触到什么
+| 数据 | 用途与位置 |
+| --- | --- |
+| 目标会话 ID、Bot 信息、按钮 data／指令、备注 | 执行与展示签到目标；保存在宿主侧配置中。 |
+| 账号归属、计划时刻、日期、在途／待确认／重试／结果状态 | 调度、隔离账号、判断是否已经完成。 |
+| 宿主包名、版本及结构解析缓存 | 适配宿主构建，减少重复扫描。 |
+| 回复原文与候选信息 | 判定、未识别回复处理和规则学习所需；相关内容可能出现在处理列表、诊断或导出中，不承诺任何原文都绝不持久化。 |
+| 日志、统计与日历 | 排查与展示签到情况；日志可能包含目标信息、命中词及截断后的回复原文。 |
+| 外部通知地址与设置 | 按你的配置发送通知；地址可能内含主题、key 或令牌，应当保密。 |
 
-| 数据 | 为什么接触 | 是否落盘 |
-|---|---|---|
-| **聊天消息文本** | 判定 bot 是否回了「签到成功 / 已签到 / 失败」等结论 | **否**，仅在内存中比对 |
-| **会话 ID（dialogId）** | 确认这条回复来自你在等的那个 bot | 是，作为目标标识 |
-| **bot 的 access_hash** | 跨账号复制目标时构造 InputPeer | 是，随目标条目保存 |
-| **账号槽位索引** | 多账号隔离，避免 A 账号的目标判到 B 账号 | 是 |
-| **Telegram 版本号 / 包名** | 适配混淆类名 | 是，用于缓存宿主符号解析结果 |
+私有配置位于对应 Telegram 客户端的应用私有目录。导出、备份、日志与同步文件还可能写到客户端外部文件目录或导出位置；并非所有数据都只在一份 `shared_prefs` 文件中。
 
-## 模块不会做什么
+## 联网行为
 
-- ❌ **不上传任何聊天内容**。没有「把消息发到服务器」的代码路径。
-- ❌ **不记录聊天历史**。消息文本只在判定函数内做一次字符串匹配，函数返回后即丢弃。
-- ❌ **不读取非目标会话**。收到消息时先检查该会话是否在「已发出、等结论」的集合里，不在就立即返回。
-- ❌ **不收集设备标识、IMEI、位置、通讯录**。
-- ❌ **不申请** `INTERNET` 以外的敏感权限（模块本身只有一个联网用途，见下）。
+不能笼统宣传“唯一联网只有更新检查”。需区分：
 
-## 唯一联网行为
+1. **Telegram 内的签到与消息操作**：通过宿主执行，仍使用 Telegram 的网络，包括发送配置的指令、按钮请求、批量文本与已开启的收藏夹摘要。
+2. **更新服务**：模块可定期查询 GitHub 发布信息，更新检查可关闭；主动下载更新也会连接发布资源及其重定向地址。更新检查并不用于上传签到配置或聊天历史。
+3. **可选外部通知**：配置并使用 ntfy、Bark 或 Webhook 时，模块会向指定端点发送通知文本。ntfy 使用 POST 正文，Webhook 发送含 `text` 的 JSON，Bark 的通知标题与正文可能位于 URL 路径中。端点运营方、代理或访问日志因此可能接触通知内容；建议使用 HTTPS 并选择可信服务。
 
-每 12 小时一次，向 GitHub Releases API 查询是否有新版本。
+这里没有内置的开发者账号托管或聊天历史上传服务。外部通知是用户指定的独立接收方，不能因其可选就从联网说明中省略。
 
-- 可在 `设置 → 检查更新` 中关闭。
-- 请求**不携带**任何签到数据、聊天内容、账号信息。
-- 请求头里的 User-Agent 只包含模块版本号与作者标识（`TGAutoSign/1.7.3 (LSPosed module; wlmosv)`）。
+## 跨客户端交换、导出与备份
 
-## 数据存在哪
+模块可写出配置与签到状态供 **Root 侧文件合并机制**处理，再读取合并结果。此机制不等于模块自带云同步；你自行部署的桥接、同步或备份工具如何传输和保存文件，需要另外审查。
 
-全部写入 Telegram 进程自己的私有目录：
+导出文件、自动备份、诊断包与日志都可能含敏感目标信息、规则、账号归属或回复片段。分享前检查并脱敏；不要公开通知 key、私人 ID 或未识别回复原文。
 
-```
-/data/data/org.telegram.messenger/shared_prefs/tg_autosign_gen.xml
-```
+## 权限与删除
 
-- 该文件位于**应用私有目录**，其他应用无法读取（需要 root 才能访问）。
-- 卸载 Telegram 或清除其数据，该文件一并消失。
-- 模块**没有**独立的应用数据目录。
+模块 APK 声明 `INTERNET`，不声明存储、位置、通讯录、系统通知或安装权限。其工作能力主要来自注入宿主，**不能仅凭模块权限少就认为没有数据访问能力**。
 
-## 数据长什么样
+卸载 Telegram／清除宿主数据会删除私有状态；外部目录、手动复制的导出文件、Root 侧合并副本、第三方通知端点的记录等不一定同时消失，需要分别处理。卸载或清空前应导出并确认备份。
 
-只保存签到所需的最小状态：
+## 核查入口
 
-| 键 | 内容 | 例子 |
-|---|---|---|
-| `acc0_did_<id>` | 目标的会话 ID | `-1001234567890` |
-| `acc0_last_<id>` | 该目标最近一次签到成功的日期 | `2026-11-29` |
-| `acc0_retry_<id>` | 今天已重试次数 | `2` |
-| `acc0_learned_<id>` | 学到的按钮 data 或指令文本 | `/checkin` |
-| `hostsym_<包名>_<版本号>` | 宿主符号解析缓存 | `MessagesController=org.telegram.messenger.tp` |
-
-**不含**任何消息正文、用户名、手机号、头像。
-
-## 日志导出
-
-`/jmb → 运行日志 → 导出` 会生成一个 txt 文件到 `Download/` 目录。
-
-- 日志里会记录判定命中的**关键词**（如「签到成功」）与**截断后的原文片段**（默认前 60 字）。
-- 用于排查「为什么这条回复判不出」。
-- **导出前请自行检查是否含敏感信息**，再决定是否发给作者。
-- 日志不会自动上传。
-
-## 权限
-
-模块自身 APK 只声明极少的权限（无存储、无位置、无通讯录）。它之所以能工作，是因为 LSPosed 把它注入到了 Telegram 进程里 —— 它用的是 **Telegram 的权限**，不是自己的。
-
-这也是为什么本文件需要把边界写清楚：技术上它继承了 Telegram 的全部能力，实际只用其中很小一部分。
-
-## 变更
-
-本说明如有实质性变更，会在 CHANGELOG 中标注 `privacy` 标签。
+- [源码](https://github.com/wlmosv-png/TGAutoSign)
+- [常见问题](docs/FAQ.md)
+- [安全与构建校验](SECURITY.md)
+- 重点代码：`TGAutoSignCore.java` 的 `sendExternal`、`syncPush`／同步读取与导出逻辑，以及 `update/UpdateChecker.java`。
 
 ---
 
-**English summary**: TGAutoSign runs inside the Telegram process via LSPosed, so it *can* read your messages. It only compares replies from bots you explicitly configured for check-in, keeps only the minimal state needed (dialog IDs, dates, retry counters) in Telegram's private storage, and never uploads message content. The only network call is a 12-hourly GitHub release check, which can be disabled and carries no check-in data.
+## English summary
+
+TGAutoSign runs inside Telegram and inherits the host process's capabilities. It does not request a separate account password, login code or Telegram API credentials. Check-in logic uses configured targets, actions, related replies and task state. Configuration, pending/unrecognized replies, logs, exports, backups and file-based sync data can contain sensitive information; logs may include truncated reply text.
+
+Network behavior is **not limited to an update check**: actions and Saved Messages summaries use Telegram; release checks/downloads use the release service; optional ntfy/Bark/Webhook alerts send notification text to the endpoint you configure. Bark may include the text in its request URL. Cross-client state exchange needs a separate root-side merge setup; review any bridge or cloud tool you add yourself.
+
+The APK declares `INTERNET`, but low APK permission count is not a guarantee of limited access after injection. Review and redact exported material before sharing. Clearing Telegram data does not necessarily remove copied backups, root-side files or records held by external notification providers.
