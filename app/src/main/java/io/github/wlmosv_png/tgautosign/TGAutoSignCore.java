@@ -817,43 +817,77 @@ public final class TGAutoSignCore {
         } catch (Throwable t) { toast(Lang.tf("打开作者主页失败: {0}", t)); }
     }
 
-    /** Star 请求横幅（每个版本只显示一次）。挂在 /jmb 主面板顶部。
-     *  2026-10-13 新增：用户要求「更新后提示一次，请去 GitHub 点 Star」。
-     *  做成**面板顶部一次性横幅**而非群聊消息：只在用户主动发 /jmb 时出现，不打扰签到。
-     *  去重：jmb_star_prompt_ver 记录已提示过的版本号；同一版本永不重复。 */
-    private void buildStarBanner(Activity act, LinearLayout parent) {
+    /** Local, once-per-version project discovery card. No remote ads or background fetch. */
+    private void buildProjectsBanner(Activity act, LinearLayout parent) {
         try {
-            String curVer = io.github.wlmosv_png.tgautosign.update.UpdateChecker.VERSION_NAME;
-            String shownVer = prefs.getString("jmb_star_prompt_ver", "");
-            if (curVer == null || curVer.length() == 0 || curVer.equals(shownVer)) return;
-            // 标记为已提示（先写，避免用户反复进入面板时重复出现）
-            prefs.edit().putString("jmb_star_prompt_ver", curVer).commit();
-            LinearLayout st = new LinearLayout(act);
-            st.setOrientation(LinearLayout.HORIZONTAL);
-            st.setGravity(Gravity.CENTER_VERTICAL);
-            st.setBackground(termBorder(act, Theme.withAlpha(Theme.termPink(act), 0x12),
-                    Theme.withAlpha(Theme.termPink(act), 0x66)));
-            st.setPadding(dp(12), dp(10), dp(12), dp(10));
-            LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(-1, -2);
-            stlp.setMargins(0, dp(2), 0, dp(8));
-            st.setLayoutParams(stlp);
-            TextView stt = new TextView(act);
-            stt.setTextSize(Theme.TS_BODY);
-            stt.setTextColor(Theme.termPink(act));
-            stt.setTypeface(Theme.monoBold());
-            stt.setText(Lang.tr("TGAutoSign 一直免费维护，如果你觉得好用，去 GitHub 点个 \u2b50 就是最大的鼓励"));
-            st.addView(stt, new LinearLayout.LayoutParams(0, -2, 1f));
-            TextView star = new TextView(act);
-            star.setTextSize(Theme.TS_BODY);
-            star.setTextColor(Theme.termPink(act));
-            star.setTypeface(Theme.monoBold());
-            star.setText(Lang.tr("去 Star \u203a"));
-            star.setPadding(dp(8), 0, 0, 0);
-            st.addView(star, new LinearLayout.LayoutParams(-2, -2));
-            st.setOnClickListener(new View.OnClickListener(){ @Override public void onClick(View v){ openStarPage(); } });
-            parent.addView(st);
-            jlog("[界面] 已显示 Star 请求横幅（v" + curVer + "）");
-        } catch (Throwable _eStar) { noteSwallowed("buildStarBanner", _eStar); }
+            final String ver = io.github.wlmosv_png.tgautosign.update.UpdateChecker.VERSION_NAME;
+            if (ver == null || ver.equals(prefs.getString("jmb_projects_prompt_ver", ""))) return;
+            final LinearLayout card = new LinearLayout(act);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(dp(14), dp(12), dp(10), dp(12));
+            card.setBackground(controlBg(act, Theme.surface(act, 2)));
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-1, -2);
+            cp.setMargins(0, dp(3), 0, dp(10));
+            card.setLayoutParams(cp);
+            LinearLayout header = new LinearLayout(act);
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            TextView title = new TextView(act);
+            title.setText(Lang.tr("不止签到，还有这些开源工具"));
+            title.setTextSize(Theme.TS_BODY);
+            title.setTypeface(Theme.monoBold());
+            title.setTextColor(Theme.termCyan(act));
+            header.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+            TextView close = new TextView(act);
+            close.setCompoundDrawablesWithIntrinsicBounds(Icons.d(act, "x", 18, Theme.termMuted(act)), null, null, null);
+            close.setContentDescription(Lang.tr("关闭项目推荐"));
+            close.setGravity(Gravity.CENTER);
+            close.setMinWidth(dp(44)); close.setMinHeight(dp(44));
+            close.setOnClickListener(v -> {
+                parent.removeView(card);
+                prefs.edit().putString("jmb_projects_prompt_ver", ver).apply();
+            });
+            header.addView(close, new LinearLayout.LayoutParams(dp(44), dp(44)));
+            card.addView(header);
+            TextView author = new TextView(act);
+            author.setText(Lang.tr("同一作者 · 本地工具与开发效率"));
+            author.setTextSize(Theme.TS_CAPTION); author.setTextColor(Theme.termMuted(act));
+            author.setPadding(0, 0, 0, dp(10)); card.addView(author);
+            addProjectLink(act, card, "ScreenBox", Lang.tr("截图整理与本地 OCR 搜索"),
+                    "https://github.com/wlmosv-png/ScreenBox", "layers");
+            addProjectLink(act, card, "apk-index", Lang.tr("APK 结构索引 · MCP 开发工具"),
+                    "https://github.com/wlmosv-png/apk-index", "doc");
+            parent.addView(card);
+            // Mark only after adding the actual card. The old Star prompt key stays untouched.
+            prefs.edit().putString("jmb_projects_prompt_ver", ver).apply();
+        } catch (Throwable t) { noteSwallowed("buildProjectsBanner", t); }
+    }
+
+    private void addProjectLink(Activity act, LinearLayout parent, String name,
+                                String description, final String url, String icon) {
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL); row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(8), dp(10), dp(8), dp(10));
+        row.setMinimumHeight(dp(62));
+        row.setBackground(controlBg(act, Theme.surface(act, 1)));
+        TextView mark = new TextView(act);
+        mark.setCompoundDrawablesWithIntrinsicBounds(Icons.d(act, icon, 23, Theme.termCyan(act)), null, null, null);
+        row.addView(mark, new LinearLayout.LayoutParams(dp(36), -2));
+        LinearLayout words = new LinearLayout(act); words.setOrientation(LinearLayout.VERTICAL);
+        TextView label = new TextView(act); label.setText(name); label.setTypeface(Theme.monoBold());
+        label.setTextSize(Theme.TS_BODY); label.setTextColor(Theme.termTxt(act)); words.addView(label);
+        TextView detail = new TextView(act); detail.setText(description); detail.setTextSize(Theme.TS_CAPTION);
+        detail.setTextColor(Theme.termMuted(act)); words.addView(detail);
+        row.addView(words, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView arrow = new TextView(act);
+        arrow.setCompoundDrawablesWithIntrinsicBounds(Icons.d(act, "chevron-r", 18, Theme.termMuted(act)), null, null, null);
+        row.addView(arrow, new LinearLayout.LayoutParams(dp(22), -2));
+        row.setContentDescription(name + ": " + description);
+        row.setOnClickListener(v -> {
+            try { act.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))); }
+            catch (Throwable t) { toast(Lang.tf("打开链接失败: {0}", t)); }
+        });
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
+        rp.setMargins(0, dp(4), 0, 0); parent.addView(row, rp);
     }
 
     /** 打开源码仓库（Star 用）。 */
@@ -10886,7 +10920,7 @@ public final class TGAutoSignCore {
         LinearLayout root = new LinearLayout(act);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(Theme.dp(act,10), Theme.dp(act,6), Theme.dp(act,10), Theme.dp(act,6));
-        buildStarBanner(act, root);
+        buildProjectsBanner(act, root);
         LinearLayout head = new LinearLayout(act);
         head.setOrientation(LinearLayout.VERTICAL);
         head.setBackground(Theme.header(act));

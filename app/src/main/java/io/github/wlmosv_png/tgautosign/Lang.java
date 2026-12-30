@@ -73,6 +73,12 @@ public final class Lang {
     private static final Map<String, String> EN = new HashMap<String, String>();
 
     static {
+        EN.put("不止签到，还有这些开源工具", "More open-source tools by wlmosv");
+        EN.put("关闭项目推荐", "Dismiss project recommendations");
+        EN.put("同一作者 · 本地工具与开发效率", "Local-first tools & developer productivity");
+        EN.put("截图整理与本地 OCR 搜索", "Screenshot organization & local OCR search");
+        EN.put("APK 结构索引 · MCP 开发工具", "APK structure index & MCP developer tools");
+
         // ── 短词表：空间紧张的等宽 chip（英文优先取这里）──
         EN_SHORT.put("全部目标", "All");
         EN_SHORT.put("只看重要", "Important");
