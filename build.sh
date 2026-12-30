@@ -113,11 +113,13 @@ _dsrc="$SRC_J/io/github/wlmosv_png/tgautosign"
 javac -encoding UTF-8 -cp "$_json" -d "$_dcls" \
  "$TGAS_SRC/tools/tests/stubs/android/content/SharedPreferences.java" \
  "$_dsrc/update/ConfigImport.java" "$_dsrc/DataFiles.java" "$_dsrc/AccountKey.java" \
+ "$_dsrc/ProjectArtwork.java" "$TGAS_SRC/tools/tests/ProjectArtworkTest.java" \
  "$_dsrc/RuleMatcher.java" "$TGAS_SRC/tools/tests/RuleMatcherTest.java" \
  "$TGAS_SRC/tools/tests/ConfigImportTest.java" "$TGAS_SRC/tools/tests/DataFilesTest.java"
 java -cp "$_dcls:$_json" io.github.wlmosv_png.tgautosign.ConfigImportTest
 java -cp "$_dcls:$_json" io.github.wlmosv_png.tgautosign.DataFilesTest
 java -cp "$_dcls:$_json" io.github.wlmosv_png.tgautosign.RuleMatcherTest
+java -cp "$_dcls:$_json" io.github.wlmosv_png.tgautosign.ProjectArtworkTest
 rm -rf "$_dcls"
 
 # ── 判定链纯逻辑测试组（2026-11-12 接线）──

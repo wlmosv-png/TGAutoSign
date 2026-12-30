@@ -869,11 +869,11 @@ public final class TGAutoSignCore {
         intro.setTextSize(Theme.TS_CAPTION); intro.setTextColor(Theme.termMuted(act));
         intro.setPadding(dp(4), 0, dp(4), dp(10)); content.addView(intro);
         addProjectLink(act, content, "TIMChatExport", Lang.tr("TIM 聊天记录浏览与多格式导出"),
-                "https://github.com/wlmosv-png/TIMChatExport", "doc");
+                "https://github.com/wlmosv-png/TIMChatExport");
         addProjectLink(act, content, "WPAForge", Lang.tr("查看项目介绍与使用说明"),
-                "https://github.com/wlmosv-png/wpaforge", "globe");
+                "https://github.com/wlmosv-png/wpaforge");
         addProjectLink(act, content, "ScreenBox", Lang.tr("截图整理与本地 OCR 搜索"),
-                "https://github.com/wlmosv-png/ScreenBox", "layers");
+                "https://github.com/wlmosv-png/ScreenBox");
         // An independent window overlays the panel instead of replacing or expanding its content.
         android.app.Dialog popup = new android.app.Dialog(act);
         popup.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
@@ -900,15 +900,24 @@ public final class TGAutoSignCore {
     }
 
     private void addProjectLink(Activity act, LinearLayout parent, String name,
-                                String description, final String url, String icon) {
+                                String description, final String url) {
         LinearLayout row = new LinearLayout(act);
         row.setOrientation(LinearLayout.HORIZONTAL); row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(8), dp(10), dp(8), dp(10));
         row.setMinimumHeight(dp(62));
         row.setBackground(controlBg(act, Theme.surface(act, 1)));
-        TextView mark = new TextView(act);
-        mark.setCompoundDrawablesWithIntrinsicBounds(Icons.d(act, icon, 23, Theme.termCyan(act)), null, null, null);
-        row.addView(mark, new LinearLayout.LayoutParams(dp(36), -2));
+        android.widget.ImageView mark = new android.widget.ImageView(act);
+        byte[] artwork = ProjectArtwork.png(name);
+        android.graphics.Bitmap bitmap = android.graphics.BitmapFactory.decodeByteArray(artwork, 0, artwork.length);
+        if (bitmap == null) throw new IllegalStateException("Invalid project artwork: " + name);
+        bitmap.setDensity(android.graphics.Bitmap.DENSITY_NONE);
+        mark.setImageBitmap(bitmap);
+        mark.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        mark.setContentDescription(name);
+        mark.clearColorFilter();
+        LinearLayout.LayoutParams artworkLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        artworkLp.rightMargin = dp(12);
+        row.addView(mark, artworkLp);
         LinearLayout words = new LinearLayout(act); words.setOrientation(LinearLayout.VERTICAL);
         TextView label = new TextView(act); label.setText(name); label.setTypeface(Theme.monoBold());
         label.setTextSize(Theme.TS_BODY); label.setTextColor(Theme.termTxt(act)); words.addView(label);
