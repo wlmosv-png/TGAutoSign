@@ -2100,9 +2100,9 @@ public final class SignLogicTest {
         // 无时间戳 + 无兜底起点 → 不猜（保守，不解除）
         tru("待确认·无时间戳无兜底不解除",
             !SignLogic.pendingAutoRetryDue(0L, T0 + 24 * 60 * 60_000L, 1, 0, 5));
-        // 2026-12-29：无时间戳 + 有当天起点兜底 → 可解除（老数据，否则永远卡死）
-        tru("待确认·老数据用当天零点兜底可解除",
-            SignLogic.pendingAutoRetryDue(0L, T0 + 24 * 60 * 60_000L, 1, 0, 5, T0));
+        // 日期不证明冷却起点：老数据缺时间戳时保留待确认，由用户处理。
+        tru("待确认·老数据无时间戳保留待确认",
+            !SignLogic.pendingAutoRetryDue(0L, T0 + 24 * 60 * 60_000L, 1, 0, 5, T0));
         // 兜底起点也还没到冷却 → 不解除
         tru("待确认·兜底起点未到冷却不解除",
             !SignLogic.pendingAutoRetryDue(0L, T0 + GAP - 1L, 1, 0, 5, T0));

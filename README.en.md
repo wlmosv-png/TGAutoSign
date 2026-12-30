@@ -158,6 +158,41 @@ sha256sum TGAutoSign-*.apk
 apksigner verify --print-certs TGAutoSign-*.apk
 ```
 
+<details>
+<summary>Release history · expand details</summary>
+
+## 更新日志 · Changelog
+
+### v1.7.6 (176) — 2026-12-29
+
+**新增功能**: Added batch text messaging. · Added opening a target's chat. · Added automatic release of pending-confirmation targets after cooldown. · Added a dedicated trigger path for automatic retry.
+
+**Improved**: Automatic retry now respects per-target fixed times. · Opening Telegram no longer gets blocked by the auto-check cooldown. · Fixed-time gating is now evaluated per target. · Menu and icon reorganization.
+
+**Fixed**: Fixed send spacing failing after the process resumes from system freeze. · Fixed wrong account attribution for send-triggered checks. · Fixed automatic retry re-sending targets already signed today. · Fixed targets being re-marked pending right after automatic release. · Fixed missing pending timestamps preventing automatic release. · Fixed leftover pending-timestamp keys after target deletion. · Fixed batch messaging getting stuck in queued state. · Fixed duplicate queueing of the same target during the send-slot wait.
+
+**测试**: Added logic tests and source-level guards.
+
+### v1.7.5 (175) — 2026-12-15
+
+**判定体系**: Reworked sign-in reply verdict to separate sign context from success evidence. · Added reply-association context pass-through across all verdict entry points. · Added a context-release decision for reliable reply association. · Added action-completion as a success evidence class. · Clarified the boundary between acknowledgment and completion; acknowledgment is not treated as success.
+
+**安全守卫**: Preserved and reinforced failure-evidence priority. · Preserved negation, announcement, tutorial, help, and panel filtering. · Strengthened persistence safety gating.
+
+**测试与验证**: Added dedicated tests for trigger-context binding. · Completed on-device verification.
+
+**Telegram 兼容性**: Reworked internal host symbol identification to reduce reliance on a fixed package structure. · Improved the symbol cache with host build fingerprint validation. · Improved automatic retry and recovery after symbol resolution failures. · Added a timeout for host structure parsing and improved exception handling. · Improved compatibility diagnostics for locating issues caused by host version changes.
+
+**多账号管理**: Fixed incorrect account counts in some environments. · Unified the source of truth for real account slots and their statistics. · Improved detection and handling of non-contiguous account slots. · Fixed phantom account entries caused by abnormal account counts reported by the host.
+
+**签到目标与数据展示**: Fixed inconsistency between account statistics and target counts. · Improved data consistency in multi-account scenarios. · Improved account identification and diagnostic information.
+
+**稳定性与测试**: Added host compatibility regression checks. · Improved tests for account identification and candidate matching. · Added checks for safe handling in abnormal scenarios. · Integrated the above checks into the build verification pipeline.
+
+[Full changelog →](https://github.com/wlmosv-png/TGAutoSign/blob/master/CHANGELOG.md)
+
+</details>
+
 ## License
 
 GPLv3. For personal learning and accounts you control. Follow Telegram's terms and each bot/group's rules.

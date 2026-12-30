@@ -7873,6 +7873,12 @@ public final class TGAutoSignCore {
         _gate.inFlight = isPendingFresh(_pfx, id);
         _gate.signedToday = todayStr().equals(prefs.getString(kLast(_pfx, id), ""));
         _gate.sentPendingFresh = isSentPendingFresh(_pfx, id);
+        // Recheck automatic retry constraints at actual send, not only batch selection.
+        if (!manual) {
+            boolean retryIsToday = todayStr().equals(prefs.getString(kRetryDay(_pfx, id), ""));
+            _gate.retryExhausted = retryIsToday && prefs.getInt(kRetry(_pfx, id), 0) >= RETRY_LIMIT;
+            _gate.inBackoff = retryIsToday && System.currentTimeMillis() < prefs.getLong(kRetryAt(_pfx, id), 0L);
+        }
         // 今日熔断（失败达上限 / 命中确定性失败词）——manual 也拦：
         // 「请先关注」这类再点一百次也是同一句话，不该让用户手动触发时白跑。
         _gate.disabled = isDailyBlocked(_pfx, id) || isPermanentFailedToday(_pfx, id)
@@ -7925,10 +7931,21 @@ public final class TGAutoSignCore {
                 final Map<String, Object> fEntry = entry;
                 final AccountManager.Ctx fCtx = ctx;
                 final boolean fManual = manual;
+                final String slotDay = todayStr();
                 mainHandler.postDelayed(new Runnable() { @Override public void run() {
                     try {
                         // 重排时 slotClaimed=true：槽位已认领，不再认领（否则无限后推）
-                        int _rc2 = sendSign0(fEntry, fCtx, fManual, true);
+                        Map<String, Object> slotEntry = fEntry;
+                        if (!fManual) {
+                            slotEntry = findEntryById(entryId(fEntry), fCtx.account);
+                            if (!slotDay.equals(todayStr()) || slotEntry == null
+                                    || fixedMinuteNotReached(fCtx.prefix, fCtx.account, entryId(slotEntry), entryDid(slotEntry))
+                                    || dailyUsed(fCtx.account) >= DAILY_CAP) {
+                                pendingSigns.remove(fCtx.prefix + entryId(fEntry));
+                                return;
+                            }
+                        }
+                        int _rc2 = sendSign0(slotEntry, fCtx, fManual, true);
                         // 2026-12-29：调用方此刻已 toast 过「已发起签到」，若这一轮被闸拦下
                         //   （1.5 秒内状态变了/用户又点了重试），必须补一句，否则就是
                         //   「说发了其实没发」的静默失败。
@@ -8642,6 +8659,16 @@ public final class TGAutoSignCore {
      *   （用户点得这么具体，通常是怀疑没签上，要允许强制重签）。
      */
     int trySignAllFor(String reason, boolean force, int account, boolean skipSigned) {
+        return trySignAllFor(reason, force, account, skipSigned, null);
+    }
+
+    private int trySignAllFor(String reason, boolean force, int account, boolean skipSigned,
+                              java.util.Set<String> selectedIds) {
+        final boolean automaticRetry = "自动重试".equals(reason);
+        if (automaticRetry && (selectedIds == null || selectedIds.isEmpty())) return 0;
+        final java.util.Set<String> retryIds = selectedIds == null ? null : new java.util.HashSet<String>(selectedIds);
+        final boolean manualSend = SignLogic.batchUsesManual(force, reason);
+        final String batchDay = todayStr();
         ctxAcc = accountLabel(account);
         ctxRound++;
         setCtxTrace("");
@@ -8747,6 +8774,7 @@ public final class TGAutoSignCore {
         for (Map<String, Object> m : list) {
             long dialogId = entryDid(m);
             String id = entryId(m);
+            if (!SignLogic.batchTargetSelected(reason, retryIds, id)) continue;
             try {
                 // 2026-11-12：**目标级**固定时刻过滤 —— 只跳过没到点的它，不影响别的目标。
                 if (_fixedTimeGate && fixedMinuteNotReached(prefix, account, id, dialogId)) continue;
@@ -8762,7 +8790,7 @@ public final class TGAutoSignCore {
                 }
                 // ── 统一闸（与 sendSign 同一套判据，见 SignLogic.decideSign）──
                 SignLogic.SignGate gate = new SignLogic.SignGate();
-                gate.manual = force;
+                gate.manual = manualSend;
                 gate.skipSigned = skipSigned;
                 gate.signedToday = today.equals(prefs.getString(kLast(prefix, id), ""));
                 gate.inFlight = isPendingFresh(prefix, id);
@@ -8785,7 +8813,7 @@ public final class TGAutoSignCore {
                     logd("[" + reason + "] " + dialogId + " 跳过（" + SignLogic.skipLabel(skip) + "）");
                     continue;
                 }
-                if (!force && dailyUsed(account) >= DAILY_CAP) {
+                if (!manualSend && dailyUsed(account) >= DAILY_CAP) {
                     logw("[" + reason + "] " + accountLabel(account) + " 今日动作已达上限 " + DAILY_CAP + "，本轮停止");
                     break;
                 }
@@ -8812,7 +8840,16 @@ public final class TGAutoSignCore {
                         // 日志会把"账号1的目标"标成 [账号2]（实测 11:25:56 那轮）。
                         try { ctxAcc = accountLabel(batchCtx.account); } catch (Throwable ignored) {}
                         logd("[" + reason + "] 尝试签到 " + did + " " + (KIND_CB.equals(entryKind(fm)) ? "[回调] " : "text=") + entryText(fm));
-                        sendSign(fm, batchCtx, force);
+                        if (automaticRetry) {
+                            if (!batchDay.equals(todayStr())) return;
+                            Map<String, Object> current = findEntryById(entryId(fm), batchCtx.account);
+                            if (current == null) return; // deleted while queued
+                            if (fixedMinuteNotReached(batchCtx.prefix, batchCtx.account, entryId(current), entryDid(current))) return;
+                            if (dailyUsed(batchCtx.account) >= DAILY_CAP) return;
+                            sendSign(current, batchCtx, false); // recheck pending/signed/disabled at actual send
+                        } else {
+                            sendSign(fm, batchCtx, manualSend);
+                        }
                     } catch (Throwable t) {
                         jlog("trySignAll 发送异常 " + entryDid(fm) + " : " + t);
                     }
@@ -18080,7 +18117,8 @@ public final class TGAutoSignCore {
     private int sweepStalePendingConfirm() {
         int n = 0;
         int nAuto = 0;   // 2026-12-29：自动解除（冷却到期）单独计数 —— 与「跨天残留清理」区分开
-        java.util.TreeSet<Integer> autoRetryAccs = new java.util.TreeSet<Integer>();  // 命中账号（解除后立刻排发送）
+        java.util.Map<Integer, java.util.Set<String>> autoRetryTargets = new java.util.TreeMap<Integer, java.util.Set<String>>();
+        boolean autoRetryCommitted = false;
         try {
             String today = todayStr();
             // 2026-12-01：删掉未使用的 accN —— 它按 activatedAccounts() 算，
@@ -18119,14 +18157,9 @@ public final class TGAutoSignCore {
                         int _att = sendAttemptsToday(prefix, id);
                         boolean _retryDayToday = today.equals(prefs.getString(kRetryDay(prefix, id), ""));
                         int _retryToday = _retryDayToday ? prefs.getInt(kRetry(prefix, id), 0) : 0;
-                        // 2026-12-29：_pendAt 缺失（老数据，本次才加 pendcfm_at_ 之前标的）
-                        //   → 传 startOfTodayMs() 作保守起点：那天亲手写的 pendcfm_day_
-                        //   就是「今天标的」的证据，冷却必然已过。否则 9056177964 这类
-                        //   遗留待确认永远解不开（真机 12-28 21:16 标、至今卡着）。
-                        long _todayStart = 0L;
-                        try { _todayStart = startOfTodayMs(); } catch (Throwable _eTS2) { noteSwallowed("pendingAutoRetry.todayStart", _eTS2); }
+                        // Old pending records without a timestamp stay pending; midnight is not evidence.
                         if (SignLogic.pendingAutoRetryDue(_pendAt, System.currentTimeMillis(), _att,
-                                                          _retryToday, RETRY_LIMIT, _todayStart)) {
+                                                          _retryToday, RETRY_LIMIT)) {
                             e.remove(k);
                             e.remove(prefix + "pendcfm_day_" + id);
                             e.remove(prefix + "pendcfm_note_" + id);
@@ -18168,7 +18201,12 @@ public final class TGAutoSignCore {
                             //   的事实证据（按天存日期），mayMarkNoReply 的证据门要用它
                             //   区分「回复判不出」与「bot 未回复」。清掉会把前者降级成后者。
                             nAuto++;
-                            try { autoRetryAccs.add(Integer.valueOf(accountOfPrefix(prefix))); } catch (Throwable ignored) {}
+                            try {
+                                Integer retryAcc = Integer.valueOf(accountOfPrefix(prefix));
+                                java.util.Set<String> selected = autoRetryTargets.get(retryAcc);
+                                if (selected == null) { selected = new java.util.HashSet<String>(); autoRetryTargets.put(retryAcc, selected); }
+                                selected.add(id);
+                            } catch (Throwable ignored) {}
                             jlog("[自动重试] 待确认已冷却 " + SignLogic.PENDING_AUTO_RETRY_MS / 60000L
                                  + " 分钟且今日发送未满 " + SignLogic.MAX_SEND_ATTEMPTS
                                  + " 次 → 解除待确认（并清 silent 计数），等心跳自动重发：" + id);
@@ -18199,38 +18237,24 @@ public final class TGAutoSignCore {
                 n++;
                 continue;
             }
-            // 2026-12-29：有「自动解除」时必须 commit()（同步落盘）——
-            //   紧接着就要排发送，而发送前的闸（decideSign）要读 opt_/sent_at_/
-            //   pendcfm_ 研判能不能发。apply() 是异步的，马上读到的还是旧值 →
-            //   闸门仍按「待确认」拦下 → 这次解除就白做了。
-            if (nAuto > 0) e.commit(); else if (n > 0) e.apply();
+            // Schedule immediate retry only after persistence acknowledges this release.
+            if (nAuto > 0) autoRetryCommitted = e.commit(); else if (n > 0) e.apply();
         } catch (Throwable t) { noteSwallowed("sweepStalePendingConfirm", t); }
         if (n > 0) jlog("清理跨天残留的「待确认」标记 " + n + " 个");
-        if (nAuto > 0) {
+        if (nAuto > 0 && autoRetryCommitted) {
             jlog("[自动重试] 本轮解除「待确认」" + nAuto + " 个（冷却到期）");
-            // 2026-12-29：**不等下一次心跳** —— 窗口外心跳 15 分钟一轮
-            //   （nextTickInterval → TICK_OFFHOURS_MS）。20 分钟冷却到点时
-            //   很容易刚好错过一轮（真机 22:51 到点、22:52 仍无动作）。
-            //   这里解完立刻给命中账号排一次自动批量签，省掉那 15 分钟。
-            try {
-                for (Integer ai : autoRetryAccs) {
-                    final int fAcc2 = ai.intValue();
-                    if (!isAccountEnabled(fAcc2)) continue;
-                    mainHandler.postDelayed(new Runnable() { @Override public void run() {
-                        // force=true ：绕开 decideTrigger 的「自动检查冷却」（AUTO_CHECK_MIN_GAP_MS
-                        //   = 10 分钟）—— 用户刚开过 TG 的话此刻正处在冷却里，
-                        //   force=false 会被判 T_SKIP 直接返回（真机 22:52 就是「按策略跳过
-                        //   （无事可做/冷却中）」）。manual 分支仍会查 sendAttemptsExhausted /
-                        //   retryExhausted / inBackoff / disabled，不会绕掉这些保护。
-                        // ★ 必须 4 参 + skipSigned=true（与「手动全部」按钮同口径）：
-                        //   3 参版 skipSigned=false → manual 分支放行「今天已签」的目标
-                        //   → **整账号当天签过的全部被重发**（真机 22:56:26 实测 10 条）。
-                        //   force=true 只是为了绕开「自动检查冷却」，不能连 skipSigned 一起放掉。
-                        try { trySignAllFor("自动重试", true, fAcc2, true); }
-                        catch (Throwable _eAR2) { noteSwallowed("pendingAutoRetry.kick", _eAR2); }
-                    } }, 3000L + (long) (random.nextInt(4000)));
-                }
-            } catch (Throwable _eARk) { noteSwallowed("pendingAutoRetry.kick", _eARk); }
+            // Only queue IDs actually released by this sweep, never every target in the account.
+            final String retryDay = todayStr();
+            for (java.util.Map.Entry<Integer, java.util.Set<String>> retryGroup : autoRetryTargets.entrySet()) {
+                final int fAcc2 = retryGroup.getKey().intValue();
+                final java.util.Set<String> selectedIds = new java.util.HashSet<String>(retryGroup.getValue());
+                if (!isAccountEnabled(fAcc2)) continue;
+                mainHandler.postDelayed(new Runnable() { @Override public void run() {
+                    if (!retryDay.equals(todayStr())) return;
+                    try { trySignAllFor("自动重试", true, fAcc2, true, selectedIds); }
+                    catch (Throwable t) { noteSwallowed("pendingAutoRetry.kick", t); }
+                } }, 3000L + (long) random.nextInt(4000));
+            }
         }
         return n;
     }

@@ -3709,43 +3709,27 @@ public final class SignLogic {
     /** 待确认后多久允许自动重试一次。 */
     public static final long PENDING_AUTO_RETRY_MS = 20L * 60 * 1000;
 
-    /**
-     * 待确认是否「冷却到期、可以自动解除并重试」。
-     *
-     * @param pendingAtMs 待确认置位时刻（毫秒；0 = 老数据没记，走 fallback 判据）
-     * @param nowMs       当前时刻
-     * @param attempts    今日已发送次数（send_n_）
-     * @param retryToday  今日重试计数（用户点「忽略今天」会写 RETRY_LIMIT）
-     * @param retryLimit  今日重试上限
-     * @return true = 可以自动解除待确认 → 让它有机会再发一次
-     *
-     * <p>**2026-12-29 补的老数据出口**：pendcfm_at_ 是本次新加的键，
-     *   之前被标成待确认的目标**没有**它。原来这里「0 → 不猜 → false」
-     *   会让这些目标永远解不开（真机 9056177964 在 12-28 21:16 就被标、
-     *   至今卡在那里）。所以：pendingAtMs 缺失时，退回用 `pendDayId` 推断 ——
-     *   若「今天标的」这一条为真，且今天已经过了冷却期（用当天零点作保守
-     *   起点也必然已到点），则允许解除。这不是「猜」：日期标记是当时亲手写的。
-     */
+    /** Auto retry never inherits manual privileges, even when bypassing check cooldown. */
+    public static boolean batchUsesManual(boolean force, String reason) {
+        return force && !"自动重试".equals(reason);
+    }
+
+    /** Automatic recovery is scoped to this sweep's account-local target IDs. */
+    public static boolean batchTargetSelected(String reason, java.util.Set<String> ids, String id) {
+        return !"自动重试".equals(reason) || (ids != null && ids.contains(id));
+    }
+
     public static boolean pendingAutoRetryDue(long pendingAtMs, long nowMs, int attempts,
                                                int retryToday, int retryLimit) {
         return pendingAutoRetryDue(pendingAtMs, nowMs, attempts, retryToday, retryLimit, 0L);
     }
 
-    /** 带老数据兜底起点（todayStartMs）的重载。 */
+    /** Kept for source compatibility. A day stamp does not prove the cooldown start. */
     public static boolean pendingAutoRetryDue(long pendingAtMs, long nowMs, int attempts,
                                                int retryToday, int retryLimit, long todayStartMs) {
-        if (retryToday >= retryLimit) return false;            // 用户已放弃 / 次数用尽
-        if (attempts >= MAX_SEND_ATTEMPTS) return false;      // 今日发送次数硬闸
-        long since;
-        if (pendingAtMs > 0L) {
-            since = pendingAtMs;
-        } else if (todayStartMs > 0L) {
-            since = todayStartMs;      // 老数据：用当天零点作保守起点（必已过冷却）
-        } else {
-            return false;              // 两个都没有 → 不猜
-        }
-        if (nowMs - since < PENDING_AUTO_RETRY_MS) return false;
-        return true;
+        if (retryToday >= retryLimit || attempts >= MAX_SEND_ATTEMPTS) return false;
+        if (pendingAtMs <= 0L || pendingAtMs > nowMs) return false;
+        return nowMs - pendingAtMs >= PENDING_AUTO_RETRY_MS;
     }
 
     /**
