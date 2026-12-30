@@ -127,6 +127,8 @@ public final class Keys {
     /** 归档：最后一个有证据的轮次（不随重试删除，供回溯）。 */
     public static String evRoundArchived(String p, String id) { return p + "ev_round_" + id; }
     /** result_ 所属轮次：旧轮结论不得作用于新轮。 */
+    public static String result(String p, String id) { return p + "result_" + id; }
+    public static String resultDay(String p, String id) { return p + "result_day_" + id; }
     public static String resultRound(String p, String id)     { return p + "result_round_" + id; }
     /** 今天观察链路是否健康（锚点 A\/B 至少收到过一批事件），值 = 日期。 */
     public static String chainOk()                      { return "chain_ok"; }
@@ -203,7 +205,7 @@ public final class Keys {
     public static final String[] ENTRY_HEADS = {
             "learned_", "kind_", "did_", "data_", "hash_", "msg_id_",
             "pre_", "loc_", "last_", "opt_", "retry_", "retry_at_", "retry_day_", "sent_at_", "answered_", "send_n_",
-            "signed_at_", "miss_at_",
+            "signed_at_", "miss_at_", "result_", "result_day_", "result_round_",
             "frozen_", "snooze_", "pendcfm_", "pendcfm_day_", "pendcfm_note_", "pendcfm_result_", "title_",
             "fail_streak_", "fail_laststamp_", "fail_alert_", "fail_date_",
             "fails_today_", "fails_day_", "permfail_",
@@ -233,10 +235,10 @@ public final class Keys {
             // 新增键时：**按长度插入到正确位置**，并跑 check-orphan-prefix.py。
             "fail_laststamp_", "panelstale_day_", "pendcfm_result_", "pendcfm_note_",
             "result_round_", "fail_streak_", "fails_today_", "pendcfm_day_", "fail_alert_",
-            "panelstale_", "pendcfm_at_", "silent_day_", "fail_date_", "fails_day_", "retry_day_", "round_day_",
+            "result_day_", "panelstale_", "pendcfm_at_", "silent_day_", "fail_date_", "fails_day_", "retry_day_", "round_day_",
             "signed_at_", "answered_", "ev_grade_", "ev_round_", "peerkind_", "permfail_",
             "retry_at_", "learned_", "miss_at_", "pendcfm_", "sent_at_", "sign_at_", "frozen_",
-            "msg_id_", "send_n_", "silent_", "snooze_", "nr_ok_", "retry_", "round_", "title_",
+            "result_", "msg_id_", "send_n_", "silent_", "snooze_", "nr_ok_", "retry_", "round_", "title_",
             "data_", "hash_", "kind_", "did_", "loc_", "opt_", "pre_"
 
     };

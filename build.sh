@@ -103,6 +103,21 @@ if [ "${TGAS_SKIP_TESTS:-0}" != 1 ] && [ -f "$TGAS_SRC/tools/tests/SignLogicTest
   rm -rf "$_tcls"
 fi
 
+# Data-safety tests use the real Android org.json implementation, test-only jar.
+echo "== 数据安全与导入事务回归 =="
+python3 "$TGAS_SRC/tools/check-audit-regressions.py"
+_json="${TGAS_TEST_JSON_JAR:-/usr/share/java/com.android.json.jar}"
+tgas_need "$_json" "test org.json jar (Debian libandroid-json-java or TGAS_TEST_JSON_JAR)"
+_dcls=$(mktemp -d)
+_dsrc="$SRC_J/io/github/wlmosv_png/tgautosign"
+javac -encoding UTF-8 -cp "$_json" -d "$_dcls" \
+ "$TGAS_SRC/tools/tests/stubs/android/content/SharedPreferences.java" \
+ "$_dsrc/update/ConfigImport.java" "$_dsrc/DataFiles.java" "$_dsrc/AccountKey.java" \
+ "$TGAS_SRC/tools/tests/ConfigImportTest.java" "$TGAS_SRC/tools/tests/DataFilesTest.java"
+java -cp "$_dcls:$_json" io.github.wlmosv_png.tgautosign.ConfigImportTest
+java -cp "$_dcls:$_json" io.github.wlmosv_png.tgautosign.DataFilesTest
+rm -rf "$_dcls"
+
 # ── 判定链纯逻辑测试组（2026-11-12 接线）──
 # 为什么单列：这 9 个测试文件此前**从未被 build.sh 跑过**（含 StageTableTest 79 条、
 #   TriggerPolicyTest 174 条、VerdictEvidenceTest、DualChainDiffTest 两条判定链互斥基线）——
@@ -358,6 +373,7 @@ if [ "${TGAS_SKIP_WIRESET:-0}" != 1 ]; then
         -cp "$TGAS_SRC/tools/tests/stubs:$TGAS_ANDROID_JAR" \
         "$TGAS_SRC"/tools/tests/stubs/android/content/*.java \
         "$TGAS_SRC/tools/tests/persist/FileSharedPreferences.java" \
+        "$TGAS_SRC/tools/tests/persist/PersistTest.java" \
         "$_wsrc/SignLogic.java" "$_wsrc/Keys.java" "$_wsrc/PrefsStore.java" \
         "$_wsrc/SignStateStore.java" "$_wsrc/SoundGate.java" "$_wsrc/Diag.java" \
         "$_wsrc/DateUtils.java" "$_wsrc/PickEntry.java" \
@@ -369,6 +385,9 @@ if [ "${TGAS_SKIP_WIRESET:-0}" != 1 ]; then
         "$TGAS_SRC/tools/tests/ScopedWireTest.java" \
         "$TGAS_SRC/tools/tests/JudgeOnGateTest.java" 2>&1; then
     _wfail=0
+    _pdir=$(mktemp -d)
+    java -cp "$_wcls:$TGAS_SRC/tools/tests/stubs" io.github.wlmosv_png.tgautosign.persist.PersistTest "$_pdir" || _wfail=1
+    rm -rf "$_pdir"
     for _t in UnkPoolSourcesTest LearnFlowTest SavedMsgPolicyTest ScopedWireTest JudgeOnGateTest; do
       java -cp "$_wcls:$TGAS_SRC/tools/tests/stubs" io.github.wlmosv_png.tgautosign.$_t || _wfail=1
     done

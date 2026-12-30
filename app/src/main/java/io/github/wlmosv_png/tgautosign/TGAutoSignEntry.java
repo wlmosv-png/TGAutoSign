@@ -533,7 +533,7 @@ public final class TGAutoSignEntry extends XposedModule {
                             .intercept(chain -> {
                                 try {
                                     try { Diag.hookFired("C"); } catch (Throwable ignored) {}
-                            if (CORE.onSendRequest(chain.getArgs().toArray())) {
+                            if (CORE.onSendRequest(chain.getArgs().toArray(), chain.getThisObject())) {
                                         return null; // /jmb 管理命令：拦截不发送
                                     }
                                 } catch (Throwable ignored) {}

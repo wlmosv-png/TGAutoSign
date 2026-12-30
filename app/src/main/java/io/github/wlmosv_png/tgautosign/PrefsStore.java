@@ -5,25 +5,10 @@ import android.content.SharedPreferences;
 import java.util.Map;
 
 /**
- * 持久化访问层（Refactor 1.6.1 · 步骤 2）。
- *
- * 为什么需要它：
- *   重构前 TGAutoSignCore 有 244 处直接访问 prefs，其中 81 处 edit、
- *   69 处 apply / 12 处 commit。落盘方式（apply/commit）的语义**没有任何规则**，
- *   导致今天连踩两次同类坑：
- *     - markOptimistic 用 apply → 紧跟其后的巡检读不到 → 同一目标并发发多次
- *     - 设置保存 catch 吞异常 + apply → 写失败仍提示"已保存"
- *
- * 本类固化的规则：
- *   ① **状态机用键**（last_/opt_/retry_/sent_at_/pendcfm_/frozen_/snooze_ 等）
- *      → 一律 {@code commit()}。这些键会被**紧随其后的读**依赖（闸门判断），
- *        apply 的异步窗口会让闸门失效。
- *   ② **设置类键**（jmb_* 全局配置）→ commit 也可接受（低频），统一 commit 更安全。
- *   ③ 纯展示/缓存类（可丢）→ 允许 apply（但本类默认 commit，除非显式 fast()）。
- *
- * 另外：
- *   - 所有方法都不抛出（内部吞异常并返回默认值），与既有代码风格一致。
- *   - 提供 {@link #setChecked} 让调用方能判断"写成功了吗"（设置保存的反馈需要）。
+ * Preference access. commit() reports synchronous persistence; apply() updates memory
+ * immediately but persists asynchronously for standard Android SharedPreferences.
+ * Neither API is a cross-process synchronization mechanism. Existing state-machine
+ * writes retain their durability contract; this audit does not globally replace them.
  */
 public final class PrefsStore {
 

@@ -34,12 +34,19 @@ public final class BatchTask {
         public final String title;
         public int state = BatchSend.ST_QUEUED;   // ST_QUEUED / ST_SENT / ST_FAILED
         public String err;                         // 失败原因（人话），null = 无
+        public boolean submitted;
         public int msgId;                          // 成功后回执消息 id（0 = 未取到）
 
         Item(String id, long did, String title) {
             this.id = id == null ? "" : id;
             this.did = did;
             this.title = title == null ? "" : title;
+        }
+
+        private Item copy() {
+            Item out = new Item(id, did, title);
+            out.state = state; out.err = err; out.msgId = msgId; out.submitted = submitted;
+            return out;
         }
 
         public boolean isSent()   { return state == BatchSend.ST_SENT; }
@@ -61,7 +68,30 @@ public final class BatchTask {
     public boolean cancelled() { return cancelled; }
     public boolean finished()  { return finished; }
 
-    public void cancel()    { cancelled = true; }
+    public synchronized void cancel() {
+        cancelled = true;
+        for (Item it : items) if (it.state == BatchSend.ST_QUEUED && !it.submitted) it.state = BatchSend.ST_CANCELLED;
+    }
+    public synchronized boolean beginSend(int idx) {
+        if (cancelled || finished || idx < 0 || idx >= items.size()) return false;
+        Item it=items.get(idx);
+        if(it.state!=BatchSend.ST_QUEUED || it.submitted)return false;
+        it.submitted=true;return true;
+    }
+    /** Callback timeout is unknown, not proof of failure. A late callback can still correct it. */
+    public synchronized boolean expire(int idx) {
+        if(idx<0 || idx>=items.size())return false;
+        Item it=items.get(idx);
+        if(!it.submitted || it.state!=BatchSend.ST_QUEUED)return false;
+        it.state=BatchSend.ST_UNKNOWN;return true;
+    }
+    public synchronized int countState(int state) {
+        int n=0;for(Item it:items)if(it.state==state)n++;return n;
+    }
+    public synchronized boolean finishIfSettled() {
+        if(finished || cursor()<size()) return false;
+        finished=true; return true;
+    }
     public void markFinished() { finished = true; }
 
     /** 登记一个待发收件人（已在 BatchSend.toRecipients 过滤去重过）。 */
@@ -72,17 +102,19 @@ public final class BatchTask {
     public synchronized int size() { return items.size(); }
 
     public synchronized Item get(int idx) {
-        return (idx >= 0 && idx < items.size()) ? items.get(idx) : null;
+        return (idx >= 0 && idx < items.size()) ? items.get(idx).copy() : null;
     }
 
     /** 复制一份只读快照，供 UI 渲染（避免与发送线程交叉）。 */
     public synchronized List<Item> snapshot() {
-        return new ArrayList<Item>(items);
+        List<Item> out = new ArrayList<Item>();
+        for (Item item : items) out.add(item.copy());
+        return out;
     }
 
     /** 第 idx 条：已发出且拿到回执。 */
     public synchronized void markSent(int idx, int msgId) {
-        Item it = get(idx);
+        Item it = idx >= 0 && idx < items.size() ? items.get(idx) : null;
         if (it == null) return;
         it.state = BatchSend.ST_SENT;
         it.msgId = msgId;
@@ -91,7 +123,7 @@ public final class BatchTask {
 
     /** 第 idx 条：失败（err 为人话原因）。 */
     public synchronized void markFailed(int idx, String err) {
-        Item it = get(idx);
+        Item it = idx >= 0 && idx < items.size() ? items.get(idx) : null;
         if (it == null) return;
         it.state = BatchSend.ST_FAILED;
         it.err = err == null ? "发送失败" : err;

@@ -54,7 +54,10 @@ public final class ConfigStore {
 
     // ---------------- 导出 ----------------
 
-    public static Report exportAll(Context ctx) {
+    public static Report exportAll(Context ctx) { return exportSnapshot(ctx, false); }
+    public static Report exportBackup(Context ctx) { return exportSnapshot(ctx, true); }
+
+    private static Report exportSnapshot(Context ctx, boolean automatic) {
         Report rep = new Report();
         try {
             JSONObject root = new JSONObject();
@@ -95,19 +98,17 @@ public final class ConfigStore {
             }
 
             String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
-            String fileName = "TGAutoSign-config-" + UpdateChecker.VERSION_NAME + "-" + stamp + ".json";
+            String fileName = (automatic ? "TGAutoSign-backup-" : "TGAutoSign-config-") + UpdateChecker.VERSION_NAME + "-" + stamp + "-" + java.util.UUID.randomUUID().toString().substring(0, 8) + ".json";
             byte[] data = root.toString(2).getBytes("UTF-8");
 
             File dir = ctx.getExternalFilesDir(SUB_DIR);
             if (dir != null) {
                 if (!dir.exists()) dir.mkdirs();
                 File out = new File(dir, fileName);
-                OutputStream os = new FileOutputStream(out);
-                os.write(data);
-                os.close();
+                io.github.wlmosv_png.tgautosign.DataFiles.writeUtf8Atomic(out, new String(data, "UTF-8"));
                 rep.path = out.getAbsolutePath();
             }
-            if (Build.VERSION.SDK_INT >= 29) {
+            if (!automatic && Build.VERSION.SDK_INT >= 29) {
                 ContentValues v = new ContentValues();
                 v.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
                 v.put(MediaStore.Downloads.MIME_TYPE, "application/json");
@@ -180,7 +181,7 @@ public final class ConfigStore {
             // 都被判成「不认识的老键」丢弃，日志里显示为「忽略 14 个」。
             // 注意：「清空配置」的 KEEP_ON_CLEAR 明确保留 acc*_cfg_*，
             // 可见这两个白名单必须保持一致，否则导出→清空→导入就会丢配置。
-            "cfg_", "timer_"};
+            "result_day_", "result_round_", "result_", "cfg_", "timer_"};
 
     /** 是不是目标/状态键（含不带 acc 前缀的老格式）；不是的就是设置项 */
     public static boolean isEntryKey(String k) {
@@ -205,7 +206,7 @@ public final class ConfigStore {
             java.util.ArrayList<File> keep = new java.util.ArrayList<File>();
             for (File f : fs) {
                 String n = f.getName();
-                if (n.startsWith("TGAutoSign-config") && n.endsWith(".json") && f.isFile()) keep.add(f);
+                if ((n.startsWith("TGAutoSign-config") || n.startsWith("TGAutoSign-backup-")) && n.endsWith(".json") && f.isFile()) keep.add(f);
             }
             java.util.Collections.sort(keep, new java.util.Comparator<File>() {
                 @Override public int compare(File a, File b) { return Long.compare(b.lastModified(), a.lastModified()); }
@@ -220,17 +221,7 @@ public final class ConfigStore {
         Report rep = new Report();
         try {
             if (f == null || !f.exists()) { rep.message = "文件不存在"; return rep; }
-            if (replace) {
-                for (String name : PREFS_LIST) {
-                    SharedPreferences sp = ctx.getSharedPreferences(name, Context.MODE_PRIVATE);
-                    SharedPreferences.Editor ed = sp.edit();
-                    for (String k : new java.util.ArrayList<String>(sp.getAll().keySet())) {
-                        if (isEntryKey(k)) ed.remove(k);
-                    }
-                    ed.apply();
-                }
-            }
-            return applyJson(ctx, read(f), rep);
+            return applyJson(ctx, read(f), rep, replace);
         } catch (Throwable t) {
             rep.ok = false;
             rep.message = String.valueOf(t);
@@ -240,44 +231,20 @@ public final class ConfigStore {
 
     /** 导入前先看一眼文件里有什么（用于给用户确认）。 */
     private static Report applyJson(Context ctx, String text, Report rep) throws Exception {
-        JSONObject root = new JSONObject(text);
-        int fmt = root.optInt(FORMAT_KEY, 0);
-        if (fmt == 0 || fmt > FORMAT_VERSION) {
-            rep.message = "配置文件格式不支持（format=" + fmt + "）";
-            return rep;
+        return applyJson(ctx, text, rep, false);
+    }
+
+    private static Report applyJson(Context ctx, String text, Report rep, boolean replace) throws Exception {
+        ConfigImport.Keys keys = ConfigStore::isEntryKey;
+        ConfigImport.Plan plan = ConfigImport.parse(text, PREFS_LIST, FORMAT_VERSION, UpdateChecker.MODULE_ID, keys);
+        // Keep a recovery copy before destructive replacement; invalid input never reaches here.
+        if (replace) {
+            Report backup = exportBackup(ctx);
+            if (!backup.ok) throw new java.io.IOException("Cannot back up existing configuration: " + backup.message);
+            rep.path = backup.path;
         }
-        JSONObject prefs = root.optJSONObject("prefs");
-        if (prefs == null) { rep.message = "配置文件里没有 prefs 段"; return rep; }
-        int n = 0, bad = 0;
-        for (String name : PREFS_LIST) {
-            JSONObject file = prefs.optJSONObject(name);
-            if (file == null) continue;
-            SharedPreferences sp = ctx.getSharedPreferences(name, Context.MODE_PRIVATE);
-            SharedPreferences.Editor ed = sp.edit();
-            java.util.Iterator<String> it = file.keys();
-            while (it.hasNext()) {
-                String k = it.next();
-                if (!isEntryKey(k) && !k.startsWith("jmb_")) { bad++; continue; }   // 不认识的键不写
-                JSONObject cell = file.optJSONObject(k);
-                if (cell == null) { bad++; continue; }
-                String t = cell.optString("t", "s");
-                Object v = cell.opt("v");
-                if (v == null) { bad++; continue; }
-                if ("s".equals(t)) ed.putString(k, String.valueOf(v));
-                else if ("i".equals(t)) ed.putInt(k, cell.optInt("v"));
-                else if ("l".equals(t)) ed.putLong(k, cell.optLong("v"));
-                else if ("b".equals(t)) ed.putBoolean(k, cell.optBoolean("v"));
-                else if ("f".equals(t)) ed.putFloat(k, (float) cell.optDouble("v"));
-                else ed.putString(k, String.valueOf(v));
-                n++;
-            }
-            ed.commit();
-            rep.prefFiles++;
-        }
-        rep.keys = n;
-        rep.skipped = bad;
-        rep.ok = n > 0;
-        if (!rep.ok) rep.message = "配置文件里没有可写入的键";
+        rep.prefFiles = ConfigImport.apply(plan, name -> ctx.getSharedPreferences(name, Context.MODE_PRIVATE), keys, replace);
+        rep.keys = plan.keys; rep.skipped = plan.skipped; rep.ok = true;
         return rep;
     }
 
@@ -319,16 +286,8 @@ public final class ConfigStore {
     }
 
     private static String read(InputStream in) throws Exception {
-        StringBuilder sb = new StringBuilder();
-        BufferedReader br = new BufferedReader(new InputStreamReader(in, "UTF-8"));
-        try {
-            char[] buf = new char[4096];
-            int n;
-            long total = 0;
-            while ((n = br.read(buf)) > 0 && total < 8 * 1024 * 1024) { sb.append(buf, 0, n); total += n; }
-        } finally {
-            try { br.close(); } catch (Throwable ignored) {}
+        try (InputStream input = in) {
+            return io.github.wlmosv_png.tgautosign.DataFiles.readUtf8(input, io.github.wlmosv_png.tgautosign.DataFiles.MAX_JSON_BYTES);
         }
-        return sb.toString();
     }
 }

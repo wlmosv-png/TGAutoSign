@@ -73,6 +73,13 @@ public final class Lang {
     private static final Map<String, String> EN = new HashMap<String, String>();
 
     static {
+        EN.put("结果未知", "Result unknown");
+        EN.put("已取消", "Cancelled");
+        EN.put("等待在途结果", "Waiting for in-flight results");
+        EN.put("未知 {0} · 取消 {1}", "Unknown {0} · Cancelled {1}");
+        EN.put("群发结算：成功 {0} · 失败 {1} · 未知 {2} · 取消 {3}", "Batch settled: sent {0} · failed {1} · unknown {2} · cancelled {3}");
+
+        EN.put("目标已删除", "Target was deleted");
         EN.put("作者的其他项目", "More projects by wlmosv");
         EN.put("展开三个项目", "Explore three projects");
         EN.put("wlmosv 的其他开源项目，点击查看详情", "Explore more open-source projects by wlmosv");

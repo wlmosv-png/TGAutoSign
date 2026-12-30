@@ -57,6 +57,13 @@ public final class PersistTest {
         dir = new File(args.length > 0 ? args[0] : "/data/local/tmp/persist-run");
         if (!dir.exists()) dir.mkdirs();
 
+        SignStateStore isolated = newStore("account-isolation");
+        isolated.markReason("acc0_", "same_cb1", SignLogic.R_FAILED);
+        isolated.markReason("acc3_", "same_cb1", SignLogic.R_BTN_STALE);
+        SignStateStore isolatedReloaded = reopen("account-isolation");
+        eq("accounts retain A after reopening", isolatedReloaded.resultOf("acc0_", "same_cb1"), SignLogic.R_FAILED);
+        eq("accounts retain B after reopening", isolatedReloaded.resultOf("acc3_", "same_cb1"), SignLogic.R_BTN_STALE);
+        eq("third account has no inherited result", isolatedReloaded.resultOf("acc2_", "same_cb1"), -1);
         scenarioA();
         scenarioB();
         scenarioC();

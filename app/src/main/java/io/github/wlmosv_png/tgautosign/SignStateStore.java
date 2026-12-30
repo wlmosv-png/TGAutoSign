@@ -18,7 +18,7 @@ package io.github.wlmosv_png.tgautosign;
  *   I2. opt_ 表示"今天已发出、尚无结论"。与 last_ 分离；有最终结论时清掉。
  *   I3. 写 last_ 必须同时清 opt_ / pendcfm_ / panelstale_ / silent_ / retry_，
  *       并清 fail_streak_（否则"连续失败天数"会跨过成功的日子继续累加）。
- *   I4. 所有状态键用 commit()：闸门依赖紧随其后的读。
+ *   I4. 状态事务用 commit() 确认持久化；同进程 apply() 也立即更新内存。
  *   I5. pendcfm_ = "需要人看一眼"，pendcfm_note_ = 为什么（resultCode）。
  *       一次执行必须落到恰好一个归类；有结论时两者都清（见 markResult）。
  */
@@ -183,8 +183,8 @@ public final class SignStateStore {
             if (isSignedToday(prefix, id)) {
                 store.tx(ed -> ed.remove(Keys.opt(prefix, id))
                                  .remove(Keys.sentAt(prefix, id))
-                                 .remove("result_" + id)
-                                 .remove("result_day_" + id));
+                                 .remove(Keys.result(prefix, id))
+                                 .remove(Keys.resultDay(prefix, id)));
                 return;
             }
             /* 无论什么归类 —— bot 已经结束了这一轮，opt_ 和 sent_at_ 必须清掉。
@@ -200,8 +200,8 @@ public final class SignStateStore {
                 // 界面 statusOf() 读不到 → 落回「待签」（用户实测：
                 // 日志明明写着「命中失败词 → 判定未成功」，列表却显示待签）。
                 // 现在 result_ 独立存，任何归类都能如实显示。
-                ed.putString("result_" + id, SignLogic.resultCode(result));
-                ed.putString("result_day_" + id, today());
+                ed.putString(Keys.result(prefix, id), SignLogic.resultCode(result));
+                ed.putString(Keys.resultDay(prefix, id), today());
                 ed.putInt(Keys.resultRound(prefix, id), _curRound);   // 本轮专属，供跨轮隔离
                 if (result == SignLogic.R_NO_REPLY) {
                     // 只有过了证据门才走到这里 → 打上资格标记；读取方认标记才敢说"未回复"
@@ -251,8 +251,8 @@ public final class SignStateStore {
             //   于是它写的原因几乎永远读不到，与注释承诺的"让界面如实显示原因"相反。
             //   现在与 markResult 保持一致，同时写本轮轮次。
             final int curRound = roundOf(prefix, id);
-            store.tx(ed -> ed.putString("result_" + id, SignLogic.resultCode(result))
-                             .putString("result_day_" + id, today())
+            store.tx(ed -> ed.putString(Keys.result(prefix, id), SignLogic.resultCode(result))
+                             .putString(Keys.resultDay(prefix, id), today())
                              .putInt(Keys.resultRound(prefix, id), curRound));
         } catch (Throwable t) { swallow("markReason", t); }
     }
@@ -283,9 +283,9 @@ public final class SignStateStore {
             // 2026-10-28：已签 → 没有异常归类可谈（历史残留也不显示）
             if (isSignedToday(prefix, id)) return -1;
             // 独立键优先（按天有效；跨天视为无归类）
-            String d = store.s("result_day_" + id, "");
+            String d = store.s(Keys.resultDay(prefix, id), "");
             if (d != null && d.equals(today())) {
-                int r = SignLogic.resultOfCode(store.s("result_" + id, ""));
+                int r = SignLogic.resultOfCode(store.s(Keys.result(prefix, id), ""));
                 if (r >= 0) {
                     // 2026-11-08 P0：**轮次隔离** —— 旧轮的结论不得作用于新轮。
                     // 重试不删除 result_（证据不破坏性删除），但用 result_round_ 标记它属于哪一轮；
@@ -436,8 +436,8 @@ public final class SignStateStore {
           .remove(prefix + "retry_click_" + id)
           .remove("nr_" + prefix + id)
           .remove("nrday_" + prefix + id)
-          .remove("result_" + id)
-          .remove("result_day_" + id);
+          .remove(Keys.result(prefix, id))
+          .remove(Keys.resultDay(prefix, id));
     }
 
     /** 清掉与"今日已签"互斥的全部状态键。【唯一入口】 */
@@ -465,8 +465,8 @@ public final class SignStateStore {
                     // 2026-10-28 修：独立归类键也必须一起清 ——
                     // resultOf() **优先**读它，残留会让"已签"的目标仍显示「判不出」
                     // （真机实测：last_=今天 而 result_=replied_unknown）。
-                    .remove("result_" + id)
-                    .remove("result_day_" + id));
+                    .remove(Keys.result(prefix, id))
+                    .remove(Keys.resultDay(prefix, id)));
             clearFailStreak(prefix, id);
         } catch (Throwable t) { swallow("clearPostSignState", t); }
     }

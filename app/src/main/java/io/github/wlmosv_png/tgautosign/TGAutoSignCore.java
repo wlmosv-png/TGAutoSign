@@ -436,8 +436,8 @@ public final class TGAutoSignCore {
         volatile String lastText = "";
         PanelLive(long d){ did=d; }
     }
-    private final Map<Long, PanelLive> panelLive = new HashMap<Long, PanelLive>();
-    private final Set<Long> panelHitBusy = new HashSet<Long>();
+    private final Map<String, PanelLive> panelLive = new HashMap<String, PanelLive>();
+    private final Set<String> panelHitBusy = new HashSet<String>();
 
     /** 没有任何目标的已登录账号数（用于启动提示里提醒） */
         private int accountsWithoutTargets() {
@@ -4237,26 +4237,38 @@ public final class TGAutoSignCore {
         return null;
     }
 
-    private Map<String, Object> findTextEntry(long did, String text) {
-        for (Map<String, Object> m : targetsNow()) {
+    private List<Map<String, Object>> targetsForAccount(int account) {
+        List<Map<String, Object>> out = new ArrayList<Map<String, Object>>();
+        loadTargetsInto(accountPrefix(account), out);
+        return out;
+    }
+
+    private Map<String, Object> findTextEntry(long did, String text) { return findTextEntry(did, text, currentAccount()); }
+
+    private Map<String, Object> findTextEntry(long did, String text, int account) {
+        for (Map<String, Object> m : targetsForAccount(account)) {
             if (entryDid(m) == did && KIND_TEXT.equals(entryKind(m)) && entryText(m).equals(String.valueOf(text))) return m;
         }
         return null;
     }
 
-    private Map<String, Object> findCbEntry(long did, byte[] data) {
+    private Map<String, Object> findCbEntry(long did, byte[] data) { return findCbEntry(did, data, currentAccount()); }
+
+    private Map<String, Object> findCbEntry(long did, byte[] data, int account) {
         if (data == null) return null;
-        for (Map<String, Object> m : targetsNow()) {
+        for (Map<String, Object> m : targetsForAccount(account)) {
             if (entryDid(m) == did && KIND_CB.equals(entryKind(m)) && Arrays.equals(entryData(m), data)) return m;
         }
         return null;
     }
 
     /** 新条目 id：<did>_<seq>（文本）或 <did>_cb<seq>（回调），与旧键 acc{N}_learned_<did> 永不冲突 */
-    private String nextEntryId(long did, String kind) {
+    private String nextEntryId(long did, String kind) { return nextEntryId(did, kind, currentAccount()); }
+
+    private String nextEntryId(long did, String kind, int account) {
         int maxSeq = 0;
         String prefix = did + (KIND_CB.equals(kind) ? "_cb" : "_");
-        for (Map<String, Object> m : targetsNow()) {
+        for (Map<String, Object> m : targetsForAccount(account)) {
             String id = entryId(m);
             if (id.startsWith(prefix)) {
                 try { maxSeq = Math.max(maxSeq, Integer.parseInt(id.substring(prefix.length()))); } catch (Throwable ignored) {}
@@ -6749,7 +6761,7 @@ public final class TGAutoSignCore {
             mainHandler.postDelayed(new Runnable(){ @Override public void run(){
                 try {
                     boolean stillWaiting;
-                    synchronized (waitingPanel) { stillWaiting = waitingPanel.containsKey(id); }
+                    synchronized (waitingPanel) { stillWaiting = waitingPanel.containsKey(AccountKey.entry(account, id)); }
                     if (!stillWaiting) return;   // 面板已到并已触发
                     // 仍在等：保留等待状态（迟到的面板照样能命中）。
                     logd("[" + id + "] 面板还没来（该 bot 推面板较慢，实测 34 秒~2 分钟）…继续等");
@@ -6762,11 +6774,11 @@ public final class TGAutoSignCore {
             mainHandler.postDelayed(new Runnable(){ @Override public void run(){
                 try {
                     boolean dropped;
-                    synchronized (waitingPanel) { dropped = waitingPanel.remove(id) != null; waitingPanelDeadline.remove(id); }
+                    synchronized (waitingPanel) { dropped = waitingPanel.remove(AccountKey.entry(account, id)) != null; waitingPanelDeadline.remove(AccountKey.entry(account, id)); }
                     if (dropped) {
                         logw("[" + id + "] 等面板总超时（" + (PANEL_TOTAL_MS / 1000L)
                              + " 秒），本次放弃并交回重试；若该 bot 面板来得很慢，建议改用「文本指令」目标");
-                        Map<String, Object> en = findEntryById(id);
+                        Map<String, Object> en = findEntryById(id, account);
                         if (en != null) countSoftFail(en, account, "等面板总超时，稍后重试");
                     }
                 } catch (Throwable ignored) {}
@@ -6779,7 +6791,7 @@ public final class TGAutoSignCore {
     }
 
     /** 面板刷新事件回调：若有条目正等这个 did 的面板，立即触发点按钮（msg_id 最新）。 */
-    private void onPanelRefreshedForWaiting(long did) {
+    private void onPanelRefreshedForWaiting(long did, int eventAccount) {
         try {
             String hitId = null;
             int hitAcc = -1;
@@ -6789,35 +6801,26 @@ public final class TGAutoSignCore {
                 // HashMap 迭代顺序。改成：全部收集后优先取"等待时间最长（最早发起）"的那条，
                 // 且一次只消费一个（面板刷新事件本来就对应一次前置命令的回应）。
                 long bestDeadline = Long.MAX_VALUE;
-                ArrayList<String> stale = new ArrayList<String>();
                 for (java.util.Map.Entry<String, long[]> e : waitingPanel.entrySet()) {
                     long[] v = e.getValue();
-                    if (v == null || v.length < 2 || v[0] != did) continue;
+                    if (!AccountKey.matches(v, eventAccount, did)) continue;
                     Long dl = waitingPanelDeadline.get(e.getKey());
                     long dlv = dl == null ? Long.MAX_VALUE : dl.longValue();
                     if (dlv < bestDeadline) { bestDeadline = dlv; hitId = e.getKey(); hitAcc = (int) v[1]; }
                 }
-                for (java.util.Map.Entry<String, long[]> e : waitingPanel.entrySet()) {
-                    long[] v = e.getValue();
-                    if (v != null && v.length > 1 && v[0] == did && !e.getKey().equals(hitId)) stale.add(e.getKey());
-                }
                 if (hitId != null) {
                     waitingPanel.remove(hitId);
                     waitingPanelDeadline.remove(hitId);
-                    for (String sk : stale) { waitingPanel.remove(sk); waitingPanelDeadline.remove(sk); }
                 }
             }
             if (hitId != null) {
                 jlog("[" + hitId + "] 面板已刷新，立即点按钮签到（msg_id 最新）");
                 // 找到对应条目并触发签到
-                Map<String, Object> target = hitAcc >= 0 ? findEntryById(hitId, hitAcc) : findEntryById(hitId);
-                // 这里是**同一条签到的后续步骤**（前置命令已发、面板刚刷新，现在点按钮）。
-                // 必须传 manual=true 跳过串行闸：闸门是这次签到自己在第一步占下的，
-                // 不跳过就会"自己拦自己"——面板刷新了却点不出去，永远卡在"已有签到在途"
-                //（实测 ExteraLess 上 8439387373_cb1 反复被拦、始终签不上）。
-                // 用发起时锁定的账号，不用 currentAccount()：面板刷新可能隔几秒，
-                // 期间切号会把这个目标发到错误账号（与定时任务 armTask 同类 bug）。
-                if (target != null) sendSign(target, hitAcc >= 0 ? hitAcc : currentAccount(), true);
+                Map<String, Object> target = hitAcc >= 0 ? findEntryById(AccountKey.entryId(hitId), hitAcc) : null;
+                // A continuation is automatic, not a user override. The same account's
+                // fresh panel cache skips re-sending pres; actual-send gates remain active.
+                if (target != null && !fixedMinuteNotReached(accountPrefix(hitAcc), hitAcc, entryId(target), entryDid(target))
+                        && dailyUsed(hitAcc) < DAILY_CAP) sendSign(target, hitAcc, false);
             }
         } catch (Throwable _e1) { noteSwallowed("onPanelRefreshedForWaiting", _e1); }
     }
@@ -6878,7 +6881,7 @@ public final class TGAutoSignCore {
     private void testEntry(String id){
         Map<String,Object> m=findEntryById(id);
         if (m==null){ toast("目标不存在"); return; }
-        wakeFired.remove(id);
+        wakeFired.remove(accountPrefix() + id);
         jlog("【测试】手动验证 id="+id+" did="+entryDid(m)+" kind="+entryKind(m)+" 前置="+cbPres(m));
         // 手动测试是用户明确要发：清掉同一 bot 的串行闸与待确认标记，否则会被
         //「该对话已有签到在途」挡掉（实测：连点两次都被拦，看着像功能没反应）。
@@ -7179,7 +7182,9 @@ public final class TGAutoSignCore {
      *   用户手填是明确意图，必须豁免。同理 LEARN_ENABLED 是"自动学习"总开关，
      *   不该拦住"用户手动加目标"。
      */
-    private void learnTarget(long dialogId, String text, boolean userExplicit) {
+    private void learnTarget(long dialogId, String text, boolean userExplicit) { learnTarget(dialogId, text, userExplicit, currentAccount()); }
+
+    private void learnTarget(long dialogId, String text, boolean userExplicit, int account) {
 
         syncAccount();
 
@@ -7188,8 +7193,8 @@ public final class TGAutoSignCore {
         // 闸装在这里（而不是各入口），一处拦住全部调用方。
         // 2026-10-09：userExplicit（手动填的）跳过这道闸 —— 见上面的方法注释。
         if (!userExplicit && System.currentTimeMillis() > learnBypassUntil
-                && buttonLearnNeedsConfirm(dialogId, text, null, panelContext(dialogId))) {
-            if (pendingConfirmAdd(currentAccount(), dialogId, text)) {
+                && buttonLearnNeedsConfirm(dialogId, text, null, panelContext(dialogId, account))) {
+            if (pendingConfirmAdd(account, dialogId, text)) {
                 jlog("【按钮学习·待确认】uid=" + dialogId + " -> " + text + "（未确认，暂不加入）");
             }
             return;
@@ -7199,23 +7204,23 @@ public final class TGAutoSignCore {
             logd("忽略无效 dialogId=0");
             return;
         }
-        if (findTextEntry(dialogId, String.valueOf(text)) != null) {
+        if (findTextEntry(dialogId, String.valueOf(text), account) != null) {
             logd("目标 " + dialogId + " 已加过相同指令，跳过");
             return;
         }
         Map<String, Object> m = new HashMap<>();
-        m.put("id", nextEntryId(dialogId, KIND_TEXT));
+        m.put("id", nextEntryId(dialogId, KIND_TEXT, account));
         m.put("did", dialogId);
         m.put("text", String.valueOf(text));
         m.put("kind", KIND_TEXT);
         if (dialogId < 0) {   // 群 / 频道：记下类型与群名，发送时走 chat 支路
             m.put("peerKind", "chat");
-            String ct = chatTitle(dialogId, currentAccount());
+            String ct = chatTitle(dialogId, account);
             if (ct != null) m.put("title", ct);
         }
-        String prefix = accountPrefix();
+        String prefix = accountPrefix(account);
         persistEntry(prefix, m);
-        addTargetEntry(m);
+        if (account == currentAccount()) addTargetEntry(m); else invalidateTargetCache();
         logs("【自动学习】新目标 " + dialogId + " -> " + text);
         String tShort = text != null && text.length() > 18 ? text.substring(0, 18) + "…" : text;
         toast(Lang.tf("已添加新签到目标: {0}", tShort));
@@ -7228,7 +7233,9 @@ public final class TGAutoSignCore {
 
     /** 学习回调按钮目标（inline button，v1.3.0 新增）。同 bot 相同 data 去重。 */
     // @return true 表示真的写入了目标；false 表示被闸/去重拦下。
-    private boolean learnCallback(long dialogId, String display, byte[] data, long hash, int msgId) {
+    private boolean learnCallback(long dialogId, String display, byte[] data, long hash, int msgId) { return learnCallback(dialogId, display, data, hash, msgId, currentAccount()); }
+
+    private boolean learnCallback(long dialogId, String display, byte[] data, long hash, int msgId, int account) {
 
         syncAccount();
 
@@ -7250,40 +7257,40 @@ public final class TGAutoSignCore {
                     ? String.valueOf(display).trim() : cbDataLabel(data);
             String _dataStr = "";
             try { _dataStr = new String(data, "UTF-8"); } catch (Throwable ignored) {}
-            if (buttonLearnNeedsConfirm(dialogId, _disp, _dataStr, panelContext(dialogId))) {
-                if (pendingConfirmAdd(currentAccount(), dialogId, _disp)) {
+            if (buttonLearnNeedsConfirm(dialogId, _disp, _dataStr, panelContext(dialogId, account))) {
+                if (pendingConfirmAdd(account, dialogId, _disp)) {
                     jlog("【按钮学习·待确认】uid=" + dialogId + " -> " + _disp + "（未确认，暂不加入）");
                 }
                 return false;
             }
         }
-        if (findCbEntry(dialogId, data) != null) {
+        if (findCbEntry(dialogId, data, account) != null) {
             logd("目标 " + dialogId + " 已加过相同回调按钮，跳过");
             return false;
         }
         String label = display != null && display.trim().length() > 0 ? String.valueOf(display).trim() : Lang.tr("回调按钮");
         Map<String, Object> m = new HashMap<>();
-        m.put("id", nextEntryId(dialogId, KIND_CB));
+        m.put("id", nextEntryId(dialogId, KIND_CB, account));
         m.put("did", dialogId);
         m.put("text", label);
         m.put("kind", KIND_CB);
         if (dialogId < 0) {
             m.put("peerKind", "chat");
-            String ct = chatTitle(dialogId, currentAccount());
+            String ct = chatTitle(dialogId, account);
             if (ct != null) m.put("title", ct);
         }
         m.put("data", data);
         m.put("hash", hash);
         m.put("msgId", msgId);
-        String prefix = accountPrefix();
+        String prefix = accountPrefix(account);
         persistEntry(prefix, m);
-        addTargetEntry(m);
+        if (account == currentAccount()) addTargetEntry(m); else invalidateTargetCache();
         try { prefs.edit().remove(kTimerPlan(prefix, todayStr())).apply(); } catch (Throwable _e4) { noteSwallowed("learnCallback", _e4); }
         logs("【自动学习】新回调目标 " + dialogId + " -> [" + label + "] data=" + Base64.getEncoder().encodeToString(data) + " msg_id=" + msgId);
         // 该对话已有别的回调目标 → 提醒这多半是"顺手收着玩"，不是真签到按钮。
         int sameBot = 0;
         try {
-            for (Map<String, Object> x : targetsSnapshot()) {
+            for (Map<String, Object> x : targetsForAccount(account)) {
                 if (entryDid(x) == dialogId && KIND_CB.equals(entryKind(x))) sameBot++;
             }
         } catch (Throwable _eP) { noteSwallowed("learnCallback(计数)", _eP); }
@@ -7407,7 +7414,7 @@ public final class TGAutoSignCore {
             }
             return;
         }
-        learnTarget(did, t);
+        learnTarget(did, t, false, account);
         jlog("【网络层自动学习】新目标 " + did + " -> " + t);
     }
 
@@ -7752,8 +7759,8 @@ public final class TGAutoSignCore {
             if (bodyText != null && bodyText.length() > 0) {
                 PanelLive pl;
                 synchronized (panelLive) {
-                    pl = panelLive.get(did);
-                    if (pl == null) { pl = new PanelLive(did); panelLive.put(did, pl); }
+                    pl = panelLive.get(AccountKey.peer(account, did));
+                    if (pl == null) { pl = new PanelLive(did); panelLive.put(AccountKey.peer(account, did), pl); }
                 }
                 synchronized (pl) { pl.lastText = bodyText; }
             }
@@ -7771,8 +7778,8 @@ public final class TGAutoSignCore {
             if (did==0 || btns==null || btns.isEmpty()) return;
             PanelLive pl;
             synchronized (panelLive) {
-                pl=panelLive.get(did);
-                if (pl==null){ pl=new PanelLive(did); panelLive.put(did, pl); }
+                pl=panelLive.get(AccountKey.peer(account, did));
+                if (pl==null){ pl=new PanelLive(did); panelLive.put(AccountKey.peer(account, did), pl); }
             }
             synchronized (pl) {
                 pl.msgId=mid; pl.ts=System.currentTimeMillis();
@@ -7787,16 +7794,18 @@ public final class TGAutoSignCore {
             }
             jlog("[面板] 更新 uid="+did+" msg="+mid+" 回调按钮="+pl.buttons.size());
             // 改革：先看有没有条目正等这个 did 的面板（前置命令刚发出），有就立即点按钮
-            onPanelRefreshedForWaiting(did);
-            if (inWindow() || inMissBackTime()) fireLiveSign(did, account); else logOnce("panelwin_out:" + did, LV_DEBUG, "[面板] 窗口外且非补签时段，不触发补签 uid=" + did);
+            onPanelRefreshedForWaiting(did, account);
+            if (inWindowOf(account) || inMissBackTimeOf(account)) fireLiveSign(did, account); else logOnce("panelwin_out:" + did, LV_DEBUG, "[面板] 窗口外且非补签时段，不触发补签 uid=" + did);
         } catch (Throwable _e7) { noteSwallowed("updatePanelLiveButtons", _e7); }
     }
 
     /** 该 did 的面板缓存是否"新鲜"（默认 90 秒内更新过）。区分"刚推来的有效面板"与"旧残留"。 */
-    private boolean isPanelFresh(long did, long maxAgeMs){
+    private boolean isPanelFresh(long did, long maxAgeMs) { return isPanelFresh(did, maxAgeMs, currentAccount()); }
+
+    private boolean isPanelFresh(long did, long maxAgeMs, int account) {
         try {
             PanelLive pl;
-            synchronized (panelLive){ pl = panelLive.get(did); }
+            synchronized (panelLive){ pl = panelLive.get(AccountKey.peer(account, did)); }
             if (pl == null) return false;
             synchronized (pl){
                 if (pl.buttons.isEmpty()) return false;
@@ -7806,9 +7815,11 @@ public final class TGAutoSignCore {
     }
 
     /** 匹配：面板当前按钮（data 精确 > 文本一致 > 最近点击）；6 小时内没见过面板视为过期 */
-    private CbButton resolveLiveButton(long did, byte[] fixedData, String text){
+    private CbButton resolveLiveButton(long did, byte[] fixedData, String text) { return resolveLiveButton(did, fixedData, text, currentAccount()); }
+
+    private CbButton resolveLiveButton(long did, byte[] fixedData, String text, int account) {
         PanelLive pl;
-        synchronized (panelLive){ pl=panelLive.get(did); }
+        synchronized (panelLive){ pl=panelLive.get(AccountKey.peer(account, did)); }
         if (pl==null) return null;
         synchronized (pl) {
             if (System.currentTimeMillis()-pl.ts > 6L*3600*1000L) return null;
@@ -7832,12 +7843,12 @@ public final class TGAutoSignCore {
     /** 事件驱动：面板刚更新且该 bot 今日未签 → 立即补签（did 级 8 秒防抖） */
     private void fireLiveSign(final long did, final int fAcc){
         try {
-            synchronized (panelHitBusy){ if (panelHitBusy.contains(did)) return; panelHitBusy.add(did); }
+            synchronized (panelHitBusy){ if (panelHitBusy.contains(AccountKey.peer(fAcc, did))) return; panelHitBusy.add(AccountKey.peer(fAcc, did)); }
             mainHandler.postDelayed(new Runnable(){ @Override public void run(){
-                synchronized (panelHitBusy){ panelHitBusy.remove(did); }
+                synchronized (panelHitBusy){ panelHitBusy.remove(AccountKey.peer(fAcc, did)); }
                 try {
                     String prefix=accountPrefix(fAcc);
-                    if (!inWindow() && !inMissBackTime()) { logOnce("panelwin_out2:" + did, LV_DEBUG, "[面板事件] " + did + " 窗口外且非补签时段，跳过补签"); return; }
+                    if (!inWindowOf(fAcc) && !inMissBackTimeOf(fAcc)) { logOnce("panelwin_out2:" + did, LV_DEBUG, "[面板事件] " + did + " 窗口外且非补签时段，跳过补签"); return; }
                     List<Map<String, Object>> list=new ArrayList<>();
                     loadTargetsInto(prefix, list);
                     for (Map<String, Object> m:list){
@@ -7845,13 +7856,13 @@ public final class TGAutoSignCore {
                         String id=entryId(m);
                         if (todayStr().equals(prefs.getString(prefix+"last_"+id, ""))) continue;
                         // 定时模式下收口到时刻表：计划时刻未到不签；已过点且未开补签也不签
-                        if (TIMER_ENABLED) {
+                        if (timerOf(fAcc)) {
                             int planMin = timerPlanMin(prefix, id);
                             java.util.Calendar cc = java.util.Calendar.getInstance();
                             int nowMin = cc.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cc.get(java.util.Calendar.MINUTE);
                             if (planMin < 0) { logd("[面板事件] "+did+" 定时模式无计划时刻，跳过"); break; }
                             if (planMin > nowMin) { logd("[面板事件] "+did+" 定时模式计划 "+String.format("%02d:%02d", planMin/60, planMin%60)+" 未到，交给时刻表"); break; }
-                            if (!MISS_BACK) { logd("[面板事件] "+did+" 定时模式已过点且未开补签，跳过"); break; }
+                            if (!missBackOf(fAcc)) { logd("[面板事件] "+did+" 定时模式已过点且未开补签，跳过"); break; }
                             logd("[面板事件] "+did+" 定时模式已过点，开启补签：立即补");
                             sendSign(m, fAcc);
                             break;
@@ -8118,7 +8129,7 @@ public final class TGAutoSignCore {
             }
         }
         final List<String> pres = cbPres(entry);
-        if (KIND_CB.equals(kind) && !pres.isEmpty() && !wakeFired.contains(id)) {
+        if (KIND_CB.equals(kind) && !pres.isEmpty() && !wakeFired.contains(accountPrefix(account) + id)) {
             // 缓存优先（1.6.1）：面板**事件**可能早就发生过了 —— bot 在发起签到之前就推过
             // 带按钮的消息（实测 2026-09-24：22:05:43 缓存 msg=21833，22:06:04 才发起）。
             // 这时若仍"等面板事件"，等于等一个已过去的事件，只能拖到总超时。
@@ -8127,18 +8138,18 @@ public final class TGAutoSignCore {
             // sendSign(...,true) 回到本函数，形成无限递归（实测一次刷出 6 万条日志）。
             // 缓存命中就只跳过"发前置命令"这一步，其余仍走下面的正常按钮流程，
             // 由 resolveLiveButton 用缓存里的最新 msg_id 直接发。
-            final boolean cacheHit = isPanelFresh(dialogId, 90L * 1000L);
+            final boolean cacheHit = isPanelFresh(dialogId, 90L * 1000L, account);
             if (cacheHit) {
                 jlog("[" + id + "] 缓存里已有新鲜面板，跳过前置命令，直接点按钮");
             } else {
-                wakeFired.add(id);
+                wakeFired.add(accountPrefix(account) + id);
                 mainHandler.postDelayed(new Runnable() {
-                    @Override public void run() { wakeFired.remove(id); }
+                    @Override public void run() { wakeFired.remove(accountPrefix(account) + id); }
                 }, 45000L);
                 // 发前置命令前就建立「等面板」状态，面板事件一到立即命中（不因递归延时错过）
                 synchronized (waitingPanel) {
-                    waitingPanel.put(id, new long[]{dialogId, account});
-                    waitingPanelDeadline.put(id, System.currentTimeMillis() + PANEL_WAIT_MS);
+                    waitingPanel.put(AccountKey.entry(account, id), new long[]{dialogId, account});
+                    waitingPanelDeadline.put(AccountKey.entry(account, id), System.currentTimeMillis() + PANEL_WAIT_MS);
                 }
                 jlog("[" + id + "] 前置命令将发送，先进入等面板状态（did=" + dialogId + "）");
                 sendPreAndResign(entry, account, peer, pres, 0);
@@ -8151,13 +8162,13 @@ public final class TGAutoSignCore {
             if (KIND_CB.equals(kind)) {
                 Class<?> cbCls = classEx("org.telegram.tgnet.TLRPC$TL_messages_getBotCallbackAnswer");
                 // 1.4.5 Live Panel：优先当前面板匹配的按钮（发完前置命令重入时面板已刷新）
-                CbButton live = resolveLiveButton(dialogId, entryData(entry), fText);
+                CbButton live = resolveLiveButton(dialogId, entryData(entry), fText, account);
                 // 守卫（1.6.1）：panelLive 里没有该 did 的**新鲜**面板时，entry 里存的 msg_id 是
                 // "用户绑定时那一条"。对「新发消息型」bot（每发一条指令就换一条带按钮的新消息，
                 // 旧按钮立即失效）必然 MESSAGE_ID_INVALID —— 实测 hope 社工库 8439387373 每次如此。
                 // 这种 bot 的按钮只能等它把新消息推过来（onUpdateProcessed → updatePanelLive）；
                 // 拿不到就应"稍后重试"，而不是发一个必然失败的请求再标「待确认」。
-                boolean panelFresh = isPanelFresh(dialogId, 90L * 1000L);
+                boolean panelFresh = isPanelFresh(dialogId, 90L * 1000L, account);
                 if (live == null && !panelFresh) {
                     logw("[" + id + "] 面板未就绪（该 bot 的按钮随消息变化，需等新消息）→ 本次跳过，稍后重试");
                     countSoftFail(entry, account, "等不到带签到按钮的新消息，稍后重试");
@@ -8308,8 +8319,8 @@ public final class TGAutoSignCore {
                                     //   · 实测 8439387373 在 10:42 被熔断，当天 12:09 仍签上了 ——
                                     //     证明它并非"确定性拒绝"。
                                     // 正确做法：看**面板新鲜度**，三分类处置。
-                                    boolean triedPres = wakeFired.contains(fId);
-                                    boolean _pFresh = isPanelFresh(fDialogId, 90L * 1000L);
+                                    boolean triedPres = wakeFired.contains(fPrefix + fId);
+                                    boolean _pFresh = isPanelFresh(fDialogId, 90L * 1000L, fAccount);
                                     if (_pFresh) {
                                         // 面板是新的 → 用最新 msg_id 重发一次（这才是 MESSAGE_ID_INVALID 的解法）
                                         int _rt = panelStaleCount(fPrefix, fId) + 1;
@@ -8345,7 +8356,7 @@ public final class TGAutoSignCore {
                                     // 面板没就绪 → **不发必然失败的请求**，等新消息推过来
                                     // （3788 行注释已说明这个做法，这里保持一致）
                                     if (!triedPres && fPres != null && !fPres.isEmpty()) {
-                                        wakeFired.add(fId);
+                                        wakeFired.add(fPrefix + fId);
                                         mainHandler.postDelayed(new Runnable(){ @Override public void run(){
                                             try { sendPreAndResign(fEntry, fAccount, fPeer, fPres, 0); } catch (Throwable _e14) { noteSwallowed("sendSign", _e14); }
                                         } }, 5000L);
@@ -14342,7 +14353,6 @@ public final class TGAutoSignCore {
 
     private void doImportNow(Activity act, java.io.File f, boolean replace) {
         int before = targetsSnapshot().size();
-        try { if (replace) clearAllConfig(); } catch (Throwable ignored) {}
         ConfigStore.Report rep = ConfigStore.importMerge(appContext, f, replace);
         if (!rep.ok) {
             loge("导入失败：" + rep.message);
@@ -22418,7 +22428,7 @@ public final class TGAutoSignCore {
         try {
             String today = todayStr();
             if (!force && today.equals(prefs.getString(kBackupDay(), ""))) return false;
-            ConfigStore.Report rep = ConfigStore.exportAll(appContext);
+            ConfigStore.Report rep = ConfigStore.exportBackup(appContext);
             if (!rep.ok) { loge("自动备份失败: " + rep.message); return false; }
             prefs.edit().putString(kBackupDay(), today).apply();
             jlog("[备份] 已生成 " + rep.path);
@@ -22436,7 +22446,7 @@ public final class TGAutoSignCore {
             if (fs == null) return;
             java.util.List<java.io.File> bks = new java.util.ArrayList<java.io.File>();
             for (java.io.File f : fs) {
-                if (f != null && f.isFile() && f.getName().endsWith(".eta-backup.json")) bks.add(f);
+                if (f != null && f.isFile() && DataFiles.isAutomaticBackup(f.getName())) bks.add(f);
             }
             if (bks.size() <= keep) return;
             java.util.Collections.sort(bks, new java.util.Comparator<java.io.File>() {
@@ -23169,10 +23179,12 @@ public final class TGAutoSignCore {
      * 验证码类签到 bot 的提示语（如"请在 30 秒内点击图中事物的按钮"）就挂在这条消息上，
      * 用户写一条规则即可挡住整类 bot，不必去穷举它会出什么图/什么按钮。
      */
-    private String panelContext(long did) {
+    private String panelContext(long did) { return panelContext(did, currentAccount()); }
+
+    private String panelContext(long did, int account) {
         try {
             PanelLive pl;
-            synchronized (panelLive) { pl = panelLive.get(did); }
+            synchronized (panelLive) { pl = panelLive.get(AccountKey.peer(account, did)); }
             if (pl == null) return "";
             synchronized (pl) {
                 String t = pl.lastText;
@@ -23193,11 +23205,13 @@ public final class TGAutoSignCore {
      *
      * @return 找到的按钮文案；找不到返回 null（调用方应回退到 data 解码串）
      */
-    private String buttonTextForData(long did, byte[] data) {
+    private String buttonTextForData(long did, byte[] data) { return buttonTextForData(did, data, currentAccount()); }
+
+    private String buttonTextForData(long did, byte[] data, int account) {
         if (data == null || data.length == 0) return null;
         try {
             PanelLive pl;
-            synchronized (panelLive) { pl = panelLive.get(did); }
+            synchronized (panelLive) { pl = panelLive.get(AccountKey.peer(account, did)); }
             if (pl == null) return null;
             synchronized (pl) {
                 for (CbButton b : pl.buttons) {
@@ -24690,7 +24704,7 @@ public final class TGAutoSignCore {
                             byte[] d = (byte[]) data;
                             // 只有"模块自己发起"的回调（该目标正在发送中）才乐观标记；
                             // 用户手动点按钮不该被当成签到成功（发送 ≠ 成功）
-                            Map<String, Object> cbEntry = findCbEntry(u, d);
+                            Map<String, Object> cbEntry = findCbEntry(u, d, hookAccount);
                             if (cbEntry != null && isPendingFresh(accountPrefix(hookAccount), entryId(cbEntry))) {
                                 // 只标"请求已发出"（opt_），**不写 kLast**。
                                 // 这里只是"请求即将发出去"，服务器尚未响应；
@@ -24709,11 +24723,11 @@ public final class TGAutoSignCore {
                             // 因此网络层这条兜底就是官方版唯一的回调学习入口。
                             // 判断与 UI 层保持一致：只尊重「排除的 bot」与「排除规则」，
                             // 这两者都是用户自己定的；不再对按钮性质做任何猜测（2026-09-28）。
-                            if (findCbEntry(u, d) == null && d.length > 0) {
+                            if (_ha >= 0 && findCbEntry(u, d, hookAccount) == null && d.length > 0) {
                                 // 优先用面板快照里的**真实按钮文案**（用户可见）；
                                 // 取不到才回退到 data 解码串。判据以文案为准，
                                 // 避免「文案是签到、data 像随机串」的真按钮被误挡。
-                                String realText = buttonTextForData(u, d);
+                                String realText = buttonTextForData(u, d, hookAccount);
                                 String disp = (realText != null && realText.trim().length() > 0)
                                         ? realText : cbDataLabel(d);
                                 int mid0 = 0;
@@ -24727,7 +24741,7 @@ public final class TGAutoSignCore {
                                 boolean _selfReq = consumeSelfCbRequest(accountPrefix(hookAccount), u, d);
                                 String deny = _selfReq ? "模块自身发出的请求（不学习）"
                                             : (!AUTO_LEARN ? "按钮学习已关闭（设置→学习行为→按钮学习）"
-                                              : learnDenyReason(u, disp, new String(d, "UTF-8"), panelContext(u)));
+                                              : learnDenyReason(u, disp, new String(d, "UTF-8"), panelContext(u, hookAccount)));
                                 if (captureArmed) {
                                     // 捕获兜底：UI 层按钮 hook 不命中时（Nagram 实测），网络层是唯一入口。
                                     captureArmed = false;
@@ -24738,7 +24752,7 @@ public final class TGAutoSignCore {
                                         // 注意：TL_messages_getBotCallbackAnswer 本身没有 hash 字段（官方版会抛 NoSuchFieldException），
                                         // 用容错读取，取不到就传 0。
                                         Object h = getFieldValSafe(req, "hash");
-                                        boolean _learned = learnCallback(u, disp, d, h instanceof Number ? ((Number) h).longValue() : 0L, mid0);
+                                        boolean _learned = learnCallback(u, disp, d, h instanceof Number ? ((Number) h).longValue() : 0L, mid0, hookAccount);
                                         // 2026-10-05：只有真的写入了才说「已学习」，否则明确写「已转待确认」。
                                         // 旧版无论结果都打同一句，排障时严重误导（看着像学进去了，其实被闸拦了）。
                                         if (_learned) {
@@ -24756,7 +24770,7 @@ public final class TGAutoSignCore {
                                     if (pooled) jlog("【网络层·待确认】uid=" + u + " -> [" + disp + "]（" + deny + "）");
                                 }
                             } else {
-                                logd("[回调] uid=" + u + " 跳过学习: alreadyBound=" + (findCbEntry(u, d) != null) + " dataLen=" + d.length);
+                                logd("[回调] uid=" + u + " 跳过学习: alreadyBound=" + (findCbEntry(u, d, hookAccount) != null) + " dataLen=" + d.length);
                             }
                         } else {
                             jlog("[回调按钮] uid=" + uid + "（无 data，可能是链接/游戏按钮，不学习）");
@@ -24798,7 +24812,9 @@ public final class TGAutoSignCore {
                         try {
                             long u = ((Number) fUid).longValue();
                             String t = String.valueOf(fMsg);
-                            String key = u + "|" + t;
+                            // Module-owned sends (including batch text) are not manual sign-ins.
+                            if (consumeSelfSentText(hookAccount, u, t)) return;
+                            String key = hookAccount + "|" + u + "|" + t;
                             long nowMs = System.currentTimeMillis();
                             if (nowMs - lastSeenClean > 500L) { seenSignals.clear(); lastSeenClean = nowMs; }
                             if (seenSignals.contains(key)) {
@@ -24835,7 +24851,7 @@ public final class TGAutoSignCore {
                                     markManualSendPending(hookAccount, entryId(tx));
                                 }
                             } else {
-                                learnFromNetwork(u, t, hookAccount);
+                                if (_ha >= 0) learnFromNetwork(u, t, hookAccount);
                             }
                         } catch (Throwable ignored) {}
                     });
@@ -27023,24 +27039,16 @@ public final class TGAutoSignCore {
     }
 
     private static void writeTextFile(java.io.File f, String content) throws Exception {
-        java.io.FileOutputStream os = new java.io.FileOutputStream(f);
-        try { os.write(content.getBytes("UTF-8")); } finally { try { os.close(); } catch (Throwable ignored) {} }
+        DataFiles.writeUtf8Atomic(f, content);
     }
 
     private static String readTextFile(java.io.File f) throws Exception {
-        java.io.FileInputStream is = new java.io.FileInputStream(f);
-        try {
-            byte[] buf = new byte[(int) f.length()];
-            int n = is.read(buf);
-            return new String(buf, 0, Math.max(0, n), "UTF-8");
-        } finally { try { is.close(); } catch (Throwable ignored) {} }
+        return DataFiles.readUtf8(f, DataFiles.MAX_JSON_BYTES);
     }
 
     /** 把本客户端的签到状态 + 配置写出去（供 root 侧合并）。 */
     private void syncPush() {
         try {
-            java.io.File dir = syncDir();
-            if (dir == null) return;
             org.json.JSONObject root = new org.json.JSONObject();
             root.put("ts", System.currentTimeMillis());
             try { root.put("pkg", safePkg()); } catch (Throwable _e34) { noteSwallowed("syncPush", _e34); }
@@ -27090,7 +27098,13 @@ public final class TGAutoSignCore {
             cfg.put("wake", WAKE_CMD == null ? "" : WAKE_CMD);
             cfg.put("config_ts", prefs.getLong("jmb_config_ts", 0L));
             root.put("config", cfg);
-            writeTextFile(new java.io.File(dir, "shared.json"), root.toString());
+            final String payload = root.toString();
+            LOG_IO.execute(() -> {
+                try {
+                    java.io.File dir = syncDir();
+                    if (dir != null) writeTextFile(new java.io.File(dir, "shared.json"), payload);
+                } catch (Throwable failure) { noteSwallowed("syncPush.write", failure); }
+            });
         } catch (Throwable t) { logException("[同步] push", t); }
     }
 
@@ -27102,16 +27116,10 @@ public final class TGAutoSignCore {
             boolean changed = false;
             for (String x : incoming.split(",")) {
                 String t = x.trim();
-                if (t.length() > 0 && s.add(t)) changed = true;
+                if (DataFiles.validDay(t) && s.add(t)) changed = true;
             }
             if (!changed) return false;
-            StringBuilder sb = new StringBuilder();
-            int cap = 0;
-            for (String x : s) {
-                if (cap++ > 180) break;
-                if (sb.length() > 0) sb.append(',');
-                sb.append(x);
-            }
+            StringBuilder sb = new StringBuilder(DataFiles.recentDays(s, 180));
             prefs.edit().putString(kSignDays(prefix), sb.toString()).commit();
             return true;
         } catch (Throwable ignored) { return false; }
@@ -27134,10 +27142,10 @@ public final class TGAutoSignCore {
         LOG_IO.execute(new Runnable() { @Override public void run() {
             try {
                 final String js = readMergedJson();
-                if (js != null && !js.isEmpty()) {
-                    mainHandler.post(new Runnable() { @Override public void run() { applyMerged(js); } });
-                }
-                mainHandler.post(new Runnable() { @Override public void run() { syncPush(); } });
+                mainHandler.post(() -> {
+                    if (js != null && !js.isEmpty()) applyMerged(js);
+                    syncPush(); // capture coherent state here; file write is queued on LOG_IO
+                });
             } catch (Throwable _e36) { noteSwallowed("syncNow", _e36); }
         } });
     }
@@ -28091,7 +28099,7 @@ public final class TGAutoSignCore {
         bkPath.setTextSize(Theme.TS_CAPTION);
         bkPath.setTextColor(Theme.txtMuted(act));
         bkPath.setTypeface(android.graphics.Typeface.MONOSPACE);
-        bkPath.setText(Lang.tf("备份位置：{0}", "/Download/TGAutoSign-backup/"));
+        bkPath.setText(Lang.tf("备份位置：{0}", String.valueOf(appContext.getExternalFilesDir("tgautosign"))));
         bkPath.setPadding(dp(4), dp(2), dp(4), 0);
         cardBk.addView(bkPath);
         box.addView(cardBk);
@@ -28814,11 +28822,20 @@ public final class TGAutoSignCore {
     //   · 模块自己发出的文本必须 markSelfSentText，否则会被 learnFromNetwork
     //     学成「待添加」目标。
 
+    private void settleBatchIfDone(BatchTask task) {
+        if (task.finishIfSettled()) finishBatch(task);
+        refreshBatchDialog(task);
+    }
+
     /** 群发专用：发一条文本，回调里回报 (响应, 错误)。不写任何签到键。 */
+    private long lastBatchEmitUptime;
+
     private void sendBatchOne(final BatchTask task, final int idx, final BatchSend.Recipient r, final long delayMs) {
         try {
+            if (task == null || task.cancelled() || task.finished()) return;
             final int account = task.account();
             final Map<String, Object> entry = findEntryById(r.id, account);
+            if (entry == null) { task.markFailed(idx, Lang.tr("目标已删除")); return; }
             Object peer = null;
             if (entry != null) peer = resolveInputPeerAny(entryDid(entry), account, entryPeerKind(entry));
             if (peer == null) peer = resolveInputPeerAny(r.did, account, "user");
@@ -28862,28 +28879,34 @@ public final class TGAutoSignCore {
                             refreshBatchDialog(task);
                             // 真·完成判定：全部条目都有结果（成功或失败），
                             // 且只结算一次（finished 闸）。
-                            if (!task.finished() && task.cursor() >= task.size()) {
-                                task.markFinished();
-                                finishBatch(task);
-                                refreshBatchDialog(task);
-                            }
+                            settleBatchIfDone(task);
                         } });
                     }
                     return null;
                 }
             });
+            long nowEmit = android.os.SystemClock.uptimeMillis();
+            long waitEmit = lastBatchEmitUptime <= 0 ? 0 : lastBatchEmitUptime + BatchSend.GAP_MIN_MS - nowEmit;
+            if (waitEmit > 0) {
+                mainHandler.postDelayed(() -> {
+                    sendBatchOne(task, idx, r, 0L);
+                    settleBatchIfDone(task);
+                }, waitEmit);
+                return;
+            }
+            if (!task.beginSend(idx)) return;
+            lastBatchEmitUptime = android.os.SystemClock.uptimeMillis();
             invoke(cm, "sendRequest",
                     new Class<?>[]{classEx("org.telegram.tgnet.TLObject"), classEx("org.telegram.tgnet.RequestDelegate")},
                     new Object[]{req, delegate});
+            mainHandler.postDelayed(() -> {
+                if (task.expire(idx)) settleBatchIfDone(task);
+            }, 90000L);
         } catch (Throwable t) {
             task.markFailed(idx, Lang.tf("发送异常: {0}", t));
             logw("[群发] " + (r == null ? "?" : r.title) + " 异常: " + t);
             refreshBatchDialog(task);
-            if (!task.finished() && task.cursor() >= task.size()) {
-                task.markFinished();
-                finishBatch(task);
-                refreshBatchDialog(task);
-            }
+            settleBatchIfDone(task);
         }
     }
 
@@ -28907,8 +28930,9 @@ public final class TGAutoSignCore {
                         if (task.cancelled()) break;
                         final int idx = i;
                         mainHandler.post(new Runnable() { @Override public void run() {
+                            if (task.cancelled() || task.finished()) return;
                             try { sendBatchOne(task, idx, r, 0L); } catch (Throwable t) { noteSwallowed("batch.send", t); }
-                            refreshBatchDialog(task);
+                            settleBatchIfDone(task);
                         } });
                     }
                 } catch (Throwable t) { noteSwallowed("startBatchSend", t); }
@@ -28965,9 +28989,8 @@ public final class TGAutoSignCore {
     private void finishBatch(final BatchTask task) {
         try {
             int[] c = task.tally();
-            String msg = task.cancelled()
-                    ? Lang.tf("群发已取消：成功 {0} · 失败 {1}", c[0], c[1])
-                    : Lang.tf("群发完成：成功 {0} · 失败 {1}", c[0], c[1]);
+            String msg = Lang.tf("群发结算：成功 {0} · 失败 {1} · 未知 {2} · 取消 {3}",
+                    c[0], c[1], task.countState(BatchSend.ST_UNKNOWN), task.countState(BatchSend.ST_CANCELLED));
             toast(msg);
             jlog("[群发] " + msg + " · 目标 " + task.size() + " 个 · 账号=" + accountLabel(task.account()));
         } catch (Throwable ignored) {}
@@ -29022,12 +29045,8 @@ public final class TGAutoSignCore {
         cancel.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 task.cancel();
-                // 取消后：未发出的条永远停在 QUEUED，cursor() 追不上 size() ——
-                // 若不主动收尾，界面会一直停在「发送中」。这里立刻结算一次。
-                if (!task.finished()) {
-                    task.markFinished();
-                    finishBatch(task);
-                }
+                // Unsent items become cancelled; in-flight requests still await callback/timeout.
+                settleBatchIfDone(task);
                 rebuildBatchDialog(task);
             }
         });
@@ -29056,7 +29075,8 @@ public final class TGAutoSignCore {
             final int done = c[0] + c[1];
             final int cur = task.cursor();
             if (head != null) {
-                String st = task.cancelled() ? "已取消" : (task.finished() ? "已完成" : "发送中");
+                String st = task.finished() ? Lang.tr("已完成") : task.cancelled() ? Lang.tr("等待在途结果") : Lang.tr("发送中");
+                st += " · " + Lang.tf("未知 {0} · 取消 {1}", task.countState(BatchSend.ST_UNKNOWN), task.countState(BatchSend.ST_CANCELLED));
                 head.setText(Lang.tf("第 {0}/{1} 条 · 成功 {2} · 失败 {3} · {4}",
                         Math.min(cur, total), total, c[0], c[1], st));
             }
@@ -29098,7 +29118,7 @@ public final class TGAutoSignCore {
                 sub.setSingleLine(true);
                 sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 sub.setText(it.isFailed() ? (it.err == null ? Lang.tr("失败") : it.err)
-                        : (it.isSent() ? Lang.tr("已发送") : Lang.tr("排队中")));
+                        : Lang.tr(BatchSend.stateLabel(it.state)));
                 mid.addView(sub);
                 row.addView(mid, new LinearLayout.LayoutParams(0, -2, 1f));
                 list.addView(row);

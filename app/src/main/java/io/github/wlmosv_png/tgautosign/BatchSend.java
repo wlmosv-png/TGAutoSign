@@ -25,6 +25,8 @@ public final class BatchSend {
     public static final int ST_QUEUED = 0;
     public static final int ST_SENT   = 1;
     public static final int ST_FAILED = 2;
+    public static final int ST_UNKNOWN = 3;
+    public static final int ST_CANCELLED = 4;
 
     /** 群发节奏：每条之间的基础间隔（毫秒）。 */
     public static final long GAP_MIN_MS = 3000L;
@@ -137,6 +139,8 @@ public final class BatchSend {
         switch (st) {
             case ST_SENT: return "已发送";
             case ST_FAILED: return "失败";
+            case ST_UNKNOWN: return "结果未知";
+            case ST_CANCELLED: return "已取消";
             default: return "排队中";
         }
     }

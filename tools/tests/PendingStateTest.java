@@ -95,6 +95,18 @@ public final class PendingStateTest {
         PrefsStore store = new PrefsStore(new FakePrefs());
         SignStateStore st = new SignStateStore(store);
         final String today = DateUtils.today();
+        store.set("result_ambiguous", SignLogic.resultCode(SignLogic.R_FAILED));
+        store.set("result_day_ambiguous", today);
+        eq("legacy unscoped result must not be assigned to A", -1, st.resultOf("acc0_", "ambiguous"));
+        eq("legacy unscoped result must not be assigned to B", -1, st.resultOf("acc3_", "ambiguous"));
+        // Same target ID in distinct accounts must never share a verdict.
+        String sharedId = "8800_cb1";
+        st.markReason("acc0_", sharedId, SignLogic.R_FAILED);
+        eq("account-local result: B has no result", -1, st.resultOf("acc3_", sharedId));
+        st.markReason("acc3_", sharedId, SignLogic.R_BTN_STALE);
+        eq("account-local result: A preserved", SignLogic.R_FAILED, st.resultOf("acc0_", sharedId));
+        eq("account-local result: B independent", SignLogic.R_BTN_STALE, st.resultOf("acc3_", sharedId));
+
 
         // 场景 10/11：多目标 / 多账号互不串
         String idA = "111_1", idB = "222_1", pB = "acc3_";
@@ -123,8 +135,8 @@ public final class PendingStateTest {
         eq("6. 首发轮次 = 1", 1, r1);
         store.set(Keys.opt(P, id2), today);
         store.set(Keys.sentAt(P, id2), System.currentTimeMillis());
-        store.set("result_" + id2, SignLogic.resultCode(SignLogic.R_REPLIED_UNK));
-        store.set("result_day_" + id2, today);
+        store.set(Keys.result(P, id2), SignLogic.resultCode(SignLogic.R_REPLIED_UNK));
+        store.set(Keys.resultDay(P, id2), today);
         store.set(Keys.resultRound(P, id2), 1);
         st.noteEvidence(P, id2, SignLogic.GRADE_CORR);
         eq("6b. 第 1 轮证据 = 已关联", SignLogic.GRADE_CORR, st.evidenceGrade(P, id2));
@@ -163,8 +175,8 @@ public final class PendingStateTest {
             store.set(Keys.sentAt(P, x), 1L);
             store.set(Keys.pendingCfm(P, x), true);
             store.set(Keys.retry(P, x), 3);
-            store.set("result_" + x, SignLogic.resultCode(SignLogic.R_NO_REPLY));
-            store.set("result_day_" + x, today);
+            store.set(Keys.result(P, x), SignLogic.resultCode(SignLogic.R_NO_REPLY));
+            store.set(Keys.resultDay(P, x), today);
             st.noteEvidence(P, x, SignLogic.GRADE_CORR);
         }
         st.resetRoundStateForRetry(P, id5a);
@@ -181,8 +193,8 @@ public final class PendingStateTest {
 
         // 场景：脏 no_reply（无资格标记）不得冒充结论；有资格标记才算数
         String id7 = "999_1";
-        store.set("result_" + id7, SignLogic.resultCode(SignLogic.R_NO_REPLY));
-        store.set("result_day_" + id7, today);
+        store.set(Keys.result(P, id7), SignLogic.resultCode(SignLogic.R_NO_REPLY));
+        store.set(Keys.resultDay(P, id7), today);
         eq("Q1. 旧脏 no_reply（无资格标记）→ 视为无结论", -1, st.resultOf(P, id7));
         store.set(Keys.noReplyOk(P, id7), today);
         eq("Q2. 带资格标记的 no_reply 才算结论",

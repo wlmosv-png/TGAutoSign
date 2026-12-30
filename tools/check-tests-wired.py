@@ -60,8 +60,8 @@ for f in files:
         fatal.append("R1 %s 没有被 build.sh 引用（写了不跑 = 没有覆盖）" % f)
 
 # R2：每个 -cp 运行点都要有对应的 javac 源
-compiled = set(re.findall(r"tools/tests/([A-Za-z0-9_]+\.java)", build))
-run = set(re.findall(r"java -cp [^\n]*io\.github\.wlmosv_png\.tgautosign\.([A-Za-z0-9_]+)", build))
+compiled = set(re.findall(r"tools/tests/(?:[A-Za-z0-9_]+/)*([A-Za-z0-9_]*Test\.java)", build))
+run = {name.rsplit('.', 1)[-1] for name in re.findall(r"java -cp [^\n]*?io\.github\.wlmosv_png\.tgautosign\.([A-Za-z0-9_.]+)", build)}
 # 循环式运行点：`for _t in ATest BTest; do ... java -cp ... io...$_t ... done`
 # 2026-11-12：门禁要认这种写法，否则"批量跑一组测试"会被误判成"只编不跑"。
 for grp in re.findall(r"for\s+\w+\s+in\s+([A-Za-z0-9_ ]+);\s*do", build):
