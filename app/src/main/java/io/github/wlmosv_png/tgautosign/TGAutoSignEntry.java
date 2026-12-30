@@ -279,7 +279,25 @@ public final class TGAutoSignEntry extends XposedModule {
      *   而「静态、类型是 CopyOnWriteArraySet」在该类里唯一，可稳定命中。
      * 只在为空时补，不覆盖已有值；非 Nagram 宿主没有该字段时静默跳过。
      */
+    /** Nagram 系客户端（它们是 activeAccounts 字段的引入者；其它宿主不做这件事）。 */
+    private static boolean isNagramFamily(String pkg) {
+        if (pkg == null) return false;
+        switch (pkg) {
+            case "xyz.nextalone.nagram":
+            case "xyz.nextalone.nnngram":
+            case "nu.gpu.nagram":
+            case "nu.gpu.nagramx":
+            case "nu.gpu.nagram.web":
+            case "fork.risin42.nagramx":
+                return true;
+            default:
+                return false;
+        }
+    }
+
     private void ensureNagramActiveAccounts() {
+        // 仅 Nagram 系：官方版/其它 fork 不碰 SharedConfig（避免给它们塞一个原本为 null 的集合）
+        if (!isNagramFamily(HOST_PKG)) return;
         try {
             Class<?> sc = loadClass("org.telegram.messenger.SharedConfig");
             if (sc == null) { logInfo("[兼容] activeAccounts 预置：SharedConfig 类解析为空"); return; }

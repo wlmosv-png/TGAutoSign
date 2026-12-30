@@ -21864,15 +21864,34 @@ public final class TGAutoSignCore {
      *   / editingMessages...）里的 TLRPC$Message，挑 dialog_id 匹配且 id<0 的那条。
      *   返回值是 TLRPC$Message（未被混淆，send_state/id/dialog_id 都是稳定字段名）。
      */
+    /** SparseArray 字段列表缓存（key = 类名）：/jmb 清理一次，不必每次重扫类字段。 */
+    private static final java.util.concurrent.ConcurrentHashMap<String, java.lang.reflect.Field[]>
+            SENDING_ARRAY_FIELDS = new java.util.concurrent.ConcurrentHashMap<String, java.lang.reflect.Field[]>();
+
+    private static java.lang.reflect.Field[] sendingArrayFields(Class<?> cls) {
+        String k = cls.getName();
+        java.lang.reflect.Field[] hit = SENDING_ARRAY_FIELDS.get(k);
+        if (hit != null) return hit;
+        java.util.List<java.lang.reflect.Field> out = new java.util.ArrayList<java.lang.reflect.Field>();
+        try {
+            for (java.lang.reflect.Field f : cls.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                if (!android.util.SparseArray.class.isAssignableFrom(f.getType())) continue;
+                try { f.setAccessible(true); } catch (Throwable ignored) {}
+                out.add(f);
+            }
+        } catch (Throwable ignored) {}
+        java.lang.reflect.Field[] arr = out.toArray(new java.lang.reflect.Field[0]);
+        SENDING_ARRAY_FIELDS.put(k, arr);
+        return arr;
+    }
+
     private Object findSendingMessageByDialog(Object smh, long dialogId) {
         if (smh == null) return null;
         Class<?> msgCls = null;
         try { msgCls = Class.forName("org.telegram.tgnet.TLRPC$Message", false, cl); } catch (Throwable ignored) {}
         try {
-            for (java.lang.reflect.Field f : smh.getClass().getDeclaredFields()) {
-                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
-                if (!android.util.SparseArray.class.isAssignableFrom(f.getType())) continue;
-                f.setAccessible(true);
+            for (java.lang.reflect.Field f : sendingArrayFields(smh.getClass())) {
                 Object arrObj = f.get(smh);
                 if (!(arrObj instanceof android.util.SparseArray)) continue;
                 android.util.SparseArray<?> arr = (android.util.SparseArray<?>) arrObj;

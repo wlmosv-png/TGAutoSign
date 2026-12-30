@@ -149,7 +149,7 @@ public final class HostSymbols {
 
         // NagramX 13.4.6（versionCode 1268）：R8 全混淆（messenger 包名保留、类名压成短名，
         // 多数进了默认包）。本档由运行时自愈定位后固化（9/9），启动即命中，不再等 1.5s 扫描。
-        CLASS_MAPS_BY_PKG.put("xyz.nextalone.nagram|1200", new String[][]{
+        CLASS_MAPS_BY_PKG.put("xyz.nextalone.nagram|1268", new String[][]{
                 {"org.telegram.messenger.MessagesController", "w28"},
                 {"org.telegram.messenger.NotificationCenter", "org.telegram.messenger.s1"},
                 {"org.telegram.messenger.BaseController", "org.telegram.messenger.a"},
@@ -364,7 +364,9 @@ public final class HostSymbols {
             kickBackgroundScan();
             return;
         }
-        sMapLabel = "版本映射（versionCode>=72800，Telegram 13.2.0+）";
+        sMapLabel = (sPkg != null && CLASS_MAPS_BY_PKG.containsKey(sPkg + "|" + versionCode))
+                ? "版本映射（精确 versionCode=" + versionCode + "）"
+                : "版本映射（versionCode>=72800，Telegram 13.2.0+）";
         addLog("宿主符号：原名不可用，启用 13.2.0 映射表");
 
         // 预解析并逐个做结构校验，结果写诊断（面板与日志可见）。
@@ -416,7 +418,15 @@ public final class HostSymbols {
     private static final long TIER_SPAN = 99L;
 
     private static String[][] pickMap(long versionCode) {
-        // ① 包名 + 档位精确命中（最可靠；不做上界判断 —— 包名已锁定构建来源）
+        // ①a 包名 + 完整 versionCode 精确命中（最严格：只对该构建生效）。
+        //     fork（如 NagramX）版本号小、节奏快，同百位档内相邻版本混淆名往往全变，
+        //     按档套用会拿错名字；完整版本号只命中实测过的那一个构建，
+        //     其它版本自然落到运行时自愈，不会误用旧表。
+        if (sPkg != null) {
+            String[][] exactVer = CLASS_MAPS_BY_PKG.get(sPkg + "|" + versionCode);
+            if (exactVer != null) return exactVer;
+        }
+        // ①b 包名 + 档位命中（官方 Play/web 渠道：同档内小版本重排的概率低，历史上如此维护）
         if (sPkg != null) {
             String[][] exact = CLASS_MAPS_BY_PKG.get(sPkg + "|" + (versionCode / 100L * 100L));
             if (exact != null) return exact;
