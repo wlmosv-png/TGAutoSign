@@ -817,49 +817,84 @@ public final class TGAutoSignCore {
         } catch (Throwable t) { toast(Lang.tf("打开作者主页失败: {0}", t)); }
     }
 
-    /** Local, once-per-version project discovery card. No remote ads or background fetch. */
+    /** Compact entry only; project content opens in a separate themed window. */
     private void buildProjectsBanner(Activity act, LinearLayout parent) {
         try {
             final String ver = io.github.wlmosv_png.tgautosign.update.UpdateChecker.VERSION_NAME;
-            if (ver == null || ver.equals(prefs.getString("jmb_projects_prompt_ver", ""))) return;
-            final LinearLayout card = new LinearLayout(act);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setPadding(dp(14), dp(12), dp(10), dp(12));
-            card.setBackground(controlBg(act, Theme.surface(act, 2)));
-            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-1, -2);
-            cp.setMargins(0, dp(3), 0, dp(10));
-            card.setLayoutParams(cp);
-            LinearLayout header = new LinearLayout(act);
-            header.setGravity(Gravity.CENTER_VERTICAL);
-            TextView title = new TextView(act);
-            title.setText(Lang.tr("不止签到，还有这些开源工具"));
-            title.setTextSize(Theme.TS_BODY);
-            title.setTypeface(Theme.monoBold());
-            title.setTextColor(Theme.termCyan(act));
-            header.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+            if (ver == null || ver.equals(prefs.getString("jmb_projects_compact_dismiss_ver", ""))) return;
+            final LinearLayout chip = new LinearLayout(act);
+            chip.setOrientation(LinearLayout.HORIZONTAL);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setPadding(dp(10), 0, 0, 0);
+            chip.setMinimumHeight(dp(44));
+            chip.setBackground(controlBg(act, Theme.surface(act, 2)));
+            TextView launch = new TextView(act);
+            launch.setText(Lang.tr("作者的其他项目"));
+            launch.setTextSize(Theme.TS_CAPTION);
+            launch.setTextColor(Theme.termCyan(act));
+            launch.setTypeface(Theme.monoBold());
+            launch.setGravity(Gravity.CENTER_VERTICAL);
+            launch.setMinHeight(dp(44));
+            launch.setCompoundDrawablesWithIntrinsicBounds(Icons.d(act, "layers", 18, Theme.termCyan(act)), null,
+                    Icons.d(act, "chevron-r", 16, Theme.termMuted(act)), null);
+            launch.setCompoundDrawablePadding(dp(8));
+            launch.setContentDescription(Lang.tr("展开三个项目"));
+            launch.setOnClickListener(v -> showOtherProjects(act));
+            chip.addView(launch, new LinearLayout.LayoutParams(0, dp(44), 1f));
             TextView close = new TextView(act);
-            close.setCompoundDrawablesWithIntrinsicBounds(Icons.d(act, "x", 18, Theme.termMuted(act)), null, null, null);
-            close.setContentDescription(Lang.tr("关闭项目推荐"));
+            close.setCompoundDrawablesWithIntrinsicBounds(Icons.d(act, "x", 16, Theme.termMuted(act)), null, null, null);
             close.setGravity(Gravity.CENTER);
-            close.setMinWidth(dp(44)); close.setMinHeight(dp(44));
+            close.setPadding(dp(14), dp(14), dp(14), dp(14));
+            close.setContentDescription(Lang.tr("关闭项目推荐"));
             close.setOnClickListener(v -> {
-                parent.removeView(card);
-                prefs.edit().putString("jmb_projects_prompt_ver", ver).apply();
+                parent.removeView(chip);
+                prefs.edit().putString("jmb_projects_compact_dismiss_ver", ver).apply();
             });
-            header.addView(close, new LinearLayout.LayoutParams(dp(44), dp(44)));
-            card.addView(header);
-            TextView author = new TextView(act);
-            author.setText(Lang.tr("同一作者 · 本地工具与开发效率"));
-            author.setTextSize(Theme.TS_CAPTION); author.setTextColor(Theme.termMuted(act));
-            author.setPadding(0, 0, 0, dp(10)); card.addView(author);
-            addProjectLink(act, card, "ScreenBox", Lang.tr("截图整理与本地 OCR 搜索"),
-                    "https://github.com/wlmosv-png/ScreenBox", "layers");
-            addProjectLink(act, card, "apk-index", Lang.tr("APK 结构索引 · MCP 开发工具"),
-                    "https://github.com/wlmosv-png/apk-index", "doc");
-            parent.addView(card);
-            // Mark only after adding the actual card. The old Star prompt key stays untouched.
-            prefs.edit().putString("jmb_projects_prompt_ver", ver).apply();
+            chip.addView(close, new LinearLayout.LayoutParams(dp(44), dp(44)));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(44));
+            lp.setMargins(0, dp(2), 0, dp(6)); parent.addView(chip, lp);
         } catch (Throwable t) { noteSwallowed("buildProjectsBanner", t); }
+    }
+
+    private void showOtherProjects(Activity act) {
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        // Fresh views resolve the current palette at each expansion; never hard-code accent colors.
+        LinearLayout content = new LinearLayout(act);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(14), dp(10), dp(14), dp(14));
+        TextView intro = new TextView(act);
+        intro.setText(Lang.tr("wlmosv 的其他开源项目，点击查看详情"));
+        intro.setTextSize(Theme.TS_CAPTION); intro.setTextColor(Theme.termMuted(act));
+        intro.setPadding(dp(4), 0, dp(4), dp(10)); content.addView(intro);
+        addProjectLink(act, content, "TIMChatExport", Lang.tr("TIM 聊天记录浏览与多格式导出"),
+                "https://github.com/wlmosv-png/TIMChatExport", "doc");
+        addProjectLink(act, content, "WPAForge", Lang.tr("查看项目介绍与使用说明"),
+                "https://github.com/wlmosv-png/wpaforge", "globe");
+        addProjectLink(act, content, "ScreenBox", Lang.tr("截图整理与本地 OCR 搜索"),
+                "https://github.com/wlmosv-png/ScreenBox", "layers");
+        // An independent window overlays the panel instead of replacing or expanding its content.
+        android.app.Dialog popup = new android.app.Dialog(act);
+        popup.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        TextView heading = new TextView(act);
+        heading.setText(Lang.tr("作者的其他项目")); heading.setTextSize(Theme.TS_BODY);
+        heading.setTypeface(Theme.monoBold()); heading.setTextColor(Theme.termCyan(act));
+        heading.setPadding(dp(4), dp(4), dp(4), dp(12));
+        content.addView(heading, 0);
+        Button done = mkBtn(act); done.setText(Lang.tr("关闭"));
+        done.setOnClickListener(v -> popup.dismiss());
+        LinearLayout.LayoutParams doneLp = new LinearLayout.LayoutParams(-1, -2);
+        doneLp.topMargin = dp(12); content.addView(done, doneLp);
+        popup.setContentView(content);
+        popup.setCanceledOnTouchOutside(true);
+        android.view.Window win = popup.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(controlBg(act, Theme.surface(act, 2)));
+            win.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            android.view.WindowManager.LayoutParams attrs = win.getAttributes();
+            attrs.dimAmount = 0.30f; win.setAttributes(attrs);
+        }
+        popup.show();
+        if (win != null) win.setLayout(Math.min(act.getResources().getDisplayMetrics().widthPixels - dp(40), dp(420)), -2);
     }
 
     private void addProjectLink(Activity act, LinearLayout parent, String name,

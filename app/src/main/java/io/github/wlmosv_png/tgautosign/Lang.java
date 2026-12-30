@@ -73,6 +73,12 @@ public final class Lang {
     private static final Map<String, String> EN = new HashMap<String, String>();
 
     static {
+        EN.put("作者的其他项目", "More projects by wlmosv");
+        EN.put("展开三个项目", "Explore three projects");
+        EN.put("wlmosv 的其他开源项目，点击查看详情", "Explore more open-source projects by wlmosv");
+        EN.put("TIM 聊天记录浏览与多格式导出", "Browse TIM chats & export in multiple formats");
+        EN.put("查看项目介绍与使用说明", "Project overview & documentation");
+
         EN.put("不止签到，还有这些开源工具", "More open-source tools by wlmosv");
         EN.put("关闭项目推荐", "Dismiss project recommendations");
         EN.put("同一作者 · 本地工具与开发效率", "Local-first tools & developer productivity");
