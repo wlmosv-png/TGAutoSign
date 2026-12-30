@@ -100,6 +100,17 @@ public final class BatchSend {
         return GAP_MIN_MS * idx + (long) (Math.random() * GAP_JITTER_MS);
     }
 
+    /** Relative sleep between consecutive dispatches. Never sleep an absolute offset repeatedly. */
+    public static long stepDelayFor(int index) {
+        if (index <= 0) return 0L;
+        return GAP_MIN_MS + (long) (Math.random() * GAP_JITTER_MS);
+    }
+
+    /** A queued recipient must still identify the same private peer at actual send time. */
+    public static boolean recipientStillMatches(long selectedDid, long currentDid, boolean chat) {
+        return selectedDid > 0L && selectedDid == currentDid && !chat;
+    }
+
     /** 估算整批耗时（秒），用于确认框里给用户一个预期。 */
     public static long estimateSeconds(int n) {
         if (n <= 1) return 0L;

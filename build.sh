@@ -113,9 +113,11 @@ _dsrc="$SRC_J/io/github/wlmosv_png/tgautosign"
 javac -encoding UTF-8 -cp "$_json" -d "$_dcls" \
  "$TGAS_SRC/tools/tests/stubs/android/content/SharedPreferences.java" \
  "$_dsrc/update/ConfigImport.java" "$_dsrc/DataFiles.java" "$_dsrc/AccountKey.java" \
+ "$_dsrc/RuleMatcher.java" "$TGAS_SRC/tools/tests/RuleMatcherTest.java" \
  "$TGAS_SRC/tools/tests/ConfigImportTest.java" "$TGAS_SRC/tools/tests/DataFilesTest.java"
 java -cp "$_dcls:$_json" io.github.wlmosv_png.tgautosign.ConfigImportTest
 java -cp "$_dcls:$_json" io.github.wlmosv_png.tgautosign.DataFilesTest
+java -cp "$_dcls:$_json" io.github.wlmosv_png.tgautosign.RuleMatcherTest
 rm -rf "$_dcls"
 
 # ── 判定链纯逻辑测试组（2026-11-12 接线）──
@@ -188,7 +190,10 @@ if [ "${TGAS_SKIP_BATCH:-0}" != 1 ]; then
   _bsrc="$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign"
   if javac -nowarn -encoding UTF-8 -d "$_bcls" \
         "$_bsrc/BatchSend.java" "$_bsrc/BatchTask.java" \
-        "$TGAS_SRC/tools/tests/BatchSendTest.java" 2>&1; then
+        "$TGAS_SRC/tools/tests/BatchSendTest.java" "$TGAS_SRC/tools/tests/BatchRecoveryTest.java" 2>&1; then
+    if ! java -cp "$_bcls" io.github.wlmosv_png.tgautosign.BatchRecoveryTest; then
+      rm -rf "$_bcls"; echo "FATAL: batch recovery regression failed" >&2; exit 1
+    fi
     if ! java -cp "$_bcls" io.github.wlmosv_png.tgautosign.BatchSendTest; then
       rm -rf "$_bcls"
       echo "FATAL: 批量群发纯逻辑测试组失败（临时跳过：TGAS_SKIP_BATCH=1）" >&2; exit 1

@@ -101,6 +101,8 @@ public final class TGAutoSignCore {
     private String LEARN_KEYWORDS = DEF_KEYWORDS;
     /** 排除规则：一行一条，命中即不学习。支持正则（用 /.../ 包裹），否则按子串匹配。 */
     private String LEARN_EXCLUDE = "";
+    private final RuleMatcher excludeRules = new RuleMatcher();
+    private final RuleMatcher forceRules = new RuleMatcher();
 
     /** 忽略导航按钮（主菜单/返回/关闭…）：默认开，用户可关。 */
     private boolean LEARN_SKIP_NAV = true;
@@ -2103,7 +2105,7 @@ public final class TGAutoSignCore {
             try { removeEntryKeys(prefix, entryId(m)); removed++; } catch (Throwable ignored) {}
         }
         try { invalidateTargetCache(); } catch (Throwable ignored) {}
-        try { pendingSigns.clear(); } catch (Throwable ignored) {}
+        try { AccountKey.clearPendingForAccount(pendingSigns, account); } catch (Throwable ignored) {}
         return removed;
     }
 
@@ -2569,6 +2571,12 @@ public final class TGAutoSignCore {
         try {
             started = false;
             tickLoopOn = false;
+            BatchTask stoppingBatch = ownedBatch;
+            ownedBatch = null;
+            if (stoppingBatch != null) stoppingBatch.abandon();
+            Thread stoppingWorker = batchWorker;
+            batchWorker = null;
+            if (stoppingWorker != null) stoppingWorker.interrupt();
             mainHandler.removeCallbacksAndMessages(null);
             synchronized (waitingPanel) { waitingPanel.clear(); waitingPanelDeadline.clear(); }
             pendingSigns.clear();
@@ -14416,6 +14424,7 @@ public final class TGAutoSignCore {
      */
     private void showExcludeManager(Activity act) {
         try {
+            final int ruleAccount = currentAccount();
             LinearLayout box = new LinearLayout(act);
             box.setOrientation(LinearLayout.VERTICAL);
             box.setPadding(dp(14), dp(4), dp(14), dp(8));
@@ -14447,11 +14456,7 @@ public final class TGAutoSignCore {
             final Runnable updCount = new Runnable() { @Override public void run() {
                 try {
                     String t = String.valueOf(ex.getText());
-                    int n = 0;
-                    for (String one : t.split("[\n,]")) {
-                        String v = one.trim();
-                        if (v.length() > 0 && !v.startsWith("#")) n++;
-                    }
+                    int n = excludeRules.ruleCount(t);
                     exCount.setText(n == 0 ? Lang.tr("还没有规则") : Lang.tf("共 {0} 条规则", n));
                     exCount.setTextColor(n == 0 ? Theme.txtMuted(act) : Theme.termCyan(act));
                 } catch (Throwable ignored) {}
@@ -14625,8 +14630,25 @@ public final class TGAutoSignCore {
             Button save = mkBtnPrimary(act);
             withIconText(act, save, "save", "保存规则", Theme.onPrimary(act));
             save.setOnClickListener(new View.OnClickListener(){ @Override public void onClick(View v){
-                LEARN_EXCLUDE = String.valueOf(ex.getText()).trim();
-                prefs.edit().putString(kExclude(), LEARN_EXCLUDE).apply();
+                if (currentAccount() != ruleAccount) {
+                    toast(Lang.tr("账号已切换，请重新打开规则页面"));
+                    return;
+                }
+                String proposedExclude = String.valueOf(ex.getText()).trim();
+                if (!validateLearningRules(proposedExclude, false)) return;
+                String excludeKey = Keys.cfg(ruleAccount, "exclude");
+                boolean hadRule = prefs.contains(excludeKey);
+                String previousRule = prefs.getString(excludeKey, "");
+                if (!prefs.edit().putString(excludeKey, proposedExclude).commit()) {
+                    // Standard prefs may update memory even on persistence failure. Restore best-effort.
+                    SharedPreferences.Editor restore = prefs.edit();
+                    if (hadRule) restore.putString(excludeKey, previousRule); else restore.remove(excludeKey);
+                    restore.commit();
+                    toast(Lang.tr("设置保存失败：写盘出错，请检查存储空间"));
+                    return;
+                }
+                LEARN_EXCLUDE = proposedExclude;
+                syncNow(true);
                 toast("规则已保存");
             } });
             LinearLayout.LayoutParams svlp = new LinearLayout.LayoutParams(-1, -2);
@@ -21260,6 +21282,9 @@ public final class TGAutoSignCore {
             Button ok = mkBtnPrimary(act);
             withIconText(act, ok, "save", "保存设置", Theme.onPrimary(act));
             ok.setOnClickListener(v -> {
+                String proposedExclude = R.excludeEd == null ? LEARN_EXCLUDE : String.valueOf(R.excludeEd.getText()).trim();
+                String proposedForce = R.learnForceEd == null ? LEARN_FORCE : String.valueOf(R.learnForceEd.getText()).trim();
+                if (!validateLearningRules(proposedExclude, false) || !validateLearningRules(proposedForce, true)) return;
                 String k = R.keywordsEd.getText().toString().trim();
                 LEARN_KEYWORDS = k.isEmpty() ? DEF_KEYWORDS : k;
                 try {
@@ -22889,26 +22914,16 @@ public final class TGAutoSignCore {
      * 命中任一条即返回该条规则原文，用于日志说明原因；没命中返回 null。
      */
     private String excludeHit(String haystack) {
-        try {
-            if (LEARN_EXCLUDE == null || LEARN_EXCLUDE.trim().length() == 0) return null;
-            if (haystack == null || haystack.length() == 0) return null;
-            String lower = haystack.toLowerCase(Locale.US);
-            String[] lines = LEARN_EXCLUDE.split("\r?\n");
-            for (String raw : lines) {
-                String rule = raw == null ? "" : raw.trim();
-                if (rule.length() == 0 || rule.startsWith("#")) continue;   // 空行与 # 注释跳过
-                if (rule.length() > 2 && rule.startsWith("/") && rule.endsWith("/")) {
-                    String pat = rule.substring(1, rule.length() - 1);
-                    try {
-                        if (java.util.regex.Pattern.compile(pat, java.util.regex.Pattern.CASE_INSENSITIVE)
-                                .matcher(haystack).find()) return rule;
-                    } catch (Throwable ignored) { /* 正则写坏就当没命中，不影响其他规则 */ }
-                } else {
-                    if (lower.contains(rule.toLowerCase(Locale.US))) return rule;
-                }
-            }
-        } catch (Throwable ignored) {}
-        return null;
+        return excludeRules.firstHit(LEARN_EXCLUDE, haystack);
+    }
+
+    /** Reject malformed edits before mutating any settings, while retaining old matching behavior. */
+    private boolean validateLearningRules(String text, boolean force) {
+        java.util.List<RuleMatcher.Problem> issues = (force ? forceRules : excludeRules).problems(text);
+        if (issues.isEmpty()) return true;
+        RuleMatcher.Problem first = issues.get(0);
+        toast(Lang.tf("第 {0} 行正则无效，未保存：{1}", first.line, first.rule));
+        return false;
     }
 
     /**
@@ -22979,29 +22994,10 @@ public final class TGAutoSignCore {
     // 用户「必学规则」：命中即学（跳过确认，也压过内置黑名单）。
     // 与 excludeHit 同一套语法：普通词按子串、/ 包裹当正则、# 注释。
     private boolean learnForceHit(String text, String data, String context) {
-        try {
-            if (LEARN_FORCE == null || LEARN_FORCE.trim().length() == 0) return false;
-            String hay = (text == null ? "" : text) + " \n "
-                       + (data == null ? "" : data) + " \n "
-                       + (context == null ? "" : context);
-            String lower = hay.toLowerCase(Locale.US);
-            String[] lines = LEARN_FORCE.split("\r?\n");
-            for (String raw : lines) {
-                String rule = raw == null ? "" : raw.trim();
-                if (rule.length() == 0 || rule.startsWith("#")) continue;
-                if (rule.length() > 2 && rule.startsWith("/") && rule.endsWith("/")) {
-                    String pat = rule.substring(1, rule.length() - 1);
-                    try {
-                        if (java.util.regex.Pattern.compile(pat, java.util.regex.Pattern.CASE_INSENSITIVE)
-                                .matcher(hay).find()) return true;
-                    } catch (Throwable ignored) { // 正则写坏当作没命中
-                    }
-                } else {
-                    if (lower.contains(rule.toLowerCase(Locale.US))) return true;
-                }
-            }
-        } catch (Throwable ignored) {}
-        return false;
+        String hay = (text == null ? "" : text) + " \n "
+                   + (data == null ? "" : data) + " \n "
+                   + (context == null ? "" : context);
+        return forceRules.firstHit(LEARN_FORCE, hay) != null;
     }
 
     // 按钮学习「需确认」闸：返回 true 表示本次应进待确认池而不是直接学。
@@ -28828,14 +28824,20 @@ public final class TGAutoSignCore {
     }
 
     /** 群发专用：发一条文本，回调里回报 (响应, 错误)。不写任何签到键。 */
+    private volatile BatchTask ownedBatch;
+    private volatile Thread batchWorker;
     private long lastBatchEmitUptime;
 
     private void sendBatchOne(final BatchTask task, final int idx, final BatchSend.Recipient r, final long delayMs) {
         try {
-            if (task == null || task.cancelled() || task.finished()) return;
+            if (task == null || task != ownedBatch || task.cancelled() || task.finished()) return;
             final int account = task.account();
             final Map<String, Object> entry = findEntryById(r.id, account);
             if (entry == null) { task.markFailed(idx, Lang.tr("目标已删除")); return; }
+            if (!BatchSend.recipientStillMatches(r.did, entryDid(entry), "chat".equals(entryPeerKind(entry)))) {
+                task.markFailed(idx, Lang.tr("目标已变更，请重新选择"));
+                return;
+            }
             Object peer = null;
             if (entry != null) peer = resolveInputPeerAny(entryDid(entry), account, entryPeerKind(entry));
             if (peer == null) peer = resolveInputPeerAny(r.did, account, "user");
@@ -28850,7 +28852,6 @@ public final class TGAutoSignCore {
             setFieldVal(req, "message", task.text());
             setFieldVal(req, "random_id", random.nextLong());
             // 自己发的文本要登记，否则网络层 hook 会把它学成新目标
-            try { markSelfSentText(account, r.did, task.text()); } catch (Throwable ignored) {}
             Object cm = staticInvoke(classEx("org.telegram.tgnet.ConnectionsManager"), "getInstance",
                     new Class<?>[]{int.class}, new Object[]{account});
             final int fIdx = idx;
@@ -28859,6 +28860,7 @@ public final class TGAutoSignCore {
                     if ("run".equals(mm.getName()) && a != null && a.length >= 2) {
                         final Object resp = a[0], err = a[1];
                         mainHandler.post(new Runnable() { @Override public void run() {
+                            if (task.abandoned()) return;
                             try {
                                 if (err != null) {
                                     int code = 0;
@@ -28896,6 +28898,7 @@ public final class TGAutoSignCore {
             }
             if (!task.beginSend(idx)) return;
             lastBatchEmitUptime = android.os.SystemClock.uptimeMillis();
+            try { markSelfSentText(account, r.did, task.text()); } catch (Throwable ignored) {}
             invoke(cm, "sendRequest",
                     new Class<?>[]{classEx("org.telegram.tgnet.TLObject"), classEx("org.telegram.tgnet.RequestDelegate")},
                     new Object[]{req, delegate});
@@ -28918,19 +28921,20 @@ public final class TGAutoSignCore {
             return false;
         }
         BatchTask.setCurrent(task);
+        ownedBatch = task;
         Thread th = new Thread(new Runnable() {
             @Override public void run() {
                 try {
                     for (int i = 0; i < task.size(); i++) {
-                        if (task.cancelled()) break;
+                        if (task.cancelled() || task.abandoned() || task != ownedBatch) break;
                         final BatchSend.Recipient r = new BatchSend.Recipient(
                                 task.get(i).id, task.get(i).did, task.get(i).title, "user");
-                        long d = BatchSend.delayFor(i);
+                        long d = BatchSend.stepDelayFor(i);
                         try { if (d > 0) Thread.sleep(d); } catch (InterruptedException ie) { break; }
-                        if (task.cancelled()) break;
+                        if (task.cancelled() || task.abandoned() || task != ownedBatch) break;
                         final int idx = i;
                         mainHandler.post(new Runnable() { @Override public void run() {
-                            if (task.cancelled() || task.finished()) return;
+                            if (task != ownedBatch || task.cancelled() || task.finished()) return;
                             try { sendBatchOne(task, idx, r, 0L); } catch (Throwable t) { noteSwallowed("batch.send", t); }
                             settleBatchIfDone(task);
                         } });
@@ -28941,10 +28945,12 @@ public final class TGAutoSignCore {
                 // 回调还没回来（每条间隔 3~5s，是异步的），于是界面立刻显示
                 // 「已完成」而条目仍是「排队中」—— 用户看到的就是「一直排队」。
                 // 完成只能由「全部条目都有结果」这个事实触发（见 sendBatchOne 回调）。
-                refreshBatchDialog(task);
+                if (!task.abandoned()) mainHandler.post(() -> settleBatchIfDone(task));
+                if (batchWorker == Thread.currentThread()) batchWorker = null;
             }
         }, "tgas-batch-send");
         try { th.setDaemon(true); } catch (Throwable ignored) {}
+        batchWorker = th;
         th.start();
         return true;
     }

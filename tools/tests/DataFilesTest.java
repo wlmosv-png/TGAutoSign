@@ -30,6 +30,16 @@ public final class DataFilesTest {
         ok(!AccountKey.matches(new long[]{123,3},0,123),"other account same peer cannot resume");
         ok(!AccountKey.matches(new long[]{124,3},3,123),"other peer cannot resume");
         ok(!AccountKey.matches(null,3,123)&&!AccountKey.matches(new long[]{123},3,123),"invalid waiting record rejected");
+        java.util.Set<String> pending=new java.util.HashSet<String>(java.util.Arrays.asList("acc1_same", "acc10_same", "acc3_other", "acc1_second"));
+        checkAccountCleanup(pending);
         System.out.println("DataFilesTest PASS "+n);
+    }
+    static void checkAccountCleanup(java.util.Set<String> pending) throws Exception {
+        java.lang.reflect.Method clear=AccountKey.class.getMethod("clearPendingForAccount",java.util.Set.class,int.class);
+        int removed=((Number)clear.invoke(null,pending,1)).intValue();
+        ok(removed==2,"account clear removes only its pending entries");
+        ok(pending.contains("acc10_same")&&pending.contains("acc3_other"),"account clear preserves other in-flight guards");
+        ok(((Number)clear.invoke(null,pending,1)).intValue()==0,"account clear idempotent");
+        ok(((Number)clear.invoke(null,pending,-1)).intValue()==0&&pending.size()==2,"unknown account cannot clear");
     }
 }

@@ -27,6 +27,7 @@ public final class BatchTask {
 
     private volatile boolean cancelled = false;
     private volatile boolean finished = false;
+    private volatile boolean abandoned = false;
 
     public static final class Item {
         public final String id;
@@ -92,6 +93,17 @@ public final class BatchTask {
         if(finished || cursor()<size()) return false;
         finished=true; return true;
     }
+    /** Host instance stopped: do not replay this in-memory operation on restart. */
+    public synchronized void abandon() {
+        if (abandoned) return;
+        abandoned = true;
+        cancelled = true;
+        for (Item it : items) if (it.state == BatchSend.ST_QUEUED) {
+            it.state = it.submitted ? BatchSend.ST_UNKNOWN : BatchSend.ST_CANCELLED;
+        }
+        finished = true;
+    }
+    public boolean abandoned() { return abandoned; }
     public void markFinished() { finished = true; }
 
     /** 登记一个待发收件人（已在 BatchSend.toRecipients 过滤去重过）。 */
@@ -114,6 +126,7 @@ public final class BatchTask {
 
     /** 第 idx 条：已发出且拿到回执。 */
     public synchronized void markSent(int idx, int msgId) {
+        if (abandoned) return;
         Item it = idx >= 0 && idx < items.size() ? items.get(idx) : null;
         if (it == null) return;
         it.state = BatchSend.ST_SENT;
@@ -123,6 +136,7 @@ public final class BatchTask {
 
     /** 第 idx 条：失败（err 为人话原因）。 */
     public synchronized void markFailed(int idx, String err) {
+        if (abandoned) return;
         Item it = idx >= 0 && idx < items.size() ? items.get(idx) : null;
         if (it == null) return;
         it.state = BatchSend.ST_FAILED;

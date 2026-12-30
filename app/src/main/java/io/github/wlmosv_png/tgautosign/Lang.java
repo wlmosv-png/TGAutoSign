@@ -73,6 +73,9 @@ public final class Lang {
     private static final Map<String, String> EN = new HashMap<String, String>();
 
     static {
+        EN.put("账号已切换，请重新打开规则页面", "Account changed; reopen the rules page");
+        EN.put("第 {0} 行正则无效，未保存：{1}", "Invalid regex on line {0}; not saved: {1}");
+        EN.put("目标已变更，请重新选择", "Target changed; please select it again");
         EN.put("结果未知", "Result unknown");
         EN.put("已取消", "Cancelled");
         EN.put("等待在途结果", "Waiting for in-flight results");

@@ -11,6 +11,8 @@ def section(s,a,b):
 def checks(c,e,st,cf):
     sender=section(c,'    private void sendBatchOne(','    /** 队列式发送')
     sync=section(c,'    private void syncNow(final boolean force)','    /** 读取合并结果')
+    worker=section(c,'    private boolean startBatchSend(','    /** 当前正在展示的群发进度任务')
+    stopping=section(c,'    public void stop()','    /** 静默检查更新')
     importer=section(c,'    private void doImportNow(','    /** 排除管理')
     waiting=section(c,'    private void onPanelRefreshedForWaiting(','    /**\n     * 解析任意 peer')
     return {
@@ -33,13 +35,25 @@ def checks(c,e,st,cf):
       'bounded atomic sync IO': 'DataFiles.readUtf8(f, DataFiles.MAX_JSON_BYTES)' in c and 'DataFiles.writeUtf8Atomic(f, content)' in c,
       'only automatic backups pruned': 'DataFiles.isAutomaticBackup(f.getName())' in c,
       'automatic backup path used': 'ConfigStore.exportBackup(appContext)' in c,
+      'relative batch interval wired': 'BatchSend.stepDelayFor(i)' in worker and 'BatchSend.delayFor(i)' not in worker,
+      'core stop abandons owned task': 'stoppingBatch.abandon()' in stopping and 'stoppingWorker.interrupt()' in stopping,
+      'actual send verifies owner': 'task != ownedBatch' in sender,
+      'posted send verifies owner': 'task != ownedBatch' in worker,
+      'stale callbacks cannot mutate old task': 'if (task.abandoned()) return;' in sender,
+      'recipient identity checked at emit': 'BatchSend.recipientStillMatches(r.did, entryDid(entry)' in sender,
+      'self-send marker at emission': 'task.beginSend(idx)' in sender and 'markSelfSentText(account, r.did, task.text())' in sender and sender.index('markSelfSentText(account, r.did, task.text())') > sender.index('task.beginSend(idx)'),
+      'exclude uses compiled rules': 'excludeRules.firstHit(LEARN_EXCLUDE, haystack)' in c,
+      'force uses compiled rules': 'forceRules.firstHit(LEARN_FORCE, hay)' in c,
+      'settings reject invalid rule edits': 'validateLearningRules(proposedExclude, false)' in c and 'validateLearningRules(proposedForce, true)' in c,
+      'clearing one account preserves other guards': 'AccountKey.clearPendingForAccount(pendingSigns, account)' in c and 'pendingSigns.clear()' not in section(c,'    private int clearTargetsOfAccount(', '    private void showCopyTargets'),
+      'rule manager writes account setting not global': 'Keys.cfg(ruleAccount, "exclude")' in section(c,'    private void showExcludeManager(Activity act)', '    private LinearLayout stepSection(') and 'currentAccount() != ruleAccount' in c,
       'calendar sorted cap': 'DataFiles.recentDays(s, 180)' in c,
     }
 results=checks(core,entry,store,config)
 failed=[k for k,v in results.items() if not v]
 if failed:
     print('\n'.join('FAIL '+x for x in failed));sys.exit(1)
-mutants=[('sendSign(target, hitAcc, false)','sendSign(target, hitAcc, true)'),('AccountKey.matches(v, eventAccount, did)','true'),('task.beginSend(idx)','true'),('task.expire(idx)','false'),('DataFiles.isAutomaticBackup(f.getName())','true'),('DataFiles.recentDays(s, 180)','s.toString()'),('panelLive.get(AccountKey.peer(account, did))','panelLive.get(did)')]
+mutants=[('sendSign(target, hitAcc, false)','sendSign(target, hitAcc, true)'),('AccountKey.matches(v, eventAccount, did)','true'),('task.beginSend(idx)','true'),('task.expire(idx)','false'),('DataFiles.isAutomaticBackup(f.getName())','true'),('DataFiles.recentDays(s, 180)','s.toString()'),('panelLive.get(AccountKey.peer(account, did))','panelLive.get(did)'),('BatchSend.stepDelayFor(i)','BatchSend.delayFor(i)'),('stoppingBatch.abandon()','stoppingBatch.cancel()'),('stoppingWorker.interrupt()','stoppingWorker.isAlive()'),('if (task.abandoned()) return;',''),('BatchSend.recipientStillMatches(r.did, entryDid(entry)','BatchSend.recipientStillMatches(r.did, r.did'),('excludeRules.firstHit(LEARN_EXCLUDE, haystack)','null')]
 for before,after in mutants:
     assert before in core,before
     assert not all(checks(core.replace(before,after),entry,store,config).values()),before
