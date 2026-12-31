@@ -95,6 +95,60 @@ public final class PendingStateTest {
         PrefsStore store = new PrefsStore(new FakePrefs());
         SignStateStore st = new SignStateStore(store);
         final String today = DateUtils.today();
+        for (String text : new String[]{"活动期间请勿重复签到", "今天还未签到，请勿重复提交申请",
+                "请勿重复领取，明天才开放签到", "今天尚未签到，请勿重复签到", "请勿重复点击签到按钮"}) {
+            SignLogic.StageInput input = new SignLogic.StageInput();
+            input.reply = text;
+            check("不是成功: " + text, SignLogic.decideByStage(input).verdict != SignLogic.V_SIGNED);
+        }
+        String a = "acc2_", key = "r26";
+        store.raw().edit().putBoolean(Keys.pendingCfm(a,key), true)
+                .putString(Keys.pendingResult(a,key), SignLogic.resultCode(SignLogic.R_REPLIED_UNK))
+                .putString(Keys.pendingDay(a,key), "2000-01-01").commit();
+        eq("昨日待确认不回流", -1, st.resultOf(a,key));
+        store.raw().edit().putString(Keys.pendingDay(a,key), today).commit();
+        eq("当日兼容", SignLogic.R_REPLIED_UNK, st.resultOf(a,key));
+        long base = System.currentTimeMillis();
+        String waitId = "wait26";
+        store.set(Keys.retryDay(a,waitId), "2000-01-01");
+        store.set(Keys.retryAt(a,waitId), base + 500000L);
+        store.set(Keys.retry(a,waitId), 2);
+        check("隔日普通退避失效", st.retryDeadline(a,waitId) == 0);
+        st.deferServer(a,waitId,base,120);
+        st.deferServer(a,waitId,base+100,1);
+        check("短限流不得缩短原限流", st.retryDeadline(a,waitId) == base+121500L);
+        check("限流不消耗失败预算", store.i(Keys.retry(a,waitId),0)==2);
+        check("限流不跨账号", !st.serverWaiting("acc3_",waitId,base));
+        store.set(Keys.retryDay(a,waitId), today);
+        check("双期限取较晚", st.retryDeadline(a,waitId)==base+500000L);
+        SignLogic.SignGate guard = new SignLogic.SignGate();
+        guard.serverWaiting = st.serverWaiting(a,waitId,base+121499L);
+        eq("自动等待", SignLogic.SKIP_BACKOFF, SignLogic.decideSign(guard));
+        guard.manual = true;
+        eq("手动也等待", SignLogic.SKIP_BACKOFF, SignLogic.decideSign(guard));
+        st.resetRoundStateForRetry(a,waitId);
+        check("新轮次仍受限流约束", st.serverWaiting(a,waitId,base));
+        check("到期放行", !st.serverWaiting(a,waitId,base+121500L));
+        st.markOptimistic(a,"expiry",base);
+        st.beginProgress(a,"expiry",base);
+        check("不能提前结束", !st.expireProgress(a,"expiry",base+89999,base+90000));
+        check("到期仅转待确认", st.expireProgress(a,"expiry",base+90000,base+90000));
+        eq("进度非成功非静默",SignLogic.R_REPLIED_UNK,st.resultOf(a,"expiry"));
+        check("重复超时无副作用", !st.expireProgress(a,"expiry",base+90001,base+90000));
+        String prog = "prog26";
+        check("无发送不建进度", !st.beginProgress(a,prog,base));
+        st.markOptimistic(a,prog,base);
+        check("首次进度", st.beginProgress(a,prog,base));
+        check("重复进度不续期", !st.beginProgress(a,prog,base+5000));
+        SignStateStore restored = new SignStateStore(store);
+        check("恢复进度期限", restored.progressDeadline(a,prog,base+5000)==base+90000);
+        check("已回复证据", restored.isAnsweredToday(a,prog));
+        restored.resetRoundStateForRetry(a,prog);
+        restored.markOptimistic(a,prog,base);
+        check("旧轮进度失效", restored.progressDeadline(a,prog,base+90000)==0);
+        restored.beginProgress(a,prog,base);
+        restored.markSigned(a,prog);
+        check("成功后旧计时器失效", restored.progressDeadline(a,prog,base+90000)==0);
         store.set("result_ambiguous", SignLogic.resultCode(SignLogic.R_FAILED));
         store.set("result_day_ambiguous", today);
         eq("legacy unscoped result must not be assigned to A", -1, st.resultOf("acc0_", "ambiguous"));

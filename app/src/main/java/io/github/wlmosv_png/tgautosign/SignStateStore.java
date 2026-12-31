@@ -116,6 +116,53 @@ public final class SignStateStore {
         return System.currentTimeMillis() - sent < ttlMs;
     }
 
+    public long retryDeadline(String p, String id) {
+        long daily = today().equals(store.s(Keys.retryDay(p,id), "")) ? store.l(Keys.retryAt(p,id), 0L) : 0L;
+        return Math.max(daily, store.l(Keys.serverWait(p,id), 0L));
+    }
+
+    public boolean serverWaiting(String p, String id, long now) {
+        return store.l(Keys.serverWait(p,id), 0L) > now;
+    }
+
+    public synchronized void deferServer(String p, String id, long now, long seconds) {
+        long delay = seconds > 0 ? seconds : 60L;
+        long until = delay > (Long.MAX_VALUE - now - 1500L) / 1000L ? Long.MAX_VALUE : now + delay*1000L + 1500L;
+        String k = Keys.serverWait(p,id);
+        if (until > store.l(k,0L)) store.tx(ed -> ed.putLong(k, until));
+    }
+
+    // Persist the first progress deadline per actual send, not per incoming notification.
+    private String progressToken(String p, String id, long now) {
+        long sent = store.l(Keys.sentAt(p,id), 0L);
+        if (sent <= 0 || sent > now || !isOptimisticToday(p,id) || isSignedToday(p,id)
+                || pendingIsToday(p,id)) return null;
+        return today() + ":" + roundOf(p,id) + ":" + sent + ":";
+    }
+
+    public static final long PROGRESS_MS = 90_000L;
+    public long progressDeadline(String p, String id, long now) {
+        String value = store.s(Keys.progress(p,id), "");
+        if (value.isEmpty()) return 0L;
+        String token = progressToken(p,id,now);
+        if (token == null || !value.startsWith(token)) return 0L;
+        try { return Long.parseLong(value.substring(token.length())); }
+        catch (NumberFormatException malformed) { return 0L; }
+    }
+
+    public synchronized boolean expireProgress(String p, String id, long now, long expected) {
+        if (expected <= 0 || now < expected || progressDeadline(p,id,now) != expected) return false;
+        markResult(p,id,SignLogic.R_REPLIED_UNK);
+        return pendingIsToday(p,id);
+    }
+
+    public synchronized boolean beginProgress(String p, String id, long now) {
+        String token = progressToken(p,id,now);
+        if (token == null || progressDeadline(p,id,now) > 0) return false;
+        return store.tx(ed -> ed.putString(Keys.progress(p,id), token + (now + PROGRESS_MS))
+                .putString(Keys.answered(p,id), today()));
+    }
+
     /** 连续失败天数（跨天自动视为 0）。 */
     public int failStreak(String prefix, String id) {
         // 2026-10-06 P3 修正：原判据是 `!isYesterday(stamp) → 0`，
@@ -304,7 +351,9 @@ public final class SignStateStore {
         } catch (Throwable ignored) {}
 
         try {
-            if (!store.b(Keys.pendingCfm(prefix, id), false)) return -1;
+            if (!pendingIsToday(prefix, id)) return -1;
+            int rr = store.i(Keys.resultRound(prefix, id), 0);
+            if (rr != 0 && rr != roundOf(prefix, id)) return -1;
             return SignLogic.resultOfCode(store.s(Keys.pendingResult(prefix, id), ""));
         } catch (Throwable t) { return -1; }
     }

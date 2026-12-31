@@ -4541,7 +4541,7 @@ public final class TGAutoSignCore {
     }
 
     private static final String[] ENTRY_MARKERS =
-        {"learned_","kind_","did_","data_","hash_","ahash_","uname_","msg_id_","pre_","loc_","last_","retry_","retry_at_","retry_day_","sent_at_"};
+        {"learned_","kind_","did_","data_","hash_","ahash_","uname_","msg_id_","pre_","loc_","last_","retry_","server_wait_","progress_wait_","retry_at_","retry_day_","sent_at_"};
     private static final Set<String> GLOBAL_KEYS = new HashSet<String>(Arrays.asList(
         "jmb_keywords","jmb_retry","jmb_wake_cmd","jmb_alfilter","jmb_autolearn","jmb_autolearn_net","jmb_tut_seen","jmb_prompt_day","jmb_star_prompt_ver","update_cooldown_at","update_seen_code","update_last_notice","update_last_error"));
 
@@ -4554,7 +4554,7 @@ public final class TGAutoSignCore {
      * v1.6.0 补齐了 v1.3.0 之后新增的全部状态键。
      */
     private static final String[] ENTRY_HEADS = {"learned_", "kind_", "did_", "data_", "hash_", "msg_id_",
-            "pre_", "loc_", "last_", "opt_", "retry_", "retry_at_", "retry_day_", "sent_at_", "answered_", "send_n_",
+            "pre_", "loc_", "last_", "opt_", "retry_", "server_wait_", "progress_wait_", "retry_at_", "retry_day_", "sent_at_", "answered_", "send_n_",
             "signed_at_", "miss_at_", "peerkind_",
             "frozen_", "snooze_", "pendcfm_", "pendcfm_day_", "pendcfm_note_", "pendcfm_result_", "title_", "ignored_today_",
             "fail_streak_", "fail_laststamp_", "fail_alert_", "fail_date_",
@@ -6536,7 +6536,7 @@ public final class TGAutoSignCore {
                     ? prefs.getInt(kRetry(_pp, _eid0), 0) : 0;
             final boolean _giveUp = _retries0 >= RETRY_LIMIT;
             final boolean _backoff = System.currentTimeMillis()
-                    < prefs.getLong(kRetryAt(_pp, _eid0), 0L);
+                    < stateStore.retryDeadline(_pp, _eid0);
             boolean _needsAction = isPendingConfirm(_pp, _eid0)
                     || _rc0 == SignLogic.R_FAILED
                     || _rc0 == SignLogic.R_BTN_STALE
@@ -6569,6 +6569,7 @@ public final class TGAutoSignCore {
                     rb2.setOnClickListener(new View.OnClickListener(){ public void onClick(View v){
                         try {
                             // 清掉「今天已达上限」与归类，否则会被闸门拦住
+                            if (serverWaitBlocksRetry(_pp,_pi)) return;
                             clearSendAttempts(_pp, _pi);
                             prefs.edit().remove(kRetry(_pp, _pi))
                                  .remove(kRetryAt(_pp, _pi))
@@ -8210,6 +8211,7 @@ public final class TGAutoSignCore {
         }
         SignLogic.SignGate _gate = new SignLogic.SignGate();
         _gate.manual = manual;
+        _gate.serverWaiting = stateStore.serverWaiting(_pfx, id, System.currentTimeMillis());
         _gate.inFlight = isPendingFresh(_pfx, id);
         _gate.signedToday = todayStr().equals(prefs.getString(kLast(_pfx, id), ""));
         _gate.sentPendingFresh = isSentPendingFresh(_pfx, id);
@@ -8217,7 +8219,7 @@ public final class TGAutoSignCore {
         if (!manual) {
             boolean retryIsToday = todayStr().equals(prefs.getString(kRetryDay(_pfx, id), ""));
             _gate.retryExhausted = retryIsToday && prefs.getInt(kRetry(_pfx, id), 0) >= RETRY_LIMIT;
-            _gate.inBackoff = retryIsToday && System.currentTimeMillis() < prefs.getLong(kRetryAt(_pfx, id), 0L);
+            _gate.inBackoff = retryIsToday && System.currentTimeMillis() < stateStore.retryDeadline(_pfx, id);
         }
         // 今日熔断（失败达上限 / 命中确定性失败词）——manual 也拦：
         // 「请先关注」这类再点一百次也是同一句话，不该让用户手动触发时白跑。
@@ -8799,35 +8801,17 @@ public final class TGAutoSignCore {
                                              + "）；若该 bot 会先回欢迎语、面板稍后才到，属正常等待");
                                         noteResult(fAccount, false);
                                     }
-                                } else if (code.equals("420") || upper.startsWith("FLOOD_WAIT")) {
-                                    // FLOOD_WAIT_<sec>：尊重服务器要求的等待秒数，写 retry_at 由轮询补签
+                                } else if (code.equals("420") || upper.startsWith("FLOOD_WAIT")
+                                        || upper.startsWith("SLOWMODE_WAIT")) {
                                     long waitSec = 60L;
-                                    try {
-                                        int i = upper.indexOf("FLOOD_WAIT");
-                                        if (i >= 0) {
-                                            StringBuilder digits = new StringBuilder();
-                                            for (int j = i + "FLOOD_WAIT".length(); j < upper.length(); j++) {
-                                                char c = upper.charAt(j);
-                                                if (c >= '0' && c <= '9') digits.append(c); else if (digits.length() > 0) break;
-                                            }
-                                            if (digits.length() > 0) waitSec = Long.parseLong(digits.toString());
-                                        }
-                                    } catch (Throwable _e15) { noteSwallowed("sendSign", _e15); }
-                                    if (waitSec < 1L) waitSec = 60L;
-                                    long waitMs = waitSec * 1000L + 1500L;
-                                    // 限流 = "服务器让你等一会儿"，不是"签到失败"。
-                                    // 若本步已乐观标记成功，保留已签（避免"签了却显示退避中"）。
-                                    if (optimisticSigned(fPrefix, fId)) {
-                                        keepSignedClearBackoff(fPrefix, fId);
-                                        logw("签到遇限流 " + dialogId + " : " + errText
-                                             + "，但已成功发出，保留已签");
-                                    } else {
-                                        prefs.edit().putInt(kRetry(fPrefix, fId), prefs.getInt(kRetry(fPrefix, fId), 0) + 1)
-                                             .remove(kLast(fPrefix, fId))
-                                             .putLong(kRetryAt(fPrefix, fId), System.currentTimeMillis() + waitMs)
-                                             .putString(kRetryDay(fPrefix, fId), todayStr()).apply();
-                                        logw("签到遇限流 " + dialogId + " : " + errText + "，等待 " + waitSec + " 秒后自动重试");
+                                    java.util.regex.Matcher wait = java.util.regex.Pattern.compile(
+                                            "(?:FLOOD(?:_PREMIUM)?|SLOWMODE)_WAIT_?([0-9]+)").matcher(upper);
+                                    if (wait.find()) {
+                                        try { waitSec = Math.max(1L, Long.parseLong(wait.group(1))); }
+                                        catch (NumberFormatException overflow) { waitSec = Long.MAX_VALUE; }
                                     }
+                                    stateStore.deferServer(fPrefix, fId, System.currentTimeMillis(), waitSec);
+                                    logw("签到遇限流 " + dialogId + " : " + errText + "，等待 " + waitSec + " 秒后重新检查资格");
                                 } else if (optimisticSigned(fPrefix, fId)) {
                                     // 已经成功发出并标了已签，随后的错误不足以否定它 ——
                                     // 保留已签，只记一条日志（用户可在会话里自查）。
@@ -8931,7 +8915,9 @@ public final class TGAutoSignCore {
                                             SignLogic.BIND_BOT_DID, isSentPendingFresh(fPrefix, fId), SignLogic.GRADE_CORR);
                                     int _v = _vd.verdict;
                                     String _hit = _vd.hitWord;
-                                    if (_v == SignLogic.V_SIGNED) {
+                                    if (SignLogic.looksLikeProgress(ans)) {
+                                        noteProgress(fPrefix,fId);
+                                    } else if (_v == SignLogic.V_SIGNED) {
                                         markSigned(fPrefix, fId, "就地对答命中「" + _hit + "」");
                                         logs("【就地对答】" + fId + " 返回命中「" + _hit + "」→ 计入已签: " + clip(ans, 40));
                                         noteResult(fAccount, true);
@@ -9146,12 +9132,13 @@ public final class TGAutoSignCore {
                 // ── 统一闸（与 sendSign 同一套判据，见 SignLogic.decideSign）──
                 SignLogic.SignGate gate = new SignLogic.SignGate();
                 gate.manual = manualSend;
+                gate.serverWaiting = stateStore.serverWaiting(prefix,id,now);
                 gate.skipSigned = skipSigned;
                 gate.signedToday = today.equals(prefs.getString(kLast(prefix, id), ""));
                 gate.inFlight = isPendingFresh(prefix, id);
                 gate.sentPendingFresh = isSentPendingFresh(prefix, id);
                 gate.retryExhausted = retries >= RETRY_LIMIT;
-                gate.inBackoff = now < prefs.getLong(kRetryAt(prefix, id), 0L);
+                gate.inBackoff = now < stateStore.retryDeadline(prefix, id);
                 gate.disabled = isBotBlocked(entryDid(m)) || isSnoozed(prefix, id) || isFrozen(prefix, id)
                         || isDailyBlocked(prefix, id) || isPermanentFailedToday(prefix, id);
                 // 待确认（bot 未回复 / 判不出）不再自动重发，等用户处置（与 sendSign 同一判据）
@@ -9384,7 +9371,7 @@ public final class TGAutoSignCore {
                     if (retries >= RETRY_LIMIT) {
                         state = RS_SENDFAIL;
                         note = Lang.tf("今日重试已用尽（{0} 次），可手动重试或忽略", retries);
-                    } else if (System.currentTimeMillis() < prefs.getLong(kRetryAt(prefix, id), 0L)) {
+                    } else if (System.currentTimeMillis() < stateStore.retryDeadline(prefix, id)) {
                         state = RS_WAITING; note = "退避中，等下次自动重试";
                     }
                 }
@@ -10094,7 +10081,7 @@ public final class TGAutoSignCore {
         String _rd = prefs.getString(kRetryDay(prefix, id), "");
         int retries = today.equals(_rd) ? prefs.getInt(kRetry(prefix, id), 0) : 0;
         if (retries >= RETRY_LIMIT) return Lang.tr("已放弃");
-        long retryAt = prefs.getLong(kRetryAt(prefix, id), 0);
+        long retryAt = stateStore.retryDeadline(prefix, id);
         if (System.currentTimeMillis() < retryAt) return Lang.tr("退避中");
         // 「已发出、正在等结果」：以前没有这个状态，请求发出后仍显示"待签" ——
         // 用户以为没签上会反复点（被闸拦住又没有反馈）。如实区分"已发/未发"。
@@ -19171,6 +19158,13 @@ public final class TGAutoSignCore {
             //   ① 新判据 —— 发送次数硬上限 + 按"有无回复"分档的时间软闸
             //      （解决：V_UNKNOWN 不涨 retry，心跳每 45 秒重发、刷 13 条）
             //   ② 旧判据 —— 非跨天的静默超时（保留，避免回归既有行为）
+            long progressUntil = stateStore.progressDeadline(prefix,id,now);
+            if (progressUntil > 0L) {
+                if (now < progressUntil || !judgeOn(prefix) || signedToday || alreadyPending
+                        || isFrozen(prefix,id) || isSnoozed(prefix,id)
+                        || findEntryById(id, accountOfPrefix(prefix)) == null) return false;
+                return stateStore.expireProgress(prefix,id,now,progressUntil);
+            }
             boolean giveUp = SignLogic.shouldGiveUpSending(attempts, sent, now, answered,
                                                            signedToday, alreadyPending, retryExhausted)
                           || SignLogic.shouldPromoteToPending(true, sent, now, SILENT_TO_PENDING_MS,
@@ -19349,6 +19343,12 @@ public final class TGAutoSignCore {
         } catch (Throwable e) { return id; }
     }
 
+    private boolean serverWaitBlocksRetry(String p, String id) {
+        if (!stateStore.serverWaiting(p,id,System.currentTimeMillis())) return false;
+        toast(Lang.tr("退避中"));
+        return true;
+    }
+
     /** 用户选择重试：清掉待确认与重试计数，立刻再发一次。 */
     private void pendConfirmRetry(String prefix, String id, long did) {
         try {
@@ -19359,6 +19359,7 @@ public final class TGAutoSignCore {
             // 为什么必须有：每次重试都会清掉该目标的 opt_/sent_at_（在途标记），
             // 而"在途标记为空"期间到达的 bot 回复会被接收链直接丢弃。
             // 用户连点 5 次 = 5 段盲区（evt 日志里 round 涨到 6 就是这么来的）。
+            if (serverWaitBlocksRetry(prefix,id)) return;
             long _lastRetry = prefs.getLong(prefix + "retry_click_" + id, 0L);
             long _nowMs = System.currentTimeMillis();
             if (_lastRetry > 0L && _nowMs - _lastRetry < 60000L) {
@@ -20619,7 +20620,7 @@ public final class TGAutoSignCore {
                     delayMs = 3000L + (long) (random.nextInt(12000));      // 窗口内：3~15 秒内签
                     tag = "[定时] 签到 " + m.get("text") + "（" + when + "）";
                 } else {
-                    long retryAt = prefs.getLong(kRetryAt(prefix, id), 0L);
+                    long retryAt = stateStore.retryDeadline(prefix, id);
                     if (System.currentTimeMillis() < retryAt) continue;
                     // 重试计数按天判（2026-10-03 修）：原先不查 retry_day_，
                     // 昨天用满的计数会让今天的补签直接不排 —— 少签一天且无提示。
@@ -27156,6 +27157,10 @@ public final class TGAutoSignCore {
                 return;
             }
 
+            if (SignLogic.looksLikeProgress(text)) {
+                noteProgress(prefix,id);
+                return;
+            }
             // ① 统一判定链：失败优先，含所有内置词与用户自定义词
             try {
                 SignLogic.StageResult vd = judgeWithScopesStage(prefix, did, 0L, id, text, bindMethod, taskInFlight, evidenceGrade);
@@ -27188,17 +27193,12 @@ public final class TGAutoSignCore {
                 jlog("【回复判定】" + did + " 这是命令菜单/使用说明（不是结果，继续等）: " + clip(text, 50));
                 return;
             }
-            if (SignLogic.looksLikeProgress(text)) {
-                jlog("【回复判定】" + did + " 这是进度提示（继续等结果）: " + clip(text, 50));
-                return;
-            }
-
             // ③ 媒体消息 + 按钮型目标：图里就是结果，文字层读不到内容。
             //    放在失败词之后 —— 带说明文字的图（caption 含「失败」）已被①拦下。
             // 2026-10-28 收口：媒体消息没有可读文本，**不能凭"收到一张图"就判成功**；
             // 必须该目标此刻确在"已发出、等结论"窗口内（与其它成功路径同一证据标准）。
             // 不在途 → 落到下面的未识别分支（证据不足不判成功）。
-            if (isMedia && KIND_CB.equals(entryKind(m)) && isSentPendingFresh(prefix, id)) {
+            if (isMedia && !SignLogic.unsafeReminder(text) && KIND_CB.equals(entryKind(m)) && isSentPendingFresh(prefix, id)) {
                 logd("【回复判定】" + did + " 收到媒体消息（图片/贴纸）+ 有在途请求 → 按钮型目标视为签到成功");
                 markSigned(prefix, id, "按钮型目标收到媒体回复");
                 clearPendingConfirm(prefix, id);
@@ -28168,6 +28168,13 @@ public final class TGAutoSignCore {
                     // 真正的结论到达时已无意义（用户日志 2026-10-16 07:32:31 实证）。
                     // 进度语永远只是中间态，任何模式下都不产生结论。
                     if (SignLogic.looksLikeProgress(replyText)) {
+                        String only = null;
+                        for (Map<String,Object> target : judgeTargets) {
+                            if (entryDid(target) != did || !isSentPendingFresh(prefix,entryId(target))) continue;
+                            if (only != null) return; // ambiguous peer: no attribution
+                            only = entryId(target);
+                        }
+                        if (only != null) noteProgress(prefix,only);
                         logd("【回复判定】" + did + " 进度提示（宽松模式也等结果）: " + clip(replyText, 40));
                         return;
                     }
@@ -28175,7 +28182,7 @@ public final class TGAutoSignCore {
                     // 宽松模式：**只要 bot 回了内容就算成功**，完全不看判定词。
                     // 专门对付措辞千奇百怪、内置词表永远对不上的机器人。
                     // 放在词表判定之前，命中即返回。
-                    if (_loose) {
+                    if (_loose && !SignLogic.unsafeReminder(replyText)) {
                         // 宽松 ≠ 盲目：**明确失败**仍然判失败（活动已结束 / 请先关注 /
                         // 未绑定账号 / failed 之类）。否则 bot 挂了也会显示绿色，用户被骗。
                         // 2026-10-18：改读全局键（旧版读废弃 cfg_ 键，自定义失败词形同不存在）。
@@ -28511,7 +28518,7 @@ public final class TGAutoSignCore {
                         // 现在：放行必须「这条确实像签到结果」才生效；
                         //       不像的一律保持 UNKNOWN（继续等 / 进池）。
                         boolean looksRes = SignLogic.looksLikeSignResult(replyText);
-                        if ("loose".equals(_fb) && !looksRes) {
+                        if ("loose".equals(_fb) && (!looksRes || SignLogic.unsafeReminder(replyText))) {
                             logd("【回复判定】" + did + " 兜底=放行，但这条不像签到结果 → 继续等: "
                                  + clip(replyText, 40));
                         } else {
@@ -28565,7 +28572,6 @@ public final class TGAutoSignCore {
                                  + "」但缺少签到结果形态 → 不判成功｜原文: " + clip(replyText, 50));
                         }
                     } catch (Throwable ignored) {}
-                    boolean progress = SignLogic.looksLikeProgress(replyText);
                     boolean menuHelp = SignLogic.looksLikeMenuHelp(replyText);
                     boolean looksLikeResult = SignLogic.looksLikeSignResult(replyText) && !menuHelp;
                     /* 记下「bot 确实回了内容」这一事实（2026-10-01 补）。
@@ -28580,54 +28586,7 @@ public final class TGAutoSignCore {
                             prefs.edit().putString(Keys.answered(prefix, entryId(m)), todayStr()).commit();
                         } catch (Throwable ignored) {}
                     }
-                    if (progress) {
-                        // ── 2026-10-07（方案 1.2）：进度提示的超时兜底 ──
-                        // bot 只回一条「正在签到，请稍后…」然后不再回话时，
-                        // 旧行为下该目标永远停在"待结论"。现在：
-                        // 若距上一条进度提示已超 PROGRESS_GRACE_MS，按兜底策略收尾。
-                        try {
-                            for (Map<String, Object> m : judgeTargets) {
-                                if (entryDid(m) != did) continue;
-                                String pid = entryId(m);
-                                long lastP = prefs.getLong(prefix + "last_progress_" + pid, 0L);
-                                long nowP = System.currentTimeMillis();
-                                if (lastP > 0L && nowP - lastP > PROGRESS_GRACE_MS
-                                        && !"strict".equals(_fb)) {
-                                    boolean asOk = "loose".equals(_fb);
-                                    if (asOk) {
-                                        prefs.edit().putInt(kRetry(prefix, pid), 0)
-                                             .remove(kRetryAt(prefix, pid)).remove(kRetryDay(prefix, pid)).apply();
-                                        markSigned(prefix, pid, "兜底放行·进度超时");
-                                        clearSendAttempts(prefix, pid);
-                                    } else {
-                                        int curP = prefs.getInt(kRetry(prefix, pid), 0);
-                                        boolean blockedP = bumpFailsToday(prefix, pid, false);
-                                        clearSendAttempts(prefix, pid);
-                                        prefs.edit().remove(kLast(prefix, pid))
-                                             .putInt(kRetry(prefix, pid), blockedP ? RETRY_LIMIT : curP + 1)
-                                             .putLong(kRetryAt(prefix, pid),
-                                                      System.currentTimeMillis() + backoffDelay(Math.max(curP, 1)))
-                                             .putString(kRetryDay(prefix, pid), todayStr()).commit();
-                                    }
-                                    logw("【回复判定】" + did + " 只有进度提示且已超时 → 按兜底策略 "
-                                         + (asOk ? "放行(算成功)" : "拦截(算失败)") + "：" + clip(replyText, 40));
-                                    noteResult(ctrlAcc >= 0 ? ctrlAcc : currentAccount(), asOk);
-                                }
-                                prefs.edit().putLong(prefix + "last_progress_" + pid, nowP).apply();
-                            }
-                        } catch (Throwable _ePG) { noteSwallowed("progressGrace", _ePG); }
-                        // ── 2026-10-07（方案 1.3）──
-                        // 旧行为：只打一行日志就 return，**什么都不做**。
-                        // 后果：只回一条「✅ 正在签到，请稍后…」然后不再回话的 bot，
-                        //   用户看到"判不出"，学习页却是空的（实测反馈）。
-                        // 现在：仍把它记进 last_unk_（用户至少能看到原话），
-                        //   池是否收录交给 worthLearning 决定（进度词通常会被拦）。
-                        for (Map<String, Object> m : judgeTargets) {
-                            if (entryDid(m) != did) continue;
-                            appendRecentUnknown(prefix, entryId(m), replyText);
-                        }
-                        logd("【回复判定】" + did + " 这是进度提示（继续等真正的结果）: " + clip(replyText, 40));
-                    } else if (looksLikeResult) {
+                    if (looksLikeResult) {
                         logw("【回复判定】" + did + " 这条回复像是签到结果，但没匹配上内置词: "
                              + clip(replyText, 60) + "（可在 设置 → 回复判定词 里补一条）");
                         // 2026-10-09：同样要求发送者是 bot（群聊）
@@ -28815,7 +28774,16 @@ public final class TGAutoSignCore {
      * 老用户跑几个月就积一堆垃圾键。这里保证每个账号永远只有 1 个键。
      */
     /** 只有进度提示时，等多久就按兜底策略收尾（方案 1.2）。 */
-    private static final long PROGRESS_GRACE_MS = 90L * 1000L;
+    private void noteProgress(String prefix, String id) {
+        if (!stateStore.beginProgress(prefix, id, System.currentTimeMillis())) return;
+        // Heartbeat recovers persisted waits after host restart. Never send directly here.
+        mainHandler.postDelayed(() -> {
+            try {
+                if (stateStore.progressDeadline(prefix,id,System.currentTimeMillis()) > 0L)
+                    promoteSilentToPending(prefix, id, "progress");
+            } catch (Throwable t) { noteSwallowed("progress-deadline", t); }
+        }, SignStateStore.PROGRESS_MS);
+    }
 
     /**
      * 读**全部三级**判定词（2026-10-07）。

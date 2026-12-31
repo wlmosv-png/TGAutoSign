@@ -59,6 +59,8 @@ public final class Keys {
     /** 今日已发出的乐观标记（与 last 分离，见 SignLogic）。 */
     public static String opt(String p, String id)       { return p + "opt_" + id; }
     public static String retry(String p, String id)     { return p + "retry_" + id; }
+    public static String serverWait(String p, String id) { return p + "server_wait_" + id; }
+    public static String progress(String p, String id) { return p + "progress_wait_" + id; }
     public static String retryAt(String p, String id)   { return p + "retry_at_" + id; }
     public static String retryDay(String p, String id)  { return p + "retry_day_" + id; }
     public static String snooze(String p, String id)    { return p + "snooze_" + id; }
@@ -213,7 +215,7 @@ public final class Keys {
      */
     public static final String[] ENTRY_HEADS = {
             "learned_", "kind_", "did_", "data_", "hash_", "msg_id_",
-            "pre_", "loc_", "last_", "opt_", "retry_", "retry_at_", "retry_day_", "sent_at_", "answered_", "send_n_",
+            "pre_", "loc_", "last_", "opt_", "retry_", "server_wait_", "progress_wait_", "retry_at_", "retry_day_", "sent_at_", "answered_", "send_n_",
             "signed_at_", "miss_at_", "result_", "result_day_", "result_round_",
             "frozen_", "snooze_", "pendcfm_", "pendcfm_day_", "pendcfm_note_", "pendcfm_result_", "title_", "ignored_today_",
             "fail_streak_", "fail_laststamp_", "fail_alert_", "fail_date_",
@@ -242,8 +244,8 @@ public final class Keys {
             //   → 新目标一创建就被闸判「今日重试已用尽」，当天怎么点都不发。
             //
             // 新增键时：**按长度插入到正确位置**，并跑 check-orphan-prefix.py。
-            "fail_laststamp_", "panelstale_day_", "pendcfm_result_", "ignored_today_", "pendcfm_note_",
-            "result_round_", "fail_streak_", "fails_today_", "pendcfm_day_", "fail_alert_",
+            "fail_laststamp_", "panelstale_day_", "pendcfm_result_", "ignored_today_", "progress_wait_", "pendcfm_note_",
+            "result_round_", "server_wait_", "fail_streak_", "fails_today_", "pendcfm_day_", "fail_alert_",
             "result_day_", "panelstale_", "pendcfm_at_", "silent_day_", "fail_date_", "fails_day_", "retry_day_", "round_day_",
             "signed_at_", "answered_", "ev_grade_", "ev_round_", "peerkind_", "permfail_",
             "retry_at_", "learned_", "miss_at_", "pendcfm_", "sent_at_", "sign_at_", "frozen_",

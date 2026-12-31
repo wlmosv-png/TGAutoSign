@@ -1035,6 +1035,7 @@ public final class SignLogic {
             }
         }
 
+        if (unsafeReminder(in.reply)) return new StageResult(V_UNKNOWN, STAGE_NON_CONCLUSION, "", "");
         // ── S5 REMINDER：命令式重复提示 ──
         if (isDuplicateReminder(in.reply)) {
             return new StageResult(V_SIGNED, STAGE_REMINDER, DUPLICATE_REMINDER_HIT,
@@ -1746,6 +1747,7 @@ public final class SignLogic {
         // ── 命令式重复提示：明确结论，优先于成功侧词表与公告守卫（2026-11-01）──
         // 「请勿重复签到！」= 今天已经签过了。它含推广语，但不该被当广告吞掉；
         // 也因为它带"请勿"，凭否定守卫永远走不通 —— 必须在这里直接给出结论。
+        if (unsafeReminder(reply)) return new Object[]{Integer.valueOf(V_UNKNOWN), ""};
         if (isDuplicateReminder(reply)) {
             return new Object[]{Integer.valueOf(V_SIGNED), DUPLICATE_REMINDER_HIT};
         }
@@ -2058,6 +2060,7 @@ public final class SignLogic {
         // 2026-11-01：命令式重复提示先于通用 DUP 词表 ——
         // 「请勿重复签到」既过不了 negated（"请勿"被判成否定），
         // 也过不了 isLikelyAnnouncement（句子后半段是推广）。
+        if (unsafeReminder(reply)) return new Object[]{Integer.valueOf(V_UNKNOWN), ""};
         if (isDuplicateReminder(reply)) {
             return new Object[]{Integer.valueOf(V_SIGNED), DUPLICATE_REMINDER_HIT};
         }
@@ -3101,6 +3104,7 @@ public final class SignLogic {
         public boolean inFlight;            // pendingSigns 命中
         public boolean sentPendingFresh;    // opt_ == today 且 sent_at 在时效内
         public boolean retryExhausted;      // 今日重试达上限
+        public boolean serverWaiting; // unlike daily backoff, also applies to explicit retries
         public boolean inBackoff;           // now < retryAt
         public boolean disabled;            // 暂停/冻结/被排除（目标级）
         public boolean accountDisabled;     // 所在账号被停用（账号级，见 SKIP_ACCOUNT_DISABLED）
@@ -3155,6 +3159,7 @@ public final class SignLogic {
         // 放在最前，且 manual 也不放行 —— 否则「停用」形同虚设：
         // 用户停用后点一下「立即签到」就能绕过，与开关语义矛盾。
         if (g.accountDisabled) return SKIP_ACCOUNT_DISABLED;
+        if (g.serverWaiting) return SKIP_BACKOFF;
         if (g.inFlight) return SKIP_IN_FLIGHT;                 // 并发保护，manual 也不放行
         if (!g.manual) {
             if (g.signedToday) return SKIP_ALREADY_SIGNED;
@@ -4675,23 +4680,21 @@ public final class SignLogic {
      *
      * 本判据**优先于**公告守卫 —— 它是业务结论，不是营销语。
      */
+    // Require one contiguous action. Never join a submission warning with a different clause.
+    private static final java.util.regex.Pattern REPEAT_ACTION = java.util.regex.Pattern.compile(
+            "(?:请勿|勿|不要|别|无需|不用|禁止)\\s*(?:重复|再次)\\s*(?:签到|打卡|领取)(?!按钮|申请|操作)");
+    private static final java.util.regex.Pattern REPEAT_CONFLICT = java.util.regex.Pattern.compile(
+            "(?:尚未|还没|未曾|还未|没有|未)\\s*(?:签到|打卡|领取|开放|开始)|(?:明天|明日|稍后)才(?:开放|开始)|活动期间|活动规则|签到规则|签到须知|每日只能|请勿重复点击");
+
+    public static boolean unsafeReminder(String text) {
+        return text != null && (text.contains("重复") || text.contains("再次"))
+                && REPEAT_CONFLICT.matcher(text).find();
+    }
+
     public static boolean isDuplicateReminder(String reply) {
-        try {
-            if (reply == null || reply.length() == 0) return false;
-            String r = reply.toLowerCase(java.util.Locale.US);
-            boolean hasRepeat = r.contains("重复") || r.contains("再次") || r.contains("又签到")
-                    || r.contains("又签了");
-            if (!hasRepeat) return false;
-            boolean hasAct = r.contains("签到") || r.contains("打卡") || r.contains("领取")
-                    || r.contains("签过") || r.contains("check");
-            if (!hasAct) return false;
-            // 明确失败 / 异常优先：这类文本里出现"重复"多为别的原因
-            if (r.contains("失败") || r.contains("错误") || r.contains("异常")
-                    || r.contains("已过期") || r.contains("过期")) return false;
-            return r.contains("请勿") || r.contains("勿") || r.contains("不要")
-                    || r.contains("别") || r.contains("无需") || r.contains("不用")
-                    || r.contains("禁止");
-        } catch (Throwable t) { return false; }
+        return reply != null && !unsafeReminder(reply) && !reply.contains("失败")
+                && !reply.contains("错误") && !reply.contains("异常") && !reply.contains("过期")
+                && REPEAT_ACTION.matcher(reply).find();
     }
 
     /** 命中成功词、却被「公告守卫」拦下的那个词（没有则返回 null）。
