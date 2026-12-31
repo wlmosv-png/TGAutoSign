@@ -2318,6 +2318,62 @@ public final class TGAutoSignCore {
         } catch (Throwable t) { noteSwallowed("captureIdentity", t); }
     }
 
+    /** 条目里存的 @username（uname）；没有返回 null。 */
+    private static String entryUsername(Map<String, Object> entry) {
+        try {
+            Object un = entry == null ? null : entry.get("uname");
+            if (un == null) return null;
+            String s = String.valueOf(un).trim();
+            if (s.length() == 0 || "null".equals(s)) return null;
+            if (s.startsWith("@")) s = s.substring(1);
+            return s;
+        } catch (Throwable ignored) { return null; }
+    }
+
+    /** 从目标标题里猜 @username（"Zaka AI - @zaka" → "zaka"）；猜不到返回 null。 */
+    private static String guessUsernameFromTitle(String title) {
+        try {
+            if (title == null || title.length() == 0) return null;
+            java.util.regex.Matcher m = P_AT_USER.matcher(title);
+            if (m.find()) {
+                String u = m.group(1);
+                if (u != null && u.length() >= 4) return u;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /**
+     * 目标身份落盘（2026-12-31）：只要成功拿到了该 bot 的 User 对象，就把 username 与
+     * access_hash 写进条目（uname_ / ahash_），供以后换账号、清缓存、自动拉取时兜底。
+     * 只补空，不覆盖已有值。
+     */
+    private void rememberIdentity(String prefix, String id, Object obj, boolean isChat) {
+        try {
+            if (obj == null || id == null || prefix == null) return;
+            android.content.SharedPreferences.Editor ed = null;
+            if (!isChat) {
+                Object un = getFieldValSafe(obj, "username");
+                String us = un == null ? null : String.valueOf(un);
+                if (us != null && us.length() > 0 && !"null".equals(us)) {
+                    if (!us.equals(prefs.getString(prefix + "uname_" + id, ""))) {
+                        ed = prefs.edit();
+                        ed.putString(prefix + "uname_" + id, us);
+                    }
+                }
+            }
+            Object ah = getFieldValSafe(obj, "access_hash");
+            if (ah instanceof Number && ((Number) ah).longValue() != 0L) {
+                long av = ((Number) ah).longValue();
+                if (prefs.getLong(prefix + "ahash_" + id, 0L) != av) {
+                    if (ed == null) ed = prefs.edit();
+                    ed.putLong(prefix + "ahash_" + id, av);
+                }
+            }
+            if (ed != null) ed.apply();
+        } catch (Throwable ignored) {}
+    }
+
     /** 用 UserNameResolver.resolve(username) 主动从服务器拉取该 bot 的 user 并写入本账号。
      *  这是跨账号复制后「让新账号认识这些 bot」的根治手段：拉取成功后 TG 会把 user
      *  （含当前有效的 access_hash）写进本账号 users 表，之后的 getUser / getInputPeer 全部正常。
@@ -8283,6 +8339,7 @@ public final class TGAutoSignCore {
                 }
             }
             if (user != null) {
+                try { rememberIdentity(prefix, id, user, false); } catch (Throwable ignored) {}
                 try { peer = staticInvoke(classEx("org.telegram.messenger.MessagesController"), "getInputPeer", new Class<?>[]{classEx("org.telegram.tgnet.TLObject")}, new Object[]{user}); }
                 catch (Throwable t) { peer = null; }
             }
@@ -8299,20 +8356,34 @@ public final class TGAutoSignCore {
                 //   换客户端导入、本地库被清），内存与数据库都没有它的 user。
                 //   用条目里存下的 @用户名发起一次服务器解析（异步），
                 //   模块的退避重试会在下一轮拿到数据后成功，不用用户手动开会话。
-                Object _un = entry.get("uname");
-                if (_un != null && String.valueOf(_un).length() > 0
-                        && !"null".equals(String.valueOf(_un))) {
+                String _uname = entryUsername(entry);
+                if (_uname == null || _uname.length() == 0) {
+                    // 2026-12-31：条目没存 uname_ 时，从标题里的 @xxx 猜一个（如 "Zaka AI - @zaka"）。
+                    //   猜到了就持久化，下一次重试 / 明天都能自动拉取，不必再靠用户手动开会话。
+                    _uname = guessUsernameFromTitle(entryTitle(entry));
+                    if (_uname != null && _uname.length() > 0) {
+                        try {
+                            prefs.edit().putString(prefix + "uname_" + id, _uname).apply();
+                            entry.put("uname", _uname);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                boolean _requested = false;
+                if (_uname != null && _uname.length() > 0) {
                     try {
-                        jlog("[激活] 目标无本地数据，拉取 @" + _un + " → " + dialogId);
-                        resolveUsernameInto(account, String.valueOf(_un));
+                        jlog("[激活] 目标无本地数据，已请求服务器解析 @" + _uname + "（" + dialogId + "）→ 下一轮重试自动生效");
+                        resolveUsernameInto(account, _uname);
+                        _requested = true;
                     } catch (Throwable ignored) {}
                 }
                 // 诊断：目标其实是群/频道却被当成私聊 bot（多因旧数据缺 peerKind）
                 if (isChatOrChannel(dialogId, account)) {
                     logw("[诊断] " + dialogId + " 实际是群/频道但条目缺 peerKind，请在「目标列表」里删掉后重新添加");
                     countSoftFail(entry, account, "这是群/频道，需按「 群签到」重新添加");
+                } else if (_requested) {
+                    countSoftFail(entry, account, Lang.tr("取不到这个 bot 的会话数据（已向服务器请求拉取，稍后自动重试）"));
                 } else {
-                    countSoftFail(entry, account, Lang.tr("取不到这个 bot 的会话数据（本账号本地没有它的记录，已尝试自动拉取；也可在 TG 里用这个账号打开它发一条消息）"));
+                    countSoftFail(entry, account, Lang.tr("取不到这个 bot 的会话数据（本账号没有它的记录，且没有 @用户名 可用于自动拉取；请在本账号打开它发一条消息，之后会自动记住）"));
                 }
                 return SignLogic.SKIP_SEND_FAIL_PEER;
             }
@@ -12385,8 +12456,8 @@ public final class TGAutoSignCore {
         /** 折叠键统一：\u0001D: 前缀按天分组。 */
         private String foldKeyDay(String fk, long ts) {
             if (fk != null && fk.length() > 2 && fk.charAt(0) == '\u0001' && fk.charAt(1) == 'D') {
-                java.text.SimpleDateFormat dayFmt = new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US);
-                return fk.substring(2) + "@" + dayFmt.format(new java.util.Date(ts));
+                // DateUtils.fromMillis 复用同一个 DateTimeFormatter（原先每行 new SimpleDateFormat，很贵）
+                return fk.substring(2) + "@" + DateUtils.fromMillis(ts);
             }
             return fk;
         }
@@ -12432,7 +12503,9 @@ public final class TGAutoSignCore {
                         LogLine ln = new LogLine(r);
                         boolean dup = false;
                         for (int i = out.size() - 1; i >= 0 && i >= out.size() - 30; i--) {
-                            if (out.get(i).flat().equals(ln.flat())) { dup = true; break; }
+                            LogLine ex = out.get(i);
+                            if (ex.ts == ln.ts && String.valueOf(ex.msg).equals(String.valueOf(ln.msg))
+                                    && ex.lv == ln.lv) { dup = true; break; }
                         }
                         if (!dup) out.add(ln);
                     }
@@ -12469,19 +12542,19 @@ public final class TGAutoSignCore {
                 else if (r.chan == LogRec.CH_DIAG) p.cDiag++;
                 else if (legacy) { if (!legacyNoise) p.cLegacy++; }
                 else p.cSys++;
+                // 每行只翻译一次：统计语义与筛选共用同一份结果（性能，2026-12-31）
+                String[] pp = null;
                 String semStat = null;
-                if (legacy) {
+                if (plain) {
+                    if (!legacyNoise) pp = plainParts(l);
+                    if (pp != null && pp.length > 2) semStat = pp[2];
+                } else if (legacy) {
                     if (!legacyNoise) {
                         String[] lp = legacyParts(l);
                         if (lp != null && lp.length > 2) semStat = lp[2];
                     }
                 } else if (r.chan != LogRec.CH_DIAG) {
-                    if (plain) {
-                        // 易懂档按「翻译后的语义」统计，与屏幕上的颜色/内容一致；
-                        // 否则 [打开TG] 窗口外 这种原文 WARN 会被算成警告，但界面显示的是普通状态。
-                        String[] pp0 = plainParts(l);
-                        if (pp0 != null && pp0.length > 2) semStat = pp0[2];
-                    } else if (r.lv == LV_ERR) semStat = "err";
+                    if (r.lv == LV_ERR) semStat = "err";
                     else if (r.lv == LV_WARN) semStat = "warn";
                 }
                 if ("err".equals(semStat)) p.errs++;
@@ -12491,12 +12564,10 @@ public final class TGAutoSignCore {
                 if (chanF >= 0) {
                     if (r.chan != chanF) continue;
                     if (legacy && legacyNoise) continue;
-                } else {
-                    if (legacy && legacyNoise) continue;
-                    if (r.chan == LogRec.CH_DIAG && !diagOn) continue;
+                } else if (legacy && legacyNoise) {
+                    continue;
                 }
                 if (plain) {
-                    String[] pp = plainParts(l);
                     if (pp == null) continue;
                     String sem = pp.length > 2 && pp[2] != null ? pp[2] : "info";
                     if (lvF == LV_ERR && !"err".equals(sem)) continue;
@@ -17331,7 +17402,8 @@ public final class TGAutoSignCore {
         String[] res = plainLogPartsUncached(m);
         synchronized (plainCache) {
             try {
-                if (plainCache.size() > 4000) plainCache.clear();   // 有界，防长跑涨内存
+                // LRU 由 removeEldestEntry 控制（有界），不再整表清空 —— 整表清空会让
+                // 大日志量下每 4000 条就全部重新翻译一遍（卡顿源）。
                 plainCache.put(m, res == null ? new String[0] : res);
             } catch (Throwable ignored) {}
         }
@@ -17346,7 +17418,10 @@ public final class TGAutoSignCore {
      */
     private String[] plainParts(LogLine l) {
         if (l == null) return null;
-        String ck = "\u0001R" + l.rec.flat();
+        LogRec rr = l.rec;
+        // 缓存键不拼时间戳（flat() 每行都要做日期格式化，很贵）；内容字段足够区分
+        String ck = "\u0001R" + rr.chan + "\u0001" + rr.lv + "\u0001" + rr.evt + "\u0001"
+                + rr.acc + "\u0001" + rr.tgt + "\u0001" + rr.kv + "\u0001" + rr.msg;
         synchronized (plainCache) {
             String[] hit = plainCache.get(ck);
             if (hit != null) return hit.length == 0 ? null : hit;
@@ -17354,7 +17429,6 @@ public final class TGAutoSignCore {
         String[] res;
         try { res = plainPartsUncached(l); } catch (Throwable t) { res = null; }
         synchronized (plainCache) {
-            if (plainCache.size() > 4000) plainCache.clear();
             plainCache.put(ck, res == null ? new String[0] : res);
         }
         return res;
@@ -17518,10 +17592,7 @@ public final class TGAutoSignCore {
         if (s.length() == 0) return true;
         if (s.startsWith("[") || s.startsWith("{")) return true;
         // 宿主符号映射行（✓ UserNameResolver → ncd）：内部资料，不该出现在易懂档
-        if (s.startsWith("\u2713") || s.startsWith("\u2717")) return true;
-        try {
-            if (s.contains("\u2192") && s.matches("[A-Za-z_$][A-Za-z0-9_$.]*\\s*\u2192\\s*[A-Za-z0-9_$]+")) return true;
-        } catch (Throwable ignored) {}
+        if (isSymbolMapLine(s)) return true;
         if (s.startsWith("===") || s.startsWith("宿主") || s.startsWith("注入:")
                 || s.startsWith("账号:") || s.startsWith("账号跟随") || s.startsWith("使用:")
                 || s.startsWith("主题") || s.startsWith("hook表") || s.startsWith("限频抑制")
@@ -17637,18 +17708,16 @@ public final class TGAutoSignCore {
         try {
             if (kv == null || kv.length() == 0) return null;
             String acc = accLabel == null ? "" : accLabel;
-            java.util.regex.Matcher am = java.util.regex.Pattern.compile("(?:^|\\s)acc=(\\d+)").matcher(kv);
+            java.util.regex.Matcher am = P_KV_ACC.matcher(kv);
             if (am.find()) {
                 try { acc = accountLabel(Integer.parseInt(am.group(1))); } catch (Throwable ignored) {}
             }
-            java.util.regex.Matcher m = java.util.regex.Pattern
-                    .compile("(?:did|uid)=(-?\\d+)").matcher(kv);
+            java.util.regex.Matcher m = P_KV_DID.matcher(kv);
             if (m.find()) {
                 String nm = nameForDidIn(acc, Long.parseLong(m.group(1)));
                 if (nm != null) return nm;
             }
-            java.util.regex.Matcher m2 = java.util.regex.Pattern
-                    .compile("(?:^|\\s)id=(\\S+)").matcher(kv);
+            java.util.regex.Matcher m2 = P_KV_ID.matcher(kv);
             if (m2.find()) {
                 String nm = nameForIdIn(acc, m2.group(1));
                 if (nm != null && nm.length() > 0) return nm;
@@ -17661,16 +17730,33 @@ public final class TGAutoSignCore {
     private final java.util.LinkedHashMap<String, String[]> plainCache =
             new java.util.LinkedHashMap<String, String[]>(512, 0.75f, true) {
                 @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, String[]> e) {
-                    return size() > 4000;
+                    return size() > 8000;
                 }
             };
 
+    /** 宿主符号映射行（如 `✓ UserNameResolver → ncd`、`DialogObject → nq3`）：预编译，避免逐行 regex 编译。 */
+    private static final java.util.regex.Pattern P_SYM_MAP =
+            java.util.regex.Pattern.compile("[A-Za-z_$][A-Za-z0-9_$.]*\\s*\u2192\\s*[A-Za-z0-9_$]+");
+    private static final java.util.regex.Pattern P_AT_USER =
+            java.util.regex.Pattern.compile("@([A-Za-z][A-Za-z0-9_]{3,31})");
+    private static final java.util.regex.Pattern P_KV_ACC =
+            java.util.regex.Pattern.compile("(?:^|\\s)acc=(\\d+)");
+    private static final java.util.regex.Pattern P_KV_DID =
+            java.util.regex.Pattern.compile("(?:did|uid)=(-?\\d+)");
+    private static final java.util.regex.Pattern P_KV_ID =
+            java.util.regex.Pattern.compile("(?:^|\\s)id=(\\S+)");
+
+    /** 这一行是不是「宿主符号映射」机器串（✓/✗ 开头，或 `A → b` 全匹配）。 */
+    private static boolean isSymbolMapLine(String t) {
+        if (t == null) return false;
+        if (t.startsWith("\u2713") || t.startsWith("\u2717")) return true;
+        if (t.indexOf('\u2192') < 0) return false;
+        try { return P_SYM_MAP.matcher(t).matches(); } catch (Throwable ignored) { return false; }
+    }
+
     private String[] plainLogPartsUncached(String m) {
         String s = m.trim();
-        if (s.startsWith("\u2713") || s.startsWith("\u2717")) return null;
-        try {
-            if (s.contains("\u2192") && s.matches("[A-Za-z_$][A-Za-z0-9_$.]*\\s*\u2192\\s*[A-Za-z0-9_$]+")) return null;
-        } catch (Throwable ignored) {}
+        if (isSymbolMapLine(s)) return null;
         if (isInternalLog(s)) return null;
         // ── 2026-12-31 第二轮：启动/宿主适配类「每次一样」的机制行不上易懂档 ──
         //
@@ -18197,7 +18283,7 @@ public final class TGAutoSignCore {
             // 进入窗口 / 定时 / 启动：一次巡检的起点
             if (s.contains("] 账号") && s.contains("目标 ")) {
                 java.util.regex.Matcher m = java.util.regex.Pattern
-                        .compile("账号(\\S*?)[:：]\\s*目标\\s*(\\d+)\\s*·\\s*已签\\s*(\\d+)").matcher(s);
+                        .compile("(账号\\S*?)[:：]\\s*目标\\s*(\\d+)\\s*·\\s*已签\\s*(\\d+)").matcher(s);
                 if (m.find())
                     return new String[]{"pulse",
                             Lang.tf("开始检查 · {0}：目标 {1}，已签 {2}", m.group(1), m.group(2), m.group(3)),

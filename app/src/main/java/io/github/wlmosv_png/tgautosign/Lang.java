@@ -1754,6 +1754,8 @@ public final class Lang {
         EN.put("「{0}」机器人没回复，稍后重试", "「{0}」 no reply from bot — will retry");
         EN.put("机器人没回复，稍后重试", "No reply from bot — will retry");
         EN.put("「{0}」签到失败", "「{0}」 sign-in failed");
+        EN.put("取不到这个 bot 的会话数据（已向服务器请求拉取，稍后自动重试）", "Cannot open this bot's chat data (server lookup requested — will retry automatically)");
+        EN.put("取不到这个 bot 的会话数据（本账号没有它的记录，且没有 @用户名 可用于自动拉取；请在本账号打开它发一条消息，之后会自动记住）", "Cannot open this bot's chat data (no local record and no @username for auto lookup — open it once in this account and it will be remembered)");
         EN.put("「{0}」按钮已过期，正在用新按钮重试", "「{0}」 button expired — retrying with the latest button");
         EN.put("按钮已过期，正在用新按钮重试", "Button expired — retrying with the latest button");
         EN.put("「{0}」今天已重试 {1} 次仍无结论，最后一次", "「{0}」 retried {1} time(s) today with no verdict — last attempt");
