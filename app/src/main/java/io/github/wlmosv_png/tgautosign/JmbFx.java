@@ -182,11 +182,12 @@ final class JmbFx {
             c.translate(cx, cy + rise);
             c.scale(scale, scale);
 
-            final int cyan = 0xFF35E0C8;
-            final int amber = 0xFFFFC24B;
-            final int green = 0xFF4BE38A;
-            final int muted = 0xFF8A97A3;
-            final int ink = 0xFF0A0E12;
+            // 跟随模块主题色板（用户在「配色方案」里换主题时动画一起变）
+            final int cyan = Theme.termCyan(getContext());
+            final int amber = Theme.termAmber(getContext());
+            final int green = Theme.termGreen(getContext());
+            final int muted = Theme.termMuted(getContext());
+            final int ink = Theme.termCardDeep(getContext());
 
             RectF card = new RectF(-cardW / 2f, -cardH / 2f, cardW / 2f, cardH / 2f);
 
@@ -250,7 +251,7 @@ final class JmbFx {
             }
             p.setTextSize(17f * dp1);
             p.setTypeface(Typeface.create(mono, Typeface.BOLD));
-            p.setColor(ready ? green : 0xFFF2F6F8);
+            p.setColor(ready ? green : Theme.termTxt(getContext()));
             p.setAlpha(250);
             c.drawText(sb.toString(), left, card.top + 74f * dp1, p);
 

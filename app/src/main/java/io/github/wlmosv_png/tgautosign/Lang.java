@@ -1044,6 +1044,10 @@ public final class Lang {
         EN.put("签到成功后删除指令", "Delete the command after a successful check-in");
         // ── /jmb 命令入场动画（2026-12-31）──
         EN.put("命令入场动画", "Command entry animation");
+        EN.put("常驻控制台入口", "Persistent console button");
+        EN.put("TGAS 控制台", "TGAS console");
+        EN.put("聊天页常驻一个「TGAS 控制台」小卡片，点它就能进面板，\n长按可临时收起。不再往聊天里留 /jmb 气泡。",
+                "Keep a small \"TGAS console\" card in the chat screen — tap to open the panel,\nlong-press to hide it for now. No more /jmb bubbles left in the chat.");
         EN.put("发 /jmb 时播一段终端拦截动画，再进入控制台（约 1 秒）。\n只有裸 /jmb 播；/jmb xxx 直接执行。",
                 "Play a short terminal intercept animation when you send /jmb, then open the console (~1s).\nOnly a bare /jmb plays it; /jmb xxx runs immediately.");
         EN.put("命令已拦截 · 建立本地通道", "Command intercepted · opening local link");

@@ -2435,6 +2435,7 @@ public final class TGAutoSignCore {
             BUTTON_LEARN_CONFIRM = cfgBool("btn_confirm", BUTTON_LEARN_CONFIRM);
             DEL_AFTER_SIGN = cfgBool("del_after_sign", false);
             JMB_FX = cfgBool("jmb_fx", true);
+            JMB_DOCK = cfgBool("jmb_dock", true);
             LEARN_FORCE = cfgStr("learn_force", "");
             LEARN_BLOCKED_DIDS.clear();
             try {
@@ -2704,6 +2705,7 @@ public final class TGAutoSignCore {
             BUTTON_LEARN_CONFIRM = cfgBool("btn_confirm", BUTTON_LEARN_CONFIRM);
             DEL_AFTER_SIGN = cfgBool("del_after_sign", DEL_AFTER_SIGN);
             JMB_FX = cfgBool("jmb_fx", JMB_FX);
+            JMB_DOCK = cfgBool("jmb_dock", JMB_DOCK);
             LEARN_FORCE = cfgStr("learn_force", LEARN_FORCE);
             AUTO_LEARN = cfgBool("autolearn", AUTO_LEARN);
             AUTO_LEARN_NET = cfgBool("autolearn_net", AUTO_LEARN_NET);
@@ -11545,7 +11547,18 @@ public final class TGAutoSignCore {
 
         ScrollView scv = new ScrollView(act);
         scv.addView(root, new android.widget.ScrollView.LayoutParams(-1, -2));
-        showDialog(act, "TGAutoSign · 管理", scv, "关闭");
+        // 2026-12-31：**幂等**。<官方版重发/多次 sendMessage 会让同一秒里连开好几个面板>，
+        //   用户看到"弹很多次窗口"，且栈里叠了一堆同样内容。
+        //   这里持有主菜单句柄：仍在显示就直接复用，不再新建。
+        try {
+            if (mainMenuDlg != null && dialogShowing(mainMenuDlg)) {
+                jlog(3, "[界面] 主菜单已在显示，复用（不重复弹窗）");
+                return;
+            }
+        } catch (Throwable ignored) {}
+        mainMenuDlg = showDialog(act, "TGAutoSign · 管理", scv, "关闭", new AfterClose() {
+            @Override public void run() { mainMenuDlg = null; }
+        });
     }
 
     private int countOtherAccounts() {
@@ -13341,6 +13354,12 @@ public final class TGAutoSignCore {
     }
 
     /** 对话框是否真的还在显示（反射调 isShowing；拿不到一律当「不在显示」）。 */
+    /** 上次真正打开主菜单的时刻（命令级去抖用）。 */
+    private volatile long lastMainMenuAt = 0L;
+
+    /** 主菜单对话框句柄（2026-12-31：用于「已在显示就不重复弹」）。 */
+    private volatile Object mainMenuDlg = null;
+
     private boolean dialogShowing(Object d) {
         if (d == null) return false;
         try {
@@ -21350,6 +21369,10 @@ public final class TGAutoSignCore {
                 if (R.btnConfirmSw != null) BUTTON_LEARN_CONFIRM = R.btnConfirmSw.isChecked();
                 if (R.delAfterSw != null) DEL_AFTER_SIGN = R.delAfterSw.isChecked();
                 if (R.jmbFxSw != null) JMB_FX = R.jmbFxSw.isChecked();
+                if (R.jmbDockSw != null) {
+                    JMB_DOCK = R.jmbDockSw.isChecked();
+                    if (!JMB_DOCK) JmbDock.detach(); else attachDock(lastActivity);
+                }
                 if (R.learnForceEd != null) LEARN_FORCE = String.valueOf(R.learnForceEd.getText()).trim();
                 JUDGE_ENABLED = R.judgeSw.isChecked();
                 LOOSE_MODE = R.looseSw.isChecked();
@@ -21376,6 +21399,7 @@ public final class TGAutoSignCore {
                     putCfg(ed, "btn_confirm", BUTTON_LEARN_CONFIRM);
                     putCfg(ed, "del_after_sign", R.delAfterSw != null && R.delAfterSw.isChecked());
                     putCfg(ed, "jmb_fx", R.jmbFxSw != null && R.jmbFxSw.isChecked());
+                    putCfg(ed, "jmb_dock", R.jmbDockSw != null && R.jmbDockSw.isChecked());
                     putCfg(ed, "learn_force", LEARN_FORCE == null ? "" : LEARN_FORCE);
                     putCfg(ed, "autolearn", AUTO_LEARN);
                     putCfg(ed, "autolearn_net", AUTO_LEARN_NET);
@@ -21702,7 +21726,9 @@ public final class TGAutoSignCore {
      *
      * 安全：拿不到 id 就什么都不做（绝不猜、绝不删别人的消息）。
      */
-    private void purgePendingCommand(Object req, Object connObj) {
+    private void purgePendingCommand(Object req, Object connObj) { purgePendingCommand(req, connObj, 0L); }
+
+    private void purgePendingCommand(Object req, Object connObj, long wantRid) {
         try {
             Object peer = getFieldValSafe(req, "peer");
             if (peer == null) { diagCmd("peer 取不到"); return; }
@@ -21771,8 +21797,13 @@ public final class TGAutoSignCore {
                     int mid = fMid0;
                     Object msgObj = fSendingMsg;
                     if (mid == 0 || msgObj == null) {
-                        // UI 线程复扫：putToSendingMessages 的 post 已在此前/同时入队
-                        msgObj = findSendingMessageByDialog(fSmh, fDid);
+                        // UI 线程复扫：官方版 putToSendingMessages 走 runOnUIThread，
+                        // 与我们这次扫可能差一帧 —— 按 random_id 找（最可靠），最多重试 5 次。
+                        for (int attempt = 0; attempt < 5; attempt++) {
+                            msgObj = findSendingMessage(fSmh, fDid, wantRid);
+                            if (msgObj != null) break;
+                            try { Thread.sleep(attempt == 0 ? 60L : 140L); } catch (Throwable ignored) {}
+                        }
                         if (msgObj != null) {
                             Object idv = getFieldValSafe(msgObj, "id");
                             if (idv instanceof Number) mid = ((Number) idv).intValue();
@@ -21849,6 +21880,42 @@ public final class TGAutoSignCore {
                             diagCmd("TLRPC$EncryptedChat 类不可用，跳过 deleteMessages");
                         }
                     } catch (Throwable _dm) { diagCmd("deleteMessages 异常: " + _dm); }
+                    // ── ③ 官方版兜底：按「前两参是 ArrayList」结构直接在 MessagesController 上找删除入口 ──
+                    //   官方 Telegram 13.4 起方法名被 R8 改写，符号层拿不到确切签名时
+                    //   这里按参数表再试一次（只补默认值，不猜业务语义）。
+                    if (!deleted) {
+                        try {
+                            java.lang.reflect.Method best = null;
+                            for (java.lang.reflect.Method mm : mc.getClass().getDeclaredMethods()) {
+                                Class<?>[] pt = mm.getParameterTypes();
+                                if (pt.length < 6) continue;
+                                if (!java.util.ArrayList.class.isAssignableFrom(pt[0])) continue;
+                                if (!java.util.ArrayList.class.isAssignableFrom(pt[1])) continue;
+                                if (mm.getName().equals("deleteMessages")) { best = mm; break; }
+                                if (best == null || pt.length < best.getParameterTypes().length) best = mm;
+                            }
+                            if (best != null) {
+                                Class<?>[] pt = best.getParameterTypes();
+                                Object[] av = new Object[pt.length];
+                                for (int i = 0; i < pt.length; i++) {
+                                    Class<?> c0 = pt[i];
+                                    if (i == 0) av[i] = ids;
+                                    else if (i == 3) av[i] = Long.valueOf(fDid);
+                                    else if (i == 5) av[i] = Boolean.TRUE;
+                                    else if (c0 == boolean.class || c0 == Boolean.class) av[i] = Boolean.FALSE;
+                                    else if (c0 == int.class || c0 == Integer.class) av[i] = Integer.valueOf(0);
+                                    else if (c0 == long.class || c0 == Long.class) av[i] = Long.valueOf(0L);
+                                    else av[i] = null;
+                                }
+                                best.setAccessible(true);
+                                best.invoke(mc, av);
+                                deleted = true;
+                                diagCmd("deleteMessages 结构兜底已调用（" + best.getName() + "/" + pt.length + " 参）mid=" + mid);
+                            } else {
+                                diagCmd("deleteMessages 结构兜底：没找到可用签名");
+                            }
+                        } catch (Throwable _dm2) { diagCmd("deleteMessages 结构兜底异常: " + _dm2); }
+                    }
                     diagCmd("清理残留消息 mid=" + mid + " did=" + fDid + " 结果=" + ok
                             + " 移除气泡=" + deleted);
                 } catch (Throwable t) { noteSwallowed("purgePendingCommand(del)", t); }
@@ -21891,6 +21958,16 @@ public final class TGAutoSignCore {
     }
 
     private Object findSendingMessageByDialog(Object smh, long dialogId) {
+        return findSendingMessage(smh, dialogId, 0L);
+    }
+
+    /**
+     * 在 SendMessagesHelper 的 SparseArray 字段里找「正在发送」的那条本地消息。
+     *
+     * 优先按 {@code random_id} 匹配（请求对象里就有，唯一且稳定 —— 官方版重试/重发都不变）；
+     * 拿不到 random_id 时退回「dialog_id 相同且 id&lt;0」。
+     */
+    private Object findSendingMessage(Object smh, long dialogId, long wantRid) {
         if (smh == null) return null;
         Class<?> msgCls = null;
         try { msgCls = Class.forName("org.telegram.tgnet.TLRPC$Message", false, cl); } catch (Throwable ignored) {}
@@ -21906,12 +21983,15 @@ public final class TGAutoSignCore {
                     // 注意：运行时是 TLRPC$TL_message 等子类，类名不含 "TLRPC$Message"，
                     // 不能按类名过滤；用 TLRPC$Message.isInstance 判（子类也成立，MessageObject 不算）。
                     if (msgCls != null && !msgCls.isInstance(v)) continue;
-                    Object did = getFieldValSafe(v, "dialog_id");
                     Object idv = getFieldValSafe(v, "id");
-                    if (did instanceof Number && ((Number) did).longValue() == dialogId
-                            && idv instanceof Number && ((Number) idv).intValue() < 0) {
-                        return v;
+                    if (!(idv instanceof Number) || ((Number) idv).intValue() >= 0) continue;
+                    if (wantRid != 0L) {
+                        Object rv = getFieldValSafe(v, "random_id");
+                        if (rv instanceof Number && ((Number) rv).longValue() == wantRid) return v;
+                        continue;      // 有 rid 时只认 rid（避免误删同对话里别的消息）
                     }
+                    Object did = getFieldValSafe(v, "dialog_id");
+                    if (did instanceof Number && ((Number) did).longValue() == dialogId) return v;
                 }
             }
         } catch (Throwable t) { diagCmd("扫描 sendingMessages 失败: " + t); }
@@ -22347,27 +22427,110 @@ public final class TGAutoSignCore {
         } catch (Throwable ignored) {}
     }
 
-    /** 最近处理过的命令 random_id（本条 + 上一条），跨进程保存，防「打开 TG 面板自己弹」。 */
-    private static final String K_RID_LAST = "jmb_cmd_rid_last";
-    private static final String K_RID_PREV = "jmb_cmd_rid_prev";
-
-    /** 这条 random_id 是不是已经处理过（→ 只拦不发面板）。 */
-    private boolean isHandledCommandRid(long rid) {
-        if (rid == 0L) return false;
+    /**
+     * 把「TGAS 控制台」悬浮入口挂到当前 Activity（2026-12-31）。
+     *
+     * 这是模块**唯一**的入口形态：不再往聊天里插消息，也就不存在清理不干净、
+     * 越积越多的 /jmb 气泡；外观由模块自绘，所有客户端完全一致。
+     */
+    private void attachDock(final Activity act) {
+        if (!JMB_DOCK || act == null) return;
         try {
-            if (rid == prefs.getLong(K_RID_LAST, 0L)) return true;
-            return rid == prefs.getLong(K_RID_PREV, 0L);
-        } catch (Throwable t) { return false; }
+            if (JmbDock.isAttachedTo(act)) return;
+            JmbDock.attach(act, new Runnable() {
+                @Override public void run() {
+                    try {
+                        mainHandler.post(new Runnable() { @Override public void run() {
+                            // 用户主动点入口 = 明确要看面板：直接走主菜单，不受去重/静默窗口影响
+                            handleCommand("/jmb");
+                        } });
+                    } catch (Throwable ignored) {}
+                }
+            });
+        } catch (Throwable t) { noteSwallowed("attachDock", t); }
     }
 
-    /** 记住这条命令已处理（保留最近两条；random_id 每条新消息都不同，不会误伤新命令）。 */
-    private void markHandledCommandRid(long rid) {
+    /** 是否显示「TGAS 控制台」悬浮入口（默认开）。 */
+    private boolean JMB_DOCK = true;
+
+    /**
+     * 命令去重（2026-12-31，官方版「一打开 TG 就弹主面板」的根治）。
+     *
+     * <h3>根因</h3>
+     * TG 把没发出去的本地消息**留在发送队列**里，联网 / 冷启动 / 切号时会重发。
+     * 每次重发都会再次经过网络层 hook → 又开一次面板。历史上发过 N 条 /jmb，
+     * 就等于每次启动弹 N 次。
+     *
+     * <h3>修法（两条互补，都不影响「用户主动输入」）</h3>
+     * <ol>
+     *   <li><b>按 random_id 记账</b>：同一条本地消息在整个生命周期里 random_id 不变，
+     *       处理过的记到 prefs（最多 64 条，先进先出）。重发命中即只拦不发，
+     *       不会因为「账本只有两格」被挤出而重新弹出。</li>
+     *   <li><b>冷启动静默窗口</b>：进程起来后 20 秒内拦截到的命令一律只拦不发 ——
+     *       这正是「打开 TG 自己弹面板」的时刻。窗口过后用户正常输入 /jmb、/j
+     *       照旧开面板。</li>
+     * </ol>
+     * 用户主动输入（进程早就在跑、不在静默窗口内、rid 也是新的）→ 每次都开，
+     * 行为与旧版一致。
+     */
+    private static final String K_RID_SET = "jmb_cmd_rids";
+    private static final int RID_KEEP = 64;
+
+    /** 冷启动静默窗口（毫秒）：这段时间内拦截到的命令只拦不发面板。 */
+    private static final long COLD_START_QUIET_MS = 20_000L;
+    /** 本进程启动时刻（首次拦截时初始化，等价于模块加载时间）。 */
+    private volatile long procStartAt = 0L;
+
+    /** 这条命令是不是「历史遗留的重发」→ 只拦不发面板。 */
+    private boolean shouldSuppressCommandPanel(long rid) {
+        long now = System.currentTimeMillis();
+        if (procStartAt == 0L) procStartAt = now;
+        // ② 冷启动窗口：打开 App 的头 20 秒不开面板（多封/重启都会落在这里）
+        if (now - procStartAt < COLD_START_QUIET_MS) {
+            jlog(3, "[命令] 冷启动 " + ((now - procStartAt) / 1000L) + "s 内，只拦截不弹面板");
+            return true;
+        }
+        // ① rid 账本：同一条消息的重发
+        if (rid != 0L && handledRids().contains(Long.valueOf(rid))) {
+            jlog(3, "[命令] 同一条消息的重发，只拦截不弹面板 rid=" + rid);
+            return true;
+        }
+        return false;
+    }
+
+    /** 记住这条命令已处理（有界账本，先进先出）。 */
+    private void markCommandPanelOpened(long rid) {
         if (rid == 0L) return;
         try {
-            long last = prefs.getLong(K_RID_LAST, 0L);
-            if (rid == last) return;
-            prefs.edit().putLong(K_RID_PREV, last).putLong(K_RID_LAST, rid).apply();
-        } catch (Throwable t) { noteSwallowed("markHandledCommandRid", t); }
+            java.util.LinkedHashSet<Long> set = handledRids();
+            set.add(Long.valueOf(rid));
+            while (set.size() > RID_KEEP) {
+                java.util.Iterator<Long> it = set.iterator();
+                it.next();
+                it.remove();
+            }
+            StringBuilder sb = new StringBuilder();
+            for (Long v : set) {
+                if (sb.length() > 0) sb.append(',');
+                sb.append(v.longValue());
+            }
+            prefs.edit().putString(K_RID_SET, sb.toString()).apply();
+        } catch (Throwable t) { noteSwallowed("markCommandPanelOpened", t); }
+    }
+
+    /** 已处理过的 random_id 集合（按写入顺序）。 */
+    private java.util.LinkedHashSet<Long> handledRids() {
+        java.util.LinkedHashSet<Long> out = new java.util.LinkedHashSet<Long>();
+        try {
+            String raw = prefs.getString(K_RID_SET, "");
+            if (raw == null || raw.length() == 0) return out;
+            for (String one : raw.split(",")) {
+                String t = one.trim();
+                if (t.length() == 0) continue;
+                try { out.add(Long.valueOf(Long.parseLong(t))); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        return out;
     }
 
     /**
@@ -22395,6 +22558,7 @@ public final class TGAutoSignCore {
                         @Override public void run() {
                             try {
                                 jlog(3, "[动画] 通道动画结束（" + (System.currentTimeMillis() - fxStart) + "ms）→ 打开控制台");
+                                attachDock(lastActivity);
                                 handleCommand(cmd);
                             } catch (Throwable t2) { noteSwallowed("jmbFx.handleCommand", t2); }
                         }
@@ -22440,6 +22604,14 @@ public final class TGAutoSignCore {
         }
         if (!isJmbCommand(t)) return false;
         if (handleJmbSub(t)) return true;
+        // 2026-12-31：命令级去抖 —— 官方版有时会为同一条 /jmb 触发多次拦截，
+        //   1.2 秒内重复打开只当一次（子命令不受影响，它们有明确参数）。
+        final long nowCmd = System.currentTimeMillis();
+        if (nowCmd - lastMainMenuAt < 1200L) {
+            jlog(3, "[界面] " + (nowCmd - lastMainMenuAt) + "ms 内的重复 /jmb，已忽略");
+            return true;
+        }
+        lastMainMenuAt = nowCmd;
         jlog("[界面] 收到管理命令: " + t);
         mainHandler.post(() -> { try { showMainMenu(lastActivity); } catch (Throwable e) { jlog("打开管理菜单失败: " + e); } });
         return true;
@@ -22447,6 +22619,7 @@ public final class TGAutoSignCore {
 
     public void setHostActivity(Activity act) {
         lastActivity = act;
+        attachDock(act);
     }
 
     // ==================== 更新检查 / 配置迁移（v1.2.1 新增） ====================
@@ -22862,9 +23035,16 @@ public final class TGAutoSignCore {
     private void registerActivityListener() {
         try {
             if (!(appContext instanceof Application)) return;
+            mainHandler.postDelayed(new Runnable() { @Override public void run() { attachDock(lastActivity); } }, 1200L);
             ((Application) appContext).registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
-                @Override public void onActivityResumed(Activity activity) { lastActivity = activity; }
-                @Override public void onActivityCreated(Activity activity, Bundle savedInstanceState) { lastActivity = activity; }
+                @Override public void onActivityResumed(Activity activity) {
+                    lastActivity = activity;
+                    attachDock(activity);
+                }
+                @Override public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
+                    lastActivity = activity;
+                    attachDock(activity);
+                }
                 @Override public void onActivityPaused(Activity activity) {}
                 @Override public void onActivityStarted(Activity activity) {}
                 @Override public void onActivityStopped(Activity activity) {}
@@ -24877,12 +25057,12 @@ public final class TGAutoSignCore {
                         //   乐观插入列表了，请求被拦下后它永远停在"发送中"：
                         //   表现为「消息跑到列表最顶部 + 收藏夹加载变慢 + 删掉即好」
                         //   （用户反馈）。这里在拦截的同时把那条 pending 删掉。
-                        try { purgePendingCommand(req0, connObj); } catch (Throwable ignored) {}
-                        if (rid != 0L && isHandledCommandRid(rid)) {
-                            jlog(3, "[动画] 同一条命令的重发（已处理过），只拦截不弹面板 rid=" + rid);
-                            return true;
-                        }
-                        markHandledCommandRid(rid);
+                        try { purgePendingCommand(req0, connObj, rid); } catch (Throwable ignored) {}
+                        final boolean suppress = shouldSuppressCommandPanel(rid);
+                        // 无论这次开不开面板，都把 rid 记账：这样同一条消息后续再重发，
+                        // 一定走「同一条消息的重发」分支，绝不会在静默窗口过后又弹一次。
+                        markCommandPanelOpened(rid);
+                        if (suppress) return true;   // 历史重发 / 冷启动窗口：只拦不发面板
                         // 2026-12-31：先播一段「通道拦截」动画再进控制台。
                         //   动画是纯视觉覆盖层（JmbFx），失败/关闭开关时直接进控制台，绝不挡命令。
                         dispatchCommandWithFx(ms0);
@@ -28755,6 +28935,18 @@ public final class TGAutoSignCore {
                              + "只有裸 /jmb 播；/jmb xxx 直接执行。"));
         fxSub.setPadding(dp(4), 0, dp(4), dp(4));
         card2.addView(fxSub);
+
+        // ── 常驻控制台入口（2026-12-31）──
+        R.jmbDockSw = swRow(act, "常驻控制台入口", JMB_DOCK);
+        card2.addView(R.jmbDockSw);
+        TextView dockSub = new TextView(act);
+        dockSub.setTextSize(Theme.TS_CAPTION);
+        dockSub.setTextColor(Theme.txtMuted(act));
+        dockSub.setTypeface(Theme.text());
+        dockSub.setText(Lang.tr("聊天页常驻一个「TGAS 控制台」小卡片，点它就能进面板，\n"
+                             + "长按可临时收起。不再往聊天里留 /jmb 气泡。"));
+        dockSub.setPadding(dp(4), 0, dp(4), dp(4));
+        card2.addView(dockSub);
 
         // ── 必学规则（2026-10-04 新增）──
         // 命中即学、跳过确认 —— 给「天天用」的 bot 用，避免每次都要确认。
