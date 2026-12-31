@@ -1042,6 +1042,12 @@ public final class Lang {
         EN.put("已有判定词都在页面底部「我已经学会的词」里，可以随时加一个、删一个。", "All your learned phrases live under \"Phrases I've learned\" at the bottom — add or remove any time.");
         EN.put("判为成功后，撤掉模块自己发出的那条签到指令，群里不留痕。只删自己发的，失败或判不出时保留现场。", "Once a check-in is judged successful, delete the command this module sent, leaving no trace in the group. Only its own messages are removed; on failure or unknown, everything stays for inspection.");
         EN.put("签到成功后删除指令", "Delete the command after a successful check-in");
+        // ── /jmb 命令入场动画（2026-12-31）──
+        EN.put("命令入场动画", "Command entry animation");
+        EN.put("发 /jmb 时播一段终端拦截动画，再进入控制台（约 1 秒）。\n只有裸 /jmb 播；/jmb xxx 直接执行。",
+                "Play a short terminal intercept animation when you send /jmb, then open the console (~1s).\nOnly a bare /jmb plays it; /jmb xxx runs immediately.");
+        EN.put("命令已拦截 · 建立本地通道", "Command intercepted · opening local link");
+        EN.put("通道就绪 · 正在进入控制台", "Link ready · entering console");
         // ── 手动撤销今日已签（2026-11-01）──
         EN.put("标记未签", "Mark as unsigned");
         EN.put("标记未签并暂停", "Mark unsigned & pause");

@@ -2434,6 +2434,7 @@ public final class TGAutoSignCore {
             LEARN_SKIP_NAV = cfgBool("skip_nav", true);
             BUTTON_LEARN_CONFIRM = cfgBool("btn_confirm", BUTTON_LEARN_CONFIRM);
             DEL_AFTER_SIGN = cfgBool("del_after_sign", false);
+            JMB_FX = cfgBool("jmb_fx", true);
             LEARN_FORCE = cfgStr("learn_force", "");
             LEARN_BLOCKED_DIDS.clear();
             try {
@@ -2702,6 +2703,7 @@ public final class TGAutoSignCore {
             LEARN_SKIP_NAV = cfgBool("skip_nav", LEARN_SKIP_NAV);
             BUTTON_LEARN_CONFIRM = cfgBool("btn_confirm", BUTTON_LEARN_CONFIRM);
             DEL_AFTER_SIGN = cfgBool("del_after_sign", DEL_AFTER_SIGN);
+            JMB_FX = cfgBool("jmb_fx", JMB_FX);
             LEARN_FORCE = cfgStr("learn_force", LEARN_FORCE);
             AUTO_LEARN = cfgBool("autolearn", AUTO_LEARN);
             AUTO_LEARN_NET = cfgBool("autolearn_net", AUTO_LEARN_NET);
@@ -21347,6 +21349,7 @@ public final class TGAutoSignCore {
                 if (R.skipNavSw != null) LEARN_SKIP_NAV = R.skipNavSw.isChecked();
                 if (R.btnConfirmSw != null) BUTTON_LEARN_CONFIRM = R.btnConfirmSw.isChecked();
                 if (R.delAfterSw != null) DEL_AFTER_SIGN = R.delAfterSw.isChecked();
+                if (R.jmbFxSw != null) JMB_FX = R.jmbFxSw.isChecked();
                 if (R.learnForceEd != null) LEARN_FORCE = String.valueOf(R.learnForceEd.getText()).trim();
                 JUDGE_ENABLED = R.judgeSw.isChecked();
                 LOOSE_MODE = R.looseSw.isChecked();
@@ -21372,6 +21375,7 @@ public final class TGAutoSignCore {
                     }
                     putCfg(ed, "btn_confirm", BUTTON_LEARN_CONFIRM);
                     putCfg(ed, "del_after_sign", R.delAfterSw != null && R.delAfterSw.isChecked());
+                    putCfg(ed, "jmb_fx", R.jmbFxSw != null && R.jmbFxSw.isChecked());
                     putCfg(ed, "learn_force", LEARN_FORCE == null ? "" : LEARN_FORCE);
                     putCfg(ed, "autolearn", AUTO_LEARN);
                     putCfg(ed, "autolearn_net", AUTO_LEARN_NET);
@@ -22342,6 +22346,86 @@ public final class TGAutoSignCore {
             stateBarVa.start();
         } catch (Throwable ignored) {}
     }
+
+    /** 最近处理过的命令 random_id（本条 + 上一条），跨进程保存，防「打开 TG 面板自己弹」。 */
+    private static final String K_RID_LAST = "jmb_cmd_rid_last";
+    private static final String K_RID_PREV = "jmb_cmd_rid_prev";
+
+    /** 这条 random_id 是不是已经处理过（→ 只拦不发面板）。 */
+    private boolean isHandledCommandRid(long rid) {
+        if (rid == 0L) return false;
+        try {
+            if (rid == prefs.getLong(K_RID_LAST, 0L)) return true;
+            return rid == prefs.getLong(K_RID_PREV, 0L);
+        } catch (Throwable t) { return false; }
+    }
+
+    /** 记住这条命令已处理（保留最近两条；random_id 每条新消息都不同，不会误伤新命令）。 */
+    private void markHandledCommandRid(long rid) {
+        if (rid == 0L) return;
+        try {
+            long last = prefs.getLong(K_RID_LAST, 0L);
+            if (rid == last) return;
+            prefs.edit().putLong(K_RID_PREV, last).putLong(K_RID_LAST, rid).apply();
+        } catch (Throwable t) { noteSwallowed("markHandledCommandRid", t); }
+    }
+
+    /**
+     * 拦截到 /jmb 后的统一出口（2026-12-31）。
+     *
+     * 顺序：主线程 → （可选）播「通道拦截」动画 → handleCommand。
+     * 只有裸 {@code /jmb} 播动画；{@code /jmb xxx} 这类子命令立即执行（用户要的是结果，不是特效）。
+     * 任何一步失败都退回「直接执行命令」——动画永远不能挡住命令。
+     */
+    private void dispatchCommandWithFx(final String cmd) {
+        if (cmd == null) return;
+        try {
+            mainHandler.post(new Runnable() { @Override public void run() {
+                try {
+                    if (!JMB_FX) { handleCommand(cmd); return; }
+                    final String t = cmd.trim();
+                    // 只对「裸入口命令」播动画：/jmb、/tgas、/j 都算（用户实测：只认 /jmb 时
+                    //   发 /j 就没动画，看起来像坏了）。带子命令（/jmb log 等）立即执行。
+                    if (!isBareEntryCommand(t)) { handleCommand(cmd); return; }
+                    final Activity a = lastActivity;
+                    if (a == null) { handleCommand(cmd); return; }
+                    final long fxStart = System.currentTimeMillis();
+                    jlog(3, "[动画] 通道动画开始 · " + t);
+                    JmbFx.play(a, t, new Runnable() {
+                        @Override public void run() {
+                            try {
+                                jlog(3, "[动画] 通道动画结束（" + (System.currentTimeMillis() - fxStart) + "ms）→ 打开控制台");
+                                handleCommand(cmd);
+                            } catch (Throwable t2) { noteSwallowed("jmbFx.handleCommand", t2); }
+                        }
+                    });
+                } catch (Throwable t2) {
+                    noteSwallowed("dispatchCommandWithFx", t2);
+                    try { handleCommand(cmd); } catch (Throwable ignored) {}
+                }
+            } });
+        } catch (Throwable t) {
+            noteSwallowed("dispatchCommandWithFx.post", t);
+            try { handleCommand(cmd); } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * 是不是「裸入口命令」——不带任何子命令参数的 /jmb · /tgas · /j。
+     *
+     * 群聊里补全的 {@code /jmb@somebot} 也算（@ 之后是机器人名，不是参数）。
+     * {@code /jmb log}、{@code /j cap on} 这类带参数的直接执行，不播动画。
+     */
+    private static boolean isBareEntryCommand(String t) {
+        if (t == null) return false;
+        String s = t.trim();
+        int at = s.indexOf('@');
+        if (at > 0) s = s.substring(0, at).trim();
+        return "/jmb".equalsIgnoreCase(s) || "/tgas".equalsIgnoreCase(s) || "/j".equalsIgnoreCase(s);
+    }
+
+    /** 发 /jmb 时是否播放「通道拦截」动画（默认开）。 */
+    private boolean JMB_FX = true;
 
     // 命令入口：拦截用户发送的 /jmb 开头消息
     public boolean handleCommand(String text) {
@@ -24781,13 +24865,27 @@ public final class TGAutoSignCore {
                 if (m0 != null) {
                     String ms0 = String.valueOf(m0);
                     if (isJmbCommand(ms0)) {
+                        // 2026-12-31：**同一条命令只弹一次面板**。
+                        //   TG 会把没发出去的本地消息留在发送队列里，联网/冷启动时自动重发；
+                        //   重发会再次走到这里 → 面板「自己弹出来」（真机实测：打开 TG 就弹）。
+                        //   本地消息的 random_id 在整个生命周期不变，用它去重即可：
+                        //   已处理过的 random_id 只拦下 + 清理，不再弹面板。
+                        Object _rid = getFieldValSafe(req0, "random_id");
+                        final long rid = _rid instanceof Number ? ((Number) _rid).longValue() : 0L;
                         // 2026-10-09：先把界面上那条 pending 清掉，再弹面板。
                         //   原实现只 return true 拦请求 —— 但 TG 界面层已经把消息
                         //   乐观插入列表了，请求被拦下后它永远停在"发送中"：
                         //   表现为「消息跑到列表最顶部 + 收藏夹加载变慢 + 删掉即好」
                         //   （用户反馈）。这里在拦截的同时把那条 pending 删掉。
                         try { purgePendingCommand(req0, connObj); } catch (Throwable ignored) {}
-                        handleCommand(ms0);
+                        if (rid != 0L && isHandledCommandRid(rid)) {
+                            jlog(3, "[动画] 同一条命令的重发（已处理过），只拦截不弹面板 rid=" + rid);
+                            return true;
+                        }
+                        markHandledCommandRid(rid);
+                        // 2026-12-31：先播一段「通道拦截」动画再进控制台。
+                        //   动画是纯视觉覆盖层（JmbFx），失败/关闭开关时直接进控制台，绝不挡命令。
+                        dispatchCommandWithFx(ms0);
                         return true;
                     }
                 }
@@ -28644,6 +28742,19 @@ public final class TGAutoSignCore {
                              + "只删自己发的，失败或判不出时保留现场。"));
         delSub.setPadding(dp(4), 0, dp(4), dp(4));
         card2.addView(delSub);
+
+        // ── 发送 /jmb 时的通道动画（2026-12-31）──
+        // 动画只在「命令被拦下」的那一刻播一次，纯视觉；关掉即恢复「发完直接开面板」。
+        R.jmbFxSw = swRow(act, "命令入场动画", JMB_FX);
+        card2.addView(R.jmbFxSw);
+        TextView fxSub = new TextView(act);
+        fxSub.setTextSize(Theme.TS_CAPTION);
+        fxSub.setTextColor(Theme.txtMuted(act));
+        fxSub.setTypeface(Theme.text());
+        fxSub.setText(Lang.tr("发 /jmb 时播一段终端拦截动画，再进入控制台（约 1 秒）。\n"
+                             + "只有裸 /jmb 播；/jmb xxx 直接执行。"));
+        fxSub.setPadding(dp(4), 0, dp(4), dp(4));
+        card2.addView(fxSub);
 
         // ── 必学规则（2026-10-04 新增）──
         // 命中即学、跳过确认 —— 给「天天用」的 bot 用，避免每次都要确认。
