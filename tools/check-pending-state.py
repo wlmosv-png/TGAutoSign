@@ -74,7 +74,11 @@ def main():
     # P6 markSigned 原子化
     if 'clearPostSignKeys(' not in store:
         bad.append("P6 缺少 clearPostSignKeys（原子清理键集）")
-    seg = store[store.index('public boolean markSigned(String prefix, String id, String reason)'):]
+    seg = store[store.index('public synchronized boolean markSigned(String prefix, String id, String reason)'):]
+    if 'if (!attempt.claim()) return null;' not in core or 'if (!stateStore.matchesAttempt(attempt)) return null;' not in core:
+        bad.append('P6 请求回调缺少一次性认领或轮次隔离')
+    if '.remove(kLast(' in core:
+        bad.append('P6 不允许回调直接撤销成功，显式撤销走状态存储层')
     seg = seg[:seg.index('\n    /**')]
     if 'clearPostSignState(prefix, id)' in seg:
         bad.append("P6 markSigned 仍单独调用 clearPostSignState（两次事务 → 可能出现「已签+待确认」撕裂）")

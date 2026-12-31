@@ -183,6 +183,35 @@ public final class PendingStateTest {
         check("13b. 已签后 opt_/sent_at_ 已清",
                 !st.isOptimisticToday(P, idA) && store.l(Keys.sentAt(P, idA), 0L) == 0L);
 
+        String id27 = "round27";
+        st.markOptimistic(P,id27,base);
+        SignStateStore.Attempt token = new SignStateStore.Attempt(P,id27,today,st.roundOf(P,id27),base);
+        check("首个回调有效", st.matchesAttempt(token) && token.claim());
+        check("重复回调失效", !token.claim());
+        check("不同账号不能处理", !st.matchesAttempt(new SignStateStore.Attempt(pB,id27,today,1,base)));
+        check("跨天回调不可用", !st.matchesAttempt(new SignStateStore.Attempt(P,id27,"2000-01-01",1,base)));
+        st.markOptimistic(P,id27,base+1);
+        check("同轮第二次发送淘汰旧回调", !st.matchesAttempt(token));
+        st.resetRoundStateForRetry(P,id27);
+        st.markOptimistic(P,id27,base);
+        check("旧轮回调失效", !st.matchesAttempt(token));
+        SignStateStore.Attempt second = new SignStateStore.Attempt(P,id27,today,st.roundOf(P,id27),base);
+        check("新轮可处理", st.matchesAttempt(second));
+        st.markSigned(P,id27);
+        check("成功后迟到回调失效", !st.matchesAttempt(second));
+        java.util.concurrent.atomic.AtomicInteger winners = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.List<Thread> workers = new java.util.ArrayList<>();
+        for (int n=0;n<12;n++) {
+            Thread worker = new Thread(() -> { if (st.markSigned(P,"parallel27")) winners.incrementAndGet(); });
+            workers.add(worker); worker.start();
+        }
+        for (Thread worker:workers) try { worker.join(); } catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+        eq("并发成功只记一次",1,winners.get());
+        st.markSigned(P, "late27");
+        st.markFailed(P, "late27", 5, 60000);
+        check("迟到失败不能撤销已签", st.isSignedToday(P,"late27"));
+        check("迟到失败不挂退避", st.retryDeadline(P,"late27")==0L);
+
         // 场景 6/9：重试 → 轮次隔离，且**不破坏性删除**
         String id2 = "333_1";
         int r1 = st.ensureRound(P, id2);

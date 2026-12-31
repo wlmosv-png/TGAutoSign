@@ -109,6 +109,24 @@ public final class SignStateStore {
     }
 
     /** 今天是否"已发出、且还在等结论的时效内"。 */
+    // A round alone is insufficient: two automatic sends can share it.
+    public static final class Attempt {
+        final String prefix, id, day;
+        final int round;
+        final long sent;
+        private final java.util.concurrent.atomic.AtomicBoolean handled = new java.util.concurrent.atomic.AtomicBoolean();
+        Attempt(String p, String i, String d, int r, long at) {
+            prefix=p; id=i; day=d; round=r; sent=at;
+        }
+        public boolean claim() { return handled.compareAndSet(false,true); }
+    }
+
+    public boolean matchesAttempt(Attempt t) {
+        return t.sent > 0 && t.day.equals(today()) && t.round == roundOf(t.prefix,t.id)
+                && t.sent == store.l(Keys.sentAt(t.prefix,t.id),0L)
+                && !isSignedToday(t.prefix,t.id) && !pendingIsToday(t.prefix,t.id);
+    }
+
     public boolean isSentPendingFresh(String prefix, String id, long ttlMs) {
         if (!isOptimisticToday(prefix, id)) return false;
         long sent = store.l(Keys.sentAt(prefix, id), 0L);
@@ -202,7 +220,7 @@ public final class SignStateStore {
      * 只对需要处置的归类写 pendcfm_；成功/失败这类自解释的不写
      * （失败有 retry_ 与 fail_streak_ 表达，成功有 last_）。
      */
-    public void markResult(String prefix, String id, int result) {
+    public synchronized void markResult(String prefix, String id, int result) {
         try {
             // 2026-10-28 治本：**今天已经签上了**就不再接受异常归类。
             // 否则 sweep / 超时兜底等路径会在成功之后又把「判不出」写回去，
@@ -397,9 +415,10 @@ public final class SignStateStore {
      * 判定命中那行属于 INFO/DEBUG，会被落盘采样丢掉（lv>=LV_WARN 才必写），
      * 于是用户排障时完全看不到「凭什么判成功」。现在把命中词写进同一条 WARN。
      */
-    public boolean markSigned(String prefix, String id, String reason) {
+    public synchronized boolean markSigned(String prefix, String id, String reason) {
         try {
-            boolean first = !isSignedToday(prefix, id);
+            final String day = today();
+            boolean first = !day.equals(store.s(Keys.last(prefix,id), ""));
             /* 2026-11-08 P0：**原子状态更新**。
                原先「写 last_/signed_at_（tx1）」与「clearPostSignState（tx2）」是两次提交，
                中间被打断就留下「已签 + 仍有 pendcfm_」的撕裂态（用户看到"明明签了还要确认"）。
@@ -409,7 +428,7 @@ public final class SignStateStore {
             final boolean _first = first;
             store.tx(ed -> {
                 if (_first) {
-                    ed.putString(Keys.last(prefix, id), today())
+                    ed.putString(Keys.last(prefix, id), day)
                       .putLong(Keys.signedAt(prefix, id), nowMs);
                 }
                 clearPostSignKeys(ed, prefix, id);
@@ -425,11 +444,11 @@ public final class SignStateStore {
     }
 
     /**
-     * 撤销"今日已签"并计入一次重试（失败路径）。
+     * 失败只更新未完成目标，撤销已签必须由用户显式操作。
      * @param retryLimit 重试上限
      * @param backoffMs  退避时长
      */
-    public void markFailed(String prefix, String id, int retryLimit, long backoffMs) {
+    public synchronized void markFailed(String prefix, String id, int retryLimit, long backoffMs) {
         try {
             // 2026-11-28 修（跨天重试计数不归零 → 第二天永久"重试已用尽"）：
             //   原实现直接读累计 retry_ 再加一，只做 Math.min 封顶，从不判断 retryDay_。
@@ -438,11 +457,11 @@ public final class SignStateStore {
             //   第二天 cur 仍是 3，Math.min(4,3) 恒为 3 —— 计数再也涨不动也永不回落，
             //   配合 SignGate.retryExhausted 就是「第二天怎么都不再重试」。
             //   现在按天归零：日戳不是今天 → 视为新的一天，从 0 重新计。
+            if (isSignedToday(prefix,id)) return;
             int curRaw = store.i(Keys.retry(prefix, id), 0);
             final int cur = today().equals(store.s(Keys.retryDay(prefix, id), "")) ? curRaw : 0;
             store.tx(ed -> {
-                ed.remove(Keys.last(prefix, id))
-                  .remove(Keys.opt(prefix, id))
+                ed.remove(Keys.opt(prefix, id))
                   .remove(Keys.sentAt(prefix, id))  /* 2026-09-30: 失败也清 sent_at_，防 sweep 误判 */
                   .putInt(Keys.retry(prefix, id), Math.min(cur + 1, retryLimit))
                   .putLong(Keys.retryAt(prefix, id), System.currentTimeMillis() + backoffMs)
@@ -696,7 +715,7 @@ public final class SignStateStore {
      *     它们若留着，就会让新轮一开跑就被旧轮的超时逻辑命中。
      *   · last_（已签事实）与 ev_*（证据归档）**一律不动**。
      */
-    public void resetRoundStateForRetry(String prefix, String id) {
+    public synchronized void resetRoundStateForRetry(String prefix, String id) {
         try {
             final int nr = roundOf(prefix, id) + 1;
             store.tx(ed -> {

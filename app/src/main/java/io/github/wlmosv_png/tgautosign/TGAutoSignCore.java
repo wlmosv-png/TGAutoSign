@@ -124,6 +124,21 @@ public final class TGAutoSignCore {
     private long lastTryTime = 0L;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Set<String> pendingSigns = cs();
+    // Only the owner may release an in-flight reservation, including on a late callback.
+    private final java.util.concurrent.ConcurrentMap<String,Object> signOwners = new java.util.concurrent.ConcurrentHashMap<>();
+    private boolean releaseSign(String key, Object owner) {
+        synchronized (signOwners) {
+            if (!signOwners.remove(key,owner)) return false;
+            return pendingSigns.remove(key);
+        }
+    }
+    private boolean reserveSign(String key, Object owner) {
+        synchronized (signOwners) {
+            if (!pendingSigns.add(key)) return false;
+            signOwners.put(key,owner);
+            return true;
+        }
+    }
     /**
      * 模块自身即将发出的回调请求指纹（"did|base64(data)" -> 时间戳）。
      *
@@ -2784,7 +2799,7 @@ public final class TGAutoSignCore {
             if (stoppingWorker != null) stoppingWorker.interrupt();
             mainHandler.removeCallbacksAndMessages(null);
             synchronized (waitingPanel) { waitingPanel.clear(); waitingPanelDeadline.clear(); }
-            pendingSigns.clear();
+            synchronized (signOwners) { pendingSigns.clear(); signOwners.clear(); }
             try { if (netReceiver != null) appContext.unregisterReceiver(netReceiver); } catch (Throwable ignored) {}
             netReceiver = null;
             receiverRegistered = false;
@@ -4225,7 +4240,7 @@ public final class TGAutoSignCore {
         // 否则会把正在发送中的请求误判作废、甚至导致重复发送。
         if (sentAt <= 0L) return true;
         if (System.currentTimeMillis() - sentAt > PENDING_TTL_MS) {
-            pendingSigns.remove(key);
+            clearPendingRequest(prefix,id);
             jlog("目标 " + id + " 发送状态超过 " + (PENDING_TTL_MS / 60000L) + " 分钟未回调，已清理并允许重试");
             return false;
         }
@@ -7650,7 +7665,7 @@ public final class TGAutoSignCore {
         // 重构 1.6.1：实现搬到 SignStateStore（那里集中维护"写 last_ 必须连带清理"
         // 等不变式）。此处保留薄封装，既有 6 个调用点不变。
         try { stateStore.noteEvidence(prefix, id, SignLogic.GRADE_VERDICT); } catch (Throwable ignored) {}
-        stateStore.markSigned(prefix, id, reason);
+        if (!stateStore.markSigned(prefix, id, reason)) return;
         // 2026-10-28 B：趁"它刚回过消息/判成功"把名字固化下来 ——
         // 条目没备注名时曾经永远显示成一串数字（真机：两个 bot 显示 7622987039）。
         try { backfillEntryTitle(prefix, id); } catch (Throwable ignored) {}
@@ -8176,6 +8191,21 @@ public final class TGAutoSignCore {
      * → 全都认为"不够，延后"→ 到点又同时进来 → 再次全部延后（或全部放行）。
      * 见 SignLogic.claimEmitSlot 的注释。
      */
+    private void recordServerWait(Object error,String fPrefix,String fId) {
+        String upper = String.valueOf(getFieldValSafe(error,"text")).toUpperCase(Locale.US);
+        if (!"420".equals(String.valueOf(getFieldValSafe(error,"code"))) && !upper.startsWith("FLOOD_WAIT")
+                && !upper.startsWith("SLOWMODE_WAIT")) return;
+        long waitSec = 60L;
+        java.util.regex.Matcher wait = java.util.regex.Pattern.compile(
+                "(?:FLOOD(?:_PREMIUM)?|SLOWMODE)_WAIT_?([0-9]+)").matcher(upper);
+        if (wait.find()) {
+            try { waitSec = Math.max(1L, Long.parseLong(wait.group(1))); }
+            catch (NumberFormatException overflow) { waitSec = Long.MAX_VALUE; }
+        }
+        stateStore.deferServer(fPrefix, fId, System.currentTimeMillis(), waitSec);
+        logw("签到遇限流 " + fId + "，等待 " + waitSec + " 秒后重新检查资格");
+    }
+
     private int sendSign0(Map<String, Object> entry, AccountManager.Ctx ctx, boolean manual, boolean slotClaimed) {
         // 2026-11-08 F7：发送开始事件（与"在途写回"配对，用于量化重试盲区）
         try {
@@ -8206,9 +8236,7 @@ public final class TGAutoSignCore {
         final String _pfx = ctx.prefix;   // Ctx 已锁定账号前缀
         // 2026-12-29：槽位闸「延后重排」回来时（slotClaimed=true），先把排队登记
         //   的 pendingSigns 摘掉 —— 否则下面的 inFlight 闸会把它自己拦住。
-        if (slotClaimed) {
-            try { pendingSigns.remove(_pfx + id); } catch (Throwable ignored) {}
-        }
+        // The queue owner releases its own reservation before re-entering.
         SignLogic.SignGate _gate = new SignLogic.SignGate();
         _gate.manual = manual;
         _gate.serverWaiting = stateStore.serverWaiting(_pfx, id, System.currentTimeMillis());
@@ -8267,7 +8295,8 @@ public final class TGAutoSignCore {
                 // 2026-12-29：延后期间登记 pendingSigns —— 防止「用户在等这 1.5 秒里
                 //   又点了重试」时同一 id 被排两次（pendingSigns 是 inFlight 闸的判据）。
                 //   重排回来时上面会摘掉它，不拦住自己。
-                try { pendingSigns.add(_pfx + id); } catch (Throwable ignored) {}
+                final Object slotOwner = new Object();
+                if (!reserveSign(_pfx + id,slotOwner)) return SignLogic.SKIP_IN_FLIGHT;
                 logd("发送节奏闸：距上次发出太近，延后 " + _wait + "ms 再发 " + id
                      + "（防止同秒爆发导致服务端限流）");
                 final Map<String, Object> fEntry = entry;
@@ -8277,16 +8306,12 @@ public final class TGAutoSignCore {
                 mainHandler.postDelayed(new Runnable() { @Override public void run() {
                     try {
                         // 重排时 slotClaimed=true：槽位已认领，不再认领（否则无限后推）
-                        Map<String, Object> slotEntry = fEntry;
-                        if (!fManual) {
-                            slotEntry = findEntryById(entryId(fEntry), fCtx.account);
-                            if (!slotDay.equals(todayStr()) || slotEntry == null
-                                    || fixedMinuteNotReached(fCtx.prefix, fCtx.account, entryId(slotEntry), entryDid(slotEntry))
-                                    || dailyUsed(fCtx.account) >= DAILY_CAP) {
-                                pendingSigns.remove(fCtx.prefix + entryId(fEntry));
-                                return;
-                            }
-                        }
+                        if (!releaseSign(fCtx.prefix + id,slotOwner)) return;
+                        Map<String,Object> slotEntry = findEntryById(entryId(fEntry), fCtx.account);
+                        if (!slotDay.equals(todayStr()) || slotEntry == null || entryDid(slotEntry) != dialogId
+                                || !kind.equals(entryKind(slotEntry)) || !fText.equals(entryText(slotEntry))) return;
+                        if (!fManual && (fixedMinuteNotReached(fCtx.prefix, fCtx.account, entryId(slotEntry), entryDid(slotEntry))
+                                || dailyUsed(fCtx.account) >= DAILY_CAP)) return;
                         int _rc2 = sendSign0(slotEntry, fCtx, fManual, true);
                         // 2026-12-29：调用方此刻已 toast 过「已发起签到」，若这一轮被闸拦下
                         //   （1.5 秒内状态变了/用户又点了重试），必须补一句，否则就是
@@ -8434,6 +8459,7 @@ public final class TGAutoSignCore {
             }
             // cacheHit 分支：不 return，落到下面的按钮发送流程
         }
+        final Object requestOwner = new Object();
         try {
             Object req;
             if (KIND_CB.equals(kind)) {
@@ -8494,7 +8520,7 @@ public final class TGAutoSignCore {
                 setFieldVal(req, "message", fText);
                 setFieldVal(req, "random_id", random.nextLong());
             }
-            pendingSigns.add(prefix + id);
+            if (!reserveSign(prefix + id,requestOwner)) return SignLogic.SKIP_IN_FLIGHT;
             // 登记「这条请求是模块自己发的」：网络层 hook 命中后跳过学习，
             // 否则面板按钮 data 与目标旧 data 不同时会被学成新目标（实测目标自己冒出来）。
             if (KIND_CB.equals(kind)) {
@@ -8510,7 +8536,10 @@ public final class TGAutoSignCore {
             if (KIND_TEXT.equals(kind)) {
                 markSelfSentText(account, dialogId, fText);
             }
-            try { prefs.edit().putLong(prefix + "sent_at_" + id, System.currentTimeMillis()).commit(); } catch (Throwable _e11) { noteSwallowed("sendSign", _e11); }
+            final long dispatchedAt = System.currentTimeMillis();
+            final String dispatchedDay = todayStr();
+            if (!prefs.edit().putLong(Keys.sentAt(prefix,id), dispatchedAt).commit())
+                throw new IllegalStateException("send timestamp not committed");
             // 2026-11-08 P0：发送即确立本轮次（重试会 +1；旧轮结论由 result_round_ 隔离）
             int _rd0 = 0;
             try { _rd0 = stateStore.ensureRound(prefix, id); } catch (Throwable ignored) {}
@@ -8529,6 +8558,7 @@ public final class TGAutoSignCore {
                      + "本次为最后一次；若仍判不出将转「待确认」等你处置");
             }
             Object cm = staticInvoke(classEx("org.telegram.tgnet.ConnectionsManager"), "getInstance", new Class<?>[]{int.class}, new Object[]{account});
+            final SignStateStore.Attempt attempt = new SignStateStore.Attempt(prefix,id,dispatchedDay,_rd0,dispatchedAt);
             final String fId = id;
             final String fPrefix = prefix;
             final String fKind = kind;
@@ -8542,10 +8572,12 @@ public final class TGAutoSignCore {
                     if ("run".equals(method.getName()) && margs != null && margs.length >= 2) {
                         final Object response = margs[0];
                         final Object error = margs[1];
-                        mainHandler.post(() -> {
-                            pendingSigns.remove(fPrefix + fId);
-                        });
+                        if (!attempt.claim()) return null;
                         try {
+                            if (signOwners.get(fPrefix+fId) != requestOwner || !pendingSigns.contains(fPrefix+fId)) return null;
+                            // Server waits outlive a business verdict, even if the reply arrived first.
+                            if (error != null) recordServerWait(error,fPrefix,fId);
+                            if (!stateStore.matchesAttempt(attempt)) return null;
                             // ── #3 修正（2026-10-14）：记录「我们发出的那条消息 id」 ──
                             // 原实现把这段放在 `if (error != null)` 里，还带 `error == null` 条件
                             // → **永远为假**（死代码）→ msg_id_ 从来没写过 →
@@ -8606,7 +8638,12 @@ public final class TGAutoSignCore {
                                         if (_rt <= 2) {
                                             logw("按钮已过期(" + errText + ")：面板是新的，用最新按钮重发一次（" + fId + "）");
                                             mainHandler.postDelayed(new Runnable(){ @Override public void run(){
-                                                try { sendSign(fEntry, fAccount, true); } catch (Throwable _eRS) { noteSwallowed("sendSign(resend)", _eRS); }
+                                                try {
+                                                    Map<String,Object> live = findEntryById(fId,fAccount);
+                                                    if (live != null && entryDid(live)==fDialogId && stateStore.matchesAttempt(attempt)
+                                                            && !fixedMinuteNotReached(fPrefix,fAccount,fId,fDialogId)
+                                                            && dailyUsed(fAccount)<DAILY_CAP) sendSign(live, fAccount, false);
+                                                } catch (Throwable _eRS) { noteSwallowed("sendSign(resend)", _eRS); }
                                             } }, 1200L);
                                             return null;
                                         }
@@ -8650,7 +8687,7 @@ public final class TGAutoSignCore {
                                     // 永久失败 = 今日放弃，绝不能写成"已签"。
                                     // 保留 kRetry=RETRY_LIMIT 表示不再自动试，但 kLast 必须为空，
                                     // 否则界面把失败当成功，用户只能去翻日志。
-                                    prefs.edit().remove(kLast(fPrefix, fId))
+                                    prefs.edit()
                                          .putInt(kRetry(fPrefix, fId), RETRY_LIMIT)
                                          .putString(kRetryDay(fPrefix, fId), todayStr()).apply();
                                     loge("签到永久失败 " + dialogId + " : " + errText + "（今日放弃）");
@@ -8767,7 +8804,6 @@ public final class TGAutoSignCore {
                                         return null;
                                     } else {
                                         prefs.edit().putInt(kRetry(fPrefix, fId), tOut + 1)
-                                             .remove(kLast(fPrefix, fId))
                                              .putLong(kRetryAt(fPrefix, fId), System.currentTimeMillis() + 15L * 60 * 1000)
                                              .putString(kRetryDay(fPrefix, fId), todayStr()).apply();
                                         // 「不回结果的 bot」识别：有些 bot 本来就不回复（查询类、菜单类），
@@ -8803,15 +8839,7 @@ public final class TGAutoSignCore {
                                     }
                                 } else if (code.equals("420") || upper.startsWith("FLOOD_WAIT")
                                         || upper.startsWith("SLOWMODE_WAIT")) {
-                                    long waitSec = 60L;
-                                    java.util.regex.Matcher wait = java.util.regex.Pattern.compile(
-                                            "(?:FLOOD(?:_PREMIUM)?|SLOWMODE)_WAIT_?([0-9]+)").matcher(upper);
-                                    if (wait.find()) {
-                                        try { waitSec = Math.max(1L, Long.parseLong(wait.group(1))); }
-                                        catch (NumberFormatException overflow) { waitSec = Long.MAX_VALUE; }
-                                    }
-                                    stateStore.deferServer(fPrefix, fId, System.currentTimeMillis(), waitSec);
-                                    logw("签到遇限流 " + dialogId + " : " + errText + "，等待 " + waitSec + " 秒后重新检查资格");
+                                    // Recorded before verdict filtering.
                                 } else if (optimisticSigned(fPrefix, fId)) {
                                     // 已经成功发出并标了已签，随后的错误不足以否定它 ——
                                     // 保留已签，只记一条日志（用户可在会话里自查）。
@@ -8822,7 +8850,6 @@ public final class TGAutoSignCore {
                                 } else {
                                     int oldRetry = prefs.getInt(kRetry(fPrefix, fId), 0);
                                     prefs.edit().putInt(kRetry(fPrefix, fId), oldRetry + 1)
-                                         .remove(kLast(fPrefix, fId))
                                          .putLong(kRetryAt(fPrefix, fId), System.currentTimeMillis() + backoffDelay(oldRetry))
                                          .putString(kRetryDay(fPrefix, fId), todayStr())
                                          .commit();
@@ -8922,7 +8949,7 @@ public final class TGAutoSignCore {
                                         logs("【就地对答】" + fId + " 返回命中「" + _hit + "」→ 计入已签: " + clip(ans, 40));
                                         noteResult(fAccount, true);
                                     } else if (_v == SignLogic.V_FAILED) {
-                                        prefs.edit().remove(kLast(fPrefix, fId))
+                                        prefs.edit()
                                              .putInt(kRetry(fPrefix, fId), Math.min(
                                                      prefs.getInt(kRetry(fPrefix, fId), 0) + 1, RETRY_LIMIT))
                                              .putString(kRetryDay(fPrefix, fId), todayStr()).apply();
@@ -8963,6 +8990,7 @@ public final class TGAutoSignCore {
                                 setCtxTrace("");
                             }
                         } catch (Throwable _e19) { noteSwallowed("sendSign", _e19); }
+                        finally { releaseSign(fPrefix + fId, requestOwner); }
                     }
                     return null;
                 }
@@ -8971,7 +8999,7 @@ public final class TGAutoSignCore {
             logd("已发出请求 " + dialogId + " " + (KIND_CB.equals(kind) ? "[回调] " : "text=") + fText + " (id=" + id + ")");
             return SignLogic.SKIP_NONE;   // 真的发出去了 —— 调用方据此提示用户
         } catch (Throwable t) {
-            pendingSigns.remove(prefix + id);
+            releaseSign(prefix + id,requestOwner);
             logException("发送签到(did=" + dialogId + ")", t);
             return SignLogic.SKIP_SEND_FAIL_EXC;
         }
@@ -9190,7 +9218,13 @@ public final class TGAutoSignCore {
                             if (dailyUsed(batchCtx.account) >= DAILY_CAP) return;
                             sendSign(current, batchCtx, false); // recheck pending/signed/disabled at actual send
                         } else {
-                            sendSign(fm, batchCtx, manualSend);
+                            if (!batchDay.equals(todayStr())) return;
+                            Map<String,Object> live = findEntryById(entryId(fm),batchCtx.account);
+                            if (live == null || entryDid(live)!=did || !entryKind(fm).equals(entryKind(live))
+                                    || !entryText(fm).equals(entryText(live))) return;
+                            if (!manualSend && (fixedMinuteNotReached(batchCtx.prefix,batchCtx.account,entryId(live),did)
+                                    || dailyUsed(batchCtx.account)>=DAILY_CAP)) return;
+                            sendSign(live, batchCtx, manualSend);
                         }
                     } catch (Throwable t) {
                         jlog("trySignAll 发送异常 " + entryDid(fm) + " : " + t);
@@ -19039,8 +19073,7 @@ public final class TGAutoSignCore {
     /** 清掉该目标的"在途请求"记录（手动签到前清障，2026-09-29） */
     private void clearPendingRequest(String prefix, String id) {
         try {
-            // pendingSigns 是 volatile Map，GUI 线程写入
-            if (pendingSigns != null) pendingSigns.remove(id);
+            synchronized (signOwners) { signOwners.remove(prefix + id); pendingSigns.remove(prefix + id); }
         } catch (Throwable t) { noteSwallowed("clearPendingRequest", t); }
     }
     private void clearPendingConfirm(String prefix, String id) {
@@ -27286,8 +27319,7 @@ public final class TGAutoSignCore {
             int cur = prefs.getInt(kRetry(prefix, id), 0);
             if (cur > 0 && !todayStr().equals(prefs.getString(kRetryDay(prefix, id), ""))) cur = 0;
             boolean blocked = bumpFailsToday(prefix, id, false);
-            prefs.edit().remove(kLast(prefix, id))
-                 .remove(Keys.signedAt(prefix, id))
+            prefs.edit()
                  .putInt(kRetry(prefix, id), blocked ? RETRY_LIMIT : Math.min(cur + 1, RETRY_LIMIT))
                  .putLong(kRetryAt(prefix, id), System.currentTimeMillis() + backoffDelay(Math.max(cur, 1)))
                  .putString(kRetryDay(prefix, id), todayStr()).commit();
@@ -28203,8 +28235,9 @@ public final class TGAutoSignCore {
                                 String lid = entryId(m);
                                 long lSent = prefs.getLong(prefix + "sent_at_" + lid, 0L);
                                 if (lSent <= 0L || System.currentTimeMillis() - lSent > PENDING_TTL_MS) continue;
+                                if (stateStore.isSignedToday(prefix,lid)) continue;
                                 int lcur = prefs.getInt(kRetry(prefix, lid), 0);
-                                prefs.edit().remove(kLast(prefix, lid))
+                                prefs.edit()
                                      .putInt(kRetry(prefix, lid), lcur + 1)
                                      .putLong(kRetryAt(prefix, lid), System.currentTimeMillis() + backoffDelay(Math.max(lcur, 1)))
                                      .putString(kRetryDay(prefix, lid), todayStr()).commit();
@@ -28476,11 +28509,6 @@ public final class TGAutoSignCore {
                             boolean blocked = bumpFailsToday(prefix, id, permanent);
                             clearSendAttempts(prefix, id);   // 已有结论（失败），交给重试机制
                             prefs.edit()
-                                .remove(kLast(prefix, id))
-                                // 2026-11-01：撤销必须连 signed_at_ 一起清。
-                                // 只清 last_ 会留下「有签到时刻却没签」的撕裂态，
-                                // 界面上就是"明明成功了却要你手动确认"（用户实测踩到）。
-                                .remove(Keys.signedAt(prefix, id))
                                 .putInt(kRetry(prefix, id), blocked ? RETRY_LIMIT : cur + 1)
                                 .putLong(kRetryAt(prefix, id), System.currentTimeMillis() + backoffDelay(Math.max(cur, 1)))
                                 .putString(kRetryDay(prefix, id), todayStr())
@@ -28546,8 +28574,7 @@ public final class TGAutoSignCore {
                                 int cur = prefs.getInt(kRetry(prefix, id), 0);
                                 boolean blocked = bumpFailsToday(prefix, id, false);
                                 clearSendAttempts(prefix, id);
-                                prefs.edit().remove(kLast(prefix, id))
-                                     .remove(Keys.signedAt(prefix, id))
+                                prefs.edit()
                                      .putInt(kRetry(prefix, id), blocked ? RETRY_LIMIT : cur + 1)
                                      .putLong(kRetryAt(prefix, id),
                                               System.currentTimeMillis() + backoffDelay(Math.max(cur, 1)))
