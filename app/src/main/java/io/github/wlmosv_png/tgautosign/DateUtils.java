@@ -83,6 +83,15 @@ public final class DateUtils {
     public static final DateTimeFormatter YMD_HMS =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
+    /** 日志行用的短时间 MM-dd HH:mm:ss。 */
+    public static final DateTimeFormatter MD_HMS =
+            DateTimeFormatter.ofPattern("MM-dd HH:mm:ss");
+
+    /** 毫秒 → MM-dd HH:mm:ss（日志列表每行都要用，别在行内 new SimpleDateFormat）。 */
+    public static String mdHms(long ms) {
+        return Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(MD_HMS);
+    }
+
     /** 毫秒 → yyyy-MM-dd HH:mm:ss（本地时区）。 */
     public static String hms(long ms) {
         return Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(YMD_HMS);

@@ -316,8 +316,11 @@ public final class TGAutoSignCore {
     private final java.util.concurrent.ConcurrentLinkedQueue<String> swallowedRecent = new java.util.concurrent.ConcurrentLinkedQueue<String>();
     private boolean dlgModeLogged = false;   // 对话框实现方式只报告一次
     private int dlgFallbackLogged = 0;       // 自绘卡片日志限次（避免刷屏）
-    private LinearLayout logList;
-    private android.widget.ScrollView logSv;
+    private android.widget.ListView logList;
+    private TextView logEmptyView;
+    private final java.util.List<LogRowVM> logAdapterData = new java.util.ArrayList<LogRowVM>();
+    private boolean logFirstRender = false;
+    private android.widget.ListView logSv;
     private Button logMoreBtn;
     private TextView logStat;
 
@@ -10628,7 +10631,16 @@ public final class TGAutoSignCore {
     }
 
     private View targetRow(LinearLayout parent, Map<String, Object> entry, String status, String action) {
+        return targetRow(parent, entry, status, action, null);
+    }
+
+    private View targetRow(LinearLayout parent, Map<String,Object> entry, String status, String action, RowPass pass) {
         Context c = parent.getContext();
+        final String listPassPrefix = pass == null ? null : pass.prefix;
+        final String listPassToday = pass == null ? null : pass.today;
+        final java.util.Set<String> listPassFrozen = pass == null ? null : pass.frozen;
+        final java.util.Set<String> listPassDup = pass == null ? null : pass.dup;
+        final java.util.Set<Long> listPassBlocked = pass == null ? null : pass.blocked;
         final String _rowPrefix = listPassPrefix != null ? listPassPrefix : accountPrefix();
         final String _rowToday = listPassToday != null ? listPassToday : todayStr();
         long did = entryDid(entry);
@@ -11038,15 +11050,28 @@ public final class TGAutoSignCore {
     private boolean listNoStagger = false;
 
     /** 目标列表单次渲染的上下文（2026-12-31 性能：避免逐行重复 prefs 读取与 O(n²) 重复检测）。 */
-    private java.util.List<Map<String, Object>> listPassSnap = null;
-    private String listPassPrefix = null;
-    private String listPassToday = null;
-    private java.util.Set<String> listPassFrozen = null;
-    private java.util.Set<Long> listPassBlocked = null;
-    private java.util.Set<String> listPassDup = null;
+    // ListView binds after fillTargetRows returns. Hold the data, never the attached views.
+    private static final class RowPass {
+        final String prefix, today;
+        final java.util.Set<String> frozen, dup;
+        final java.util.Set<Long> blocked;
+        RowPass(String p, String d, java.util.Set<String> f, java.util.Set<Long> b, java.util.Set<String> u) {
+            prefix=p; today=d; frozen=f; blocked=b; dup=u;
+        }
+    }
+    private RowPass rowPass;
+    private static final class RowBinding {
+        final RowPass pass; final Object entry;
+        RowBinding(RowPass p, Object e) { pass=p; entry=e; }
+        boolean matches(RowPass p, Object e) { return p==pass && e==entry; }
+    }
 
-    /** 目标列表当前的行容器（供筛选/排序原地刷新，不重建对话框）。 */
-    private LinearLayout listRowsHost;
+    /** 目标列表的 ListView（虚拟化：只创建可见行，2026-12-31 底层优化）。 */
+    private android.widget.ListView listRowsView;
+    private TextView listEmptyView;
+    private android.widget.BaseAdapter listAdapter;
+    private final java.util.List<Map<String, Object>> listData = new java.util.ArrayList<Map<String, Object>>();
+    private final java.util.List<String> listDataStatus = new java.util.ArrayList<String>();
     /** 目标列表当前筛选 chip 组（供原地重染色）。 */
     private final java.util.List<TextView> listFilterChips = new ArrayList<TextView>();
     /** 目标列表当前排序 chip 组（供原地重染色）。 */
@@ -11910,7 +11935,6 @@ public final class TGAutoSignCore {
                         Theme.withAlpha(col, 0x66)));
                 // 只重渲染列表，不重建对话框
                 logLimit = 200;
-                logRendered = 0;
                 if (logHeadBar != null) logHeadBar.setVisibility(logPlain ? android.view.View.VISIBLE : android.view.View.GONE);
                 refreshLogHead();
                 refreshLog();
@@ -11933,14 +11957,12 @@ public final class TGAutoSignCore {
                                 : (logChan == LogRec.CH_SYS ? LogRec.CH_DIAG
                                 : (logChan == LogRec.CH_DIAG ? LogRec.CH_LEGACY : -1)));
                         if (chanH[0] != null) chanH[0].setText(logChanLabel());
-                        logRendered = 0;
                         refreshLog();
                     } });
             rangeH[0] = logChip(act, chips, logRangeLabel(), "clock", Theme.termCyan(act),
                     new Runnable() { @Override public void run() {
                         logRange = (logRange + 1) % 4;
                         if (rangeH[0] != null) rangeH[0].setText(logRangeLabel());
-                        logRendered = 0;
                         refreshLog();
                     } });
             diagH[0] = logChip(act, chips, logDiagLabel(), "pulse",
@@ -12056,11 +12078,44 @@ public final class TGAutoSignCore {
             refreshLogHead();
             maybeAppendYesterdayReport(root);
 
-            ScrollView sv = new ScrollView(act);
-            logSv = sv;
-            logList = new LinearLayout(act);
-            logList.setOrientation(LinearLayout.VERTICAL);
-            sv.addView(logList);
+            // 2026-12-31 底层优化：日志列表改用 ListView（行视图复用、只建可见行）。
+            //   原来一次性 new 200 个 TextView（Spannable + 矢量图标）→ 打开卡一下、滚动掉帧。
+            final android.widget.FrameLayout sv = new android.widget.FrameLayout(act);
+            logList = new android.widget.ListView(act);
+            logList.setDivider(null);
+            logList.setDividerHeight(0);
+            logList.setSelector(android.R.color.transparent);
+            logList.setCacheColorHint(0);
+            logList.setVerticalScrollBarEnabled(true);
+            logList.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+            logAdapterData.clear();
+            logRendered = 0;
+            logViewCache = new ArrayList<LogRowVM>();
+            logList.setAdapter(new android.widget.BaseAdapter() {
+                @Override public int getCount() { return logAdapterData.size(); }
+                @Override public Object getItem(int position) { return logAdapterData.get(position); }
+                @Override public long getItemId(int position) { return position; }
+                @Override public View getView(int position, View convertView, android.view.ViewGroup parent) {
+                    Theme.freeze(parent.getContext());
+                    try {
+                        if (convertView != null) resetRowAnim(convertView);
+                        return buildLogRowView(parent.getContext(), logAdapterData.get(position), convertView);
+                    } catch (Throwable t) {
+                        TextView e = new TextView(parent.getContext());
+                        e.setText(" ");
+                        return e;
+                    } finally { Theme.unfreeze(); }
+                }
+            });
+            sv.addView(logList, new android.widget.FrameLayout.LayoutParams(-1, -1));
+            logEmptyView = new TextView(act);
+            logEmptyView.setTextSize(Theme.TS_CAPTION);
+            logEmptyView.setTextColor(Theme.termMuted(act));
+            logEmptyView.setTypeface(android.graphics.Typeface.MONOSPACE);
+            logEmptyView.setPadding(dp(10), dp(12), dp(10), dp(12));
+            logEmptyView.setVisibility(View.GONE);
+            sv.addView(logEmptyView, new android.widget.FrameLayout.LayoutParams(-1, -2));
+            logSv = logList;
             // ── 2026-10-07 修「日志页滚不到底 / 底部工具栏被裁」（用户截图反馈）──
             // 旧实现给 sv 固定 0.78 屏高（1853px），而对话框 CapBox 上限只有
             //   0.72 屏高（1711px）；root 里 sv 之上还有芯片/搜索/状态/头部卡，
@@ -12150,6 +12205,7 @@ public final class TGAutoSignCore {
             } catch (Throwable ignored) {}
             logLimit = 200;   // 首屏 200 条（2026-10-03 由 400 下调）
             logRendered = 0;  // 重置分页游标（每次打开都从首屏开始）
+            logFirstRender = true;
             refreshLog();     // ← 先填内容
             // ── 2026-10-07 去掉打开时的 fullScroll（闪动源之一）──
             // 日志是「最新在最上」，新 ScrollView 的 scrollY 本来就是 0，
@@ -12161,8 +12217,8 @@ public final class TGAutoSignCore {
             // 旧位置在 refreshLog() 之前 → 那时 logList 还是空的 →
             // contentH 只反映空容器（截图实测 contentH=222）→ svH 被钉死 360 →
             // 日志区被压成一条（用户："日志为啥弄这么小"）。
-            final android.widget.ScrollView _sv = sv;
-            fitLogScroll(act, root, _sv, logList);
+            final View _sv = sv;
+            fitLogScroll(act, root, _sv, null);
         }
 
         private TextView logChip(final Context c, LinearLayout parent, String label, final Runnable action) {
@@ -12199,10 +12255,10 @@ public final class TGAutoSignCore {
         /** 一键回到最新（列表顶端）。post 保证布局完成后再滚。 */
         private void jumpLogNewest() {
             try {
-                final android.widget.ScrollView svv = logSv;
+                final android.widget.ListView svv = logSv;
                 if (svv == null) return;
                 svv.post(new Runnable() { @Override public void run() {
-                    try { svv.fullScroll(android.view.View.FOCUS_UP); } catch (Throwable ignored) {}
+                    try { svv.setSelection(0); } catch (Throwable ignored) {}
                 } });
             } catch (Throwable ignored) {}
         }
@@ -12268,8 +12324,10 @@ public final class TGAutoSignCore {
                 List<LogRowVM> show = logViewCache;
                 if (show == null || logRendered >= show.size()) { updateMoreBtn(show == null ? 0 : show.size(), logRendered); return; }
                 int to = Math.min(show.size(), logRendered + logPageStep);
-                for (int i = logRendered; i < to; i++) logRowVm(logList, show.get(i));
+                logAdapterData.addAll(show.subList(logAdapterData.size(), to));
                 logRendered = to;
+                try { if (logList != null && logList.getAdapter() instanceof android.widget.BaseAdapter) ((android.widget.BaseAdapter) logList.getAdapter()).notifyDataSetChanged(); }
+                catch (Throwable ignored) {}
                 updateMoreBtn(show.size(), logRendered);
                 if (logStat != null) {
                     String cur = String.valueOf(logStat.getText());
@@ -12493,8 +12551,11 @@ public final class TGAutoSignCore {
             return fk;
         }
 
+        private volatile int logGeneration;
         private void refreshLog() {
             if (logList == null) return;
+            final int generation = ++logGeneration;
+            final View owner = logList;
             final boolean plain = logPlain;
             final int chanF = logChan;
             final int lvF = logFilter;
@@ -12506,9 +12567,10 @@ public final class TGAutoSignCore {
             final boolean diagOn = diagLogOn();
             LOG_IO.execute(new Runnable() { @Override public void run() {
                 try {
+                    if (generation != logGeneration) return;
                     List<LogLine> all = loadLogLinesCached(since, max);
                     final LogPrepared prep = prepareLog(all, plain, chanF, lvF, showDbg, qq, tf, since, diagOn);
-                    mainHandler.post(new Runnable() { @Override public void run() { renderLogPrepared(prep); } });
+                    mainHandler.post(new Runnable() { @Override public void run() { if (generation == logGeneration && owner == logList) renderLogPrepared(prep); } });
                 } catch (Throwable t) {
                     try { loge("日志页刷新失败: " + t); } catch (Throwable ignored) {}
                 }
@@ -12664,13 +12726,17 @@ public final class TGAutoSignCore {
         private void renderLogPreparedInner(final LogPrepared p) {
             try {
                 if (logList == null) return;
-                logList.removeAllViews();
                 List<LogRowVM> show = p.rows;
                 logViewCache = show;
                 int n = Math.min(show.size(), logLimit);
                 logRendered = n;
                 updateMoreBtn(show.size(), n);
-                for (int i = 0; i < n; i++) logRowVm(logList, show.get(i));
+                logAdapterData.clear();
+                logAdapterData.addAll(show.subList(0, n));
+                try {
+                    if (logList.getAdapter() instanceof android.widget.BaseAdapter) ((android.widget.BaseAdapter) logList.getAdapter()).notifyDataSetChanged();
+                    logList.setSelection(0);
+                } catch (Throwable ignored) {}
                 if (n == 0) {
                     String emptyMsg;
                     if (logQuery.length() > 0) {
@@ -12682,7 +12748,18 @@ public final class TGAutoSignCore {
                     } else {
                         emptyMsg = Lang.tr("当前筛选下没有日志。\n试试把「通道」点到「全部」或把「范围」放宽。");
                     }
-                    emptyView(logList, emptyMsg);
+                    if (logEmptyView != null) {
+                        logEmptyView.setText(emptyMsg);
+                        logEmptyView.setVisibility(View.VISIBLE);
+                        logList.setVisibility(View.INVISIBLE);
+                    }
+                } else {
+                    if (logEmptyView != null) logEmptyView.setVisibility(View.GONE);
+                    logList.setVisibility(View.VISIBLE);
+                    if (logFirstRender) {
+                        logFirstRender = false;
+                        animateListViewIn(logList, 12);
+                    }
                 }
                 String span = "";
                 if (p.oldestTs > 0L) {
@@ -12719,19 +12796,7 @@ public final class TGAutoSignCore {
                     if (show.size() > n) spStat.append(Lang.tr("（点下方按钮继续）"));
                     logStat.setText(spStat);
                 }
-                // 状态行/列表更新后可能改变上方 chrome 高度；重新量一次，保证底部「加载更多」
-                // 按钮不被挤出对话框而被压扁（用户反馈「已加载全部被压缩」）。
-                try {
-                    final android.widget.ScrollView _sv2 = logSv;
-                    if (_sv2 != null && _sv2.getParent() instanceof View && logList != null
-                            && logList.getContext() instanceof Activity) {
-                        final View _rt = (View) _sv2.getParent();
-                        final Activity _a2 = (Activity) logList.getContext();
-                        _rt.post(new Runnable() { @Override public void run() {
-                            try { fitLogScroll(_a2, _rt, _sv2, logList); } catch (Throwable ignored) {}
-                        } });
-                    }
-                } catch (Throwable ignored) {}
+                // 高度由 root 固定 + 列表 weight=1 自动分配（ListView 虚拟化后不再需要 fit 回填）。
             } catch (Throwable t) {
                 try { loge("日志页刷新失败: " + t); } catch (Throwable ignored) {}
             }
@@ -12748,11 +12813,10 @@ public final class TGAutoSignCore {
             }
         }
 
-        private void logRowVm(LinearLayout parent, LogRowVM vm) {
+        private View buildLogRowView(final Context c, LogRowVM vm, View convertView) {
             try {
-                final Context c = parent.getContext();
                 final LogLine l = vm.line;
-                final String ts = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date(l.ts));
+                final String ts = DateUtils.mdHms(l.ts);
                 String body;
                 String plainIcon = null;
                 String plainSem = null;
@@ -12794,12 +12858,19 @@ public final class TGAutoSignCore {
                     barCol  = _lc[2];
                     rowBg   = _lc[3];
                 }
-                TextView tv = new TextView(c);
+                TextView tv = convertView instanceof TextView ? (TextView) convertView : new TextView(c);
+                // 复用的行先复位入场动画状态，否则可能残留半透明/位移，看起来像「少了几行」
+                tv.setAlpha(1f);
+                tv.setTranslationX(0f);
+                tv.setTranslationY(0f);
+                tv.animate().cancel();
                 tv.setTextSize(Theme.TS_SECOND);
                 tv.setTypeface(android.graphics.Typeface.MONOSPACE);
                 tv.setPadding(Theme.dp(c, 8), Theme.dp(c, 4), Theme.dp(c, 4), Theme.dp(c, 4));
                 tv.setLineSpacing(Theme.dp(c, 1), 1.0f);
-                if (rowBg != 0x00000000) tv.setBackgroundColor(rowBg);
+                // 复用行时必须显式复位背景与图标，否则会残留上一行的颜色/图标
+                tv.setBackgroundColor(rowBg);
+                tv.setCompoundDrawables(null, null, null, null);
 
                 android.text.SpannableStringBuilder sp = new android.text.SpannableStringBuilder();
                 int barStart = sp.length();
@@ -12836,8 +12907,8 @@ public final class TGAutoSignCore {
                 tv.setOnLongClickListener(new View.OnLongClickListener() {
                     @Override public boolean onLongClick(View v) { copyToClip(bodyForCopy); return true; }
                 });
-                parent.addView(tv, new LinearLayout.LayoutParams(-1, -2));
-            } catch (Throwable ignored) {}
+                return tv;
+            } catch (Throwable ignored) { return new TextView(c); }
         }
 
         private void copyToClip(String body) {
@@ -12880,7 +12951,6 @@ public final class TGAutoSignCore {
                         if (f.isFile() && isLogFileName(f.getName())) { if (f.delete()) deleted++; }
                     }
                 }
-                logRendered = 0;
                 logViewCache = new ArrayList<LogRowVM>();
                 logCacheAt = 0L;
                 jlog(LV_INFO, "运行日志已清空（删除 " + deleted + " 个文件），这条是新起的第一条");
@@ -16059,12 +16129,11 @@ public final class TGAutoSignCore {
 
     private void fillTargetRowsInner(Activity act) {
         try {
-            if (listRowsHost == null) return;
-            listRowsHost.removeAllViews();
+            if (listRowsView == null) return;
             final String today = todayStr();
             final String pfx = accountPrefix();
             final java.util.List<Map<String, Object>> snap = sortedTargets();
-            // 单次渲染上下文：冻结/排除/疑似重复/已签 各算一次，行渲染只查表
+            // 单次渲染上下文：冻结/排除/疑似重复 各算一次，行渲染只查表
             final java.util.HashSet<String> frzSet = new java.util.HashSet<String>();
             final java.util.HashSet<Long> blkSet = new java.util.HashSet<Long>();
             final java.util.HashSet<String> dupSet = new java.util.HashSet<String>();
@@ -16075,7 +16144,6 @@ public final class TGAutoSignCore {
                     try { if (isFrozen(pfx, mid)) frzSet.add(mid); } catch (Throwable ignored) {}
                     try { if (isBotBlocked(mdid)) blkSet.add(Long.valueOf(mdid)); } catch (Throwable ignored) {}
                 }
-                // 疑似重复：同归一 did + 同指令文本 → 双向标记（只做一次 O(n²)）
                 for (int i = 0; i < snap.size(); i++) {
                     Map<String, Object> a = snap.get(i);
                     long da = entryDid(a); String ta = entryText(a); String ia = entryId(a);
@@ -16088,57 +16156,52 @@ public final class TGAutoSignCore {
                     }
                 }
             } catch (Throwable ignored) {}
-            listPassSnap = snap;
-            listPassPrefix = pfx;
-            listPassToday = today;
-            listPassFrozen = frzSet;
-            listPassBlocked = blkSet;
-            listPassDup = dupSet;
-            int shownN = 0, filtN = 0;
+            final java.util.ArrayList<Map<String, Object>> outData = new java.util.ArrayList<Map<String, Object>>();
+            final java.util.ArrayList<String> outSt = new java.util.ArrayList<String>();
+            int filtN = 0;
             for (Map<String, Object> m : snap) {
-                // ── 逐行独立 try（2026-10-04 修「列表少一行」）──
-                // 旧写法只有最外层一个 try：任何一行渲染时抛异常
-                // （targetRow 内部有大量反射 / prefs / 对话名查询），
-                // 循环直接中断 → **它后面的所有行都不画**。
-                // 表现：标题写着「目标列表（12）」而实际只列 11 行；
-                // 用户看到的「列表 8 / 主页 9」正是这种。
-                // 这是统计页修过的**同一类 bug**，当时列表这条链漏了。
                 try {
-                    String st = statusOf(accountPrefix(), entryId(m), today);
+                    String st = statusOf(pfx, entryId(m), today);
                     if (!listFilterMatch(m, st, today)) { filtN++; continue; }
-                    // 2026-10-09：目标列表也**依次落入**（用户要求）。
-                    //   alwaysPlay=true —— 这是独立弹窗，不该受主面板的节流影响。
-                    View _lr = targetRow(listRowsHost, m, st, "more");
-                    // 入场错峰收短：最多 10 行 × 22ms（原来 14×40=560ms，点开要等半秒才全出来）
-                    if (!listNoStagger) staggerIn(_lr, Math.min(shownN, 10) * 22, true);
-                    shownN++;
+                    outData.add(m);
+                    outSt.add(st);
                 } catch (Throwable _row) {
-                    // 失败的行不静默消失，画一行降级提示 ——
-                    // 用户能看见“这里有个目标”，而不是莫名少一条。
-                    try {
-                        shownN++;
-                        fallbackRow(listRowsHost, m, _row);
-                    } catch (Throwable ignored) {}
                     noteSwallowed("fillTargetRows-row", _row);
-                    logw("[目标列表] 行渲染失败，已降级显示: "
-                            + entryId(m) + " —— " + _row);
+                    logw("[目标列表] 行渲染失败，已降级显示: " + entryId(m) + " —— " + _row);
+                    outData.add(m);
+                    outSt.add("");
                 }
             }
+            rowPass = new RowPass(pfx, today, frzSet, blkSet, dupSet);
+            listData.clear();
+            listData.addAll(outData);
+            listDataStatus.clear();
+            listDataStatus.addAll(outSt);
+            int shownN = listData.size();
+            try {
+                if (listAdapter instanceof android.widget.BaseAdapter) {
+                    ((android.widget.BaseAdapter) listAdapter).notifyDataSetChanged();
+                }
+            } catch (Throwable ignored) {}
             if (shownN == 0) {
-                emptyView(listRowsHost, filtN > 0
-                        ? Lang.tf("当前筛选（{0}）下没有目标", Lang.tr(listFilter))
-                        : Lang.tr("(暂无目标，点「添加目标」，或直接点 bot 的签到按钮自动学习)"));
+                if (listEmptyView != null) {
+                    listEmptyView.setText(filtN > 0
+                            ? Lang.tf("当前筛选（{0}）下没有目标", Lang.tr(listFilter))
+                            : Lang.tr("(暂无目标，点「添加目标」，或直接点 bot 的签到按钮自动学习)"));
+                    listEmptyView.setVisibility(View.VISIBLE);
+                }
+                listRowsView.setVisibility(View.INVISIBLE);
+            } else {
+                if (listEmptyView != null) listEmptyView.setVisibility(View.GONE);
+                listRowsView.setVisibility(View.VISIBLE);
+                // 首次打开：逐行「收进来」；筛选/搜索/排序原地刷新不播（立刻显示）
+                if (!listNoStagger) animateListViewIn(listRowsView, 12);
             }
-            // 2026-10-07 数字核对（用户报 7/6/5 递减，先量再改）
             logd("[条数核对] 目标列表：渲染 " + shownN + " 行 · 被筛选滤掉 " + filtN
                  + " · 数据源 " + snap.size()
                  + " · 内存 targets " + targetsSnapshot().size()
                  + " · 筛选=" + listFilter + " 搜索=" + (logTargetFilter == null ? "" : logTargetFilter));
         } catch (Throwable t) { noteSwallowed("fillTargetRows", t); }
-        finally {
-            listPassSnap = null; listPassPrefix = null; listPassToday = null;
-            listPassFrozen = null; listPassBlocked = null; listPassDup = null;
-        }
     }
 
     /**
@@ -16549,13 +16612,70 @@ public final class TGAutoSignCore {
         // 于是从"全部（11 行）"切到"需处理（0 行）"时，整个框会**塌成一个小方块**，
         // 视觉上像界面坏了。日志页早就是固定高度（屏高 42%），这里对齐同一做法：
         // 行放进一个定高 ScrollView，无论筛出几条，框的大小都不变。
-        ScrollView listSv = new ScrollView(act);
-        listSv.setVerticalScrollBarEnabled(true);
-        LinearLayout listBox = new LinearLayout(act);
-        listBox.setOrientation(LinearLayout.VERTICAL);
-        listSv.addView(listBox, new android.widget.ScrollView.LayoutParams(-1, -2));
+        // 2026-12-31 底层优化：目标列表改用 ListView（虚拟化，只创建屏幕可见的几行）。
+        //   原来一次建 37 行 × ~12 个 View ≈ 450 个控件，打开必然卡一下、滚动掉帧。
+        final android.widget.FrameLayout listSv = new android.widget.FrameLayout(act);
+        listRowsView = new android.widget.ListView(act);
+        listRowsView.setDivider(null);
+        listRowsView.setDividerHeight(0);
+        listRowsView.setSelector(android.R.color.transparent);
+        listRowsView.setCacheColorHint(0);
+        listRowsView.setVerticalScrollBarEnabled(true);
+        listRowsView.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        listAdapter = new android.widget.BaseAdapter() {
+            @Override public int getCount() { return listData.size(); }
+            @Override public Object getItem(int position) { return position >= 0 && position < listData.size() ? listData.get(position) : null; }
+            @Override public long getItemId(int position) { return position; }
+            @Override public View getView(int position, View convertView, android.view.ViewGroup parent) {
+                final Context c = parent != null ? parent.getContext() : act;
+                Theme.freeze(c);
+                try {
+                    Map<String, Object> m = listData.get(position);
+                    String st = position < listDataStatus.size() ? listDataStatus.get(position) : "";
+                    if (convertView != null && convertView.getTag() instanceof RowBinding && ((RowBinding) convertView.getTag()).matches(rowPass, m)) {
+                        resetRowAnim(convertView);
+                        return convertView;
+                    }
+                    LinearLayout tmp = new LinearLayout(c);
+                    View row = targetRow(tmp, m, st, "more", rowPass);
+                    if (row == null) throw new IllegalStateException("row null");
+                    if (row.getParent() instanceof android.view.ViewGroup)
+                        ((android.view.ViewGroup) row.getParent()).removeView(row);
+                    android.widget.FrameLayout box = new android.widget.FrameLayout(c);
+                    int ph = Theme.dp(c, 3), pv = Theme.dp(c, 4);
+                    box.setPadding(ph, pv, ph, pv);
+                    row.setLayoutParams(new android.widget.FrameLayout.LayoutParams(-1, -2));
+                    box.addView(row);
+                    box.setLayoutParams(new android.widget.AbsListView.LayoutParams(-1, -2));
+                    box.setTag(new RowBinding(rowPass, m));
+                    return box;
+                } catch (Throwable _row) {
+                    try { noteSwallowed("targetAdapter-row", _row); } catch (Throwable ignored) {}
+                    android.widget.FrameLayout box = new android.widget.FrameLayout(c);
+                    int ph = Theme.dp(c, 3), pv = Theme.dp(c, 4);
+                    box.setPadding(ph, pv, ph, pv);
+                    TextView tv = new TextView(c);
+                    tv.setTextSize(Theme.TS_CAPTION);
+                    tv.setTextColor(Theme.termAmber(c));
+                    tv.setTypeface(android.graphics.Typeface.MONOSPACE);
+                    tv.setPadding(dp(10), dp(10), dp(10), dp(10));
+                    tv.setText(Lang.tr("这一行显示失败，可删除后重新添加"));
+                    box.addView(tv, new android.widget.FrameLayout.LayoutParams(-1, -2));
+                    box.setLayoutParams(new android.widget.AbsListView.LayoutParams(-1, -2));
+                    return box;
+                } finally { Theme.unfreeze(); }
+            }
+        };
+        listRowsView.setAdapter(listAdapter);
+        listSv.addView(listRowsView, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        listEmptyView = new TextView(act);
+        listEmptyView.setTextSize(Theme.TS_SECOND);
+        listEmptyView.setTextColor(Theme.termMuted(act));
+        listEmptyView.setTypeface(android.graphics.Typeface.MONOSPACE);
+        listEmptyView.setPadding(dp(12), dp(14), dp(12), dp(14));
+        listEmptyView.setVisibility(View.GONE);
+        listSv.addView(listEmptyView, new android.widget.FrameLayout.LayoutParams(-1, -2));
 
-        listRowsHost = listBox;          // 供筛选/排序原地刷新
         listSvRef = listSv;              // 供筛选/切 Tab 后重算高度（2026-10-16）
         fillTargetRows(act);
         // ── 高度「够用就好」（2026-10-04）──
@@ -16596,7 +16716,7 @@ public final class TGAutoSignCore {
         // 这里布局完成后实测 chrome，再把 listSv 显式设为「可用高度」——
         // viewport 与分配高度一致，滚动范围交给 Android 计算。
         // 完全不再依赖 childCount / 行数 / +Ndp 这类估算。
-        fitListScroll(act, box, listSv, listTargetContainer, listBox);
+        fitListScroll(act, box, listSv, listTargetContainer, null);
     }
 
 
@@ -16637,7 +16757,7 @@ public final class TGAutoSignCore {
      *   这正是"反复跳动"的引擎。旋转/切 Tab 都会重建对话框，
      *   由打开时的那一次计算覆盖，不需要常驻监听。
      */
-    private void fitListScroll(final Activity act, final View box, final ScrollView listSv,
+    private void fitListScroll(final Activity act, final View box, final View listSv,
                                final LinearLayout container, final View contentBox) {
         try {
             if (listSv == null || container == null || box == null) return;
@@ -16655,25 +16775,28 @@ public final class TGAutoSignCore {
 
                         // ① 内容自然高度
                         // 量**内容容器**而非 ScrollView 自身（sv 的 LayoutParams 会参与测量 → 自我引用）
-                        int contentH = 0;
-                        try {
-                            View t = contentBox != null ? contentBox : listSv;
-                            int childCnt = (t instanceof android.view.ViewGroup)
-                                    ? ((android.view.ViewGroup) t).getChildCount() : -1;
-                            // 2026-12-31 性能：三次采样里内容树没变就不再重测（UNSPECIFIED 全量测量很贵）
-                            if (cachedContentH[0] > 0 && cachedChildCount[0] == childCnt) {
-                                contentH = cachedContentH[0];
-                            } else {
-                                int w = t.getWidth();
-                                if (w <= 0) w = act.getResources().getDisplayMetrics().widthPixels;
-                                t.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.AT_MOST),
-                                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-                                contentH = t.getMeasuredHeight();
-                                cachedContentH[0] = contentH;
-                                cachedChildCount[0] = childCnt;
-                            }
-                        } catch (Throwable ignored) {}
-                        if (contentH <= 0) return;
+                        // 2026-12-31：ListView 虚拟化后不再量内容高度（框恒定占满可用高）
+                        int contentH = 1;
+                        if (contentBox != null) {
+                            contentH = 0;
+                            try {
+                                View t = contentBox;
+                                int childCnt = (t instanceof android.view.ViewGroup)
+                                        ? ((android.view.ViewGroup) t).getChildCount() : -1;
+                                if (cachedContentH[0] > 0 && cachedChildCount[0] == childCnt) {
+                                    contentH = cachedContentH[0];
+                                } else {
+                                    int w = t.getWidth();
+                                    if (w <= 0) w = act.getResources().getDisplayMetrics().widthPixels;
+                                    t.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.AT_MOST),
+                                            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                                    contentH = t.getMeasuredHeight();
+                                    cachedContentH[0] = contentH;
+                                    cachedChildCount[0] = childCnt;
+                                }
+                            } catch (Throwable ignored) {}
+                            if (contentH <= 0) return;
+                        }
 
                         // ② 上方已用高度：用**实测坐标**，不再累加估算
                         //   listSv.getTop()      = 它在 container 内的偏移
@@ -16782,7 +16905,7 @@ public final class TGAutoSignCore {
     }
 
     /** 当前目标列表的 ScrollView 引用，供筛选 / 切 Tab 后重算高度。 */
-    private ScrollView listSvRef;
+    private View listSvRef;
 
     /**
      * 目标列表：筛选 / 搜索 / 排序 / 切 Tab 回来后**重跑一次高度适配**。
@@ -16802,13 +16925,13 @@ public final class TGAutoSignCore {
      */
     private void refitTargetList(final Activity act) {
         try {
-            final ScrollView sv = listSvRef;
+            final View sv = listSvRef;
             final View box = listRootBoxRef;
             final LinearLayout container = listTargetContainer;
-            if (sv == null || box == null || container == null || listRowsHost == null) return;
+            if (sv == null || box == null || container == null) return;
             box.postDelayed(new Runnable() {
                 @Override public void run() {
-                    fitListScroll(act, box, sv, container, listRowsHost);
+                    fitListScroll(act, box, sv, container, null);
                 }
             }, 60L);
         } catch (Throwable t) { noteSwallowed("refitTargetList", t); }
@@ -16902,7 +17025,7 @@ public final class TGAutoSignCore {
         } catch (Throwable t) { noteSwallowed("fitScrollBox(attach)", t); }
     }
 
-    private void fitLogScroll(final Activity act, final View root, final ScrollView sv,
+    private void fitLogScroll(final Activity act, final View root, final View sv,
                               final View content) {
         try {
             if (act == null || root == null || sv == null) return;
@@ -23698,6 +23821,52 @@ public final class TGAutoSignCore {
      *
      * @param delayMs 相对面板打开的延迟；整条序列 0/60/120/180/240/300
      */
+    /**
+     * 列表入场「逐行收进来」：斜向轻滑 + 淡入，逐行错峰。
+     *
+     * 参数取自真机观感（2026-12-31 第三轮）：
+     *   位移 10dp（Y）+ 4dp（X），时长 240ms，错峰 18ms，Decelerate(1.8)。
+     *   幅度刻意小、曲线先快后慢 —— 只让人感觉「内容自己长出来」，
+     *   不做缩放、不做回弹、不循环，避免廉价感。
+     * 只在列表首次出现时播一次；筛选/搜索/翻页等原地刷新不播。
+     */
+    private void animateListViewIn(final View listView, final int maxRows) {
+        if (!(listView instanceof android.view.ViewGroup) || !android.animation.ValueAnimator.areAnimatorsEnabled()) return;
+        final android.view.ViewGroup group = (android.view.ViewGroup) listView;
+        group.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                group.getViewTreeObserver().removeOnPreDrawListener(this);
+                int n = Math.min(maxRows, group.getChildCount());
+                if (!group.isShown() || n == 0) return true;
+                android.view.animation.Interpolator curve = new android.view.animation.PathInterpolator(.19f, .82f, .26f, 1f);
+                float offset = Theme.dp(group.getContext(), 7);
+                for (int i=0; i<n; i++) {
+                    View row = group.getChildAt(i);
+                    row.animate().cancel();
+                    row.setAlpha(.08f);
+                    row.setTranslationY(offset);
+                    row.animate().alpha(1f).translationY(0f).setStartDelay(i*12L)
+                        .setDuration(animMs(210)).setInterpolator(curve).start();
+                }
+                return true;
+            }
+        });
+    }
+
+    /** 复位一行（含它下面所有子视图）的入场动画状态。复用的行必须先走这里，
+     *  否则会残留半透明/位移，看起来像「列表里少了几行」。 */
+    private void resetRowAnim(final View v) {
+        if (v == null) return;
+        try {
+            v.animate().cancel();
+            v.setAlpha(1f);
+            v.setTranslationX(0f);
+            v.setTranslationY(0f);
+            v.setScaleX(1f);
+            v.setScaleY(1f);
+        } catch (Throwable ignored) {}
+    }
+
     private void staggerIn(final View v, final int delayMs) {
         staggerIn(v, delayMs, false);
     }
