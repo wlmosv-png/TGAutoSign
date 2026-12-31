@@ -14,6 +14,21 @@ public final class AutoRetryIsolationTest {
         ok(!SignLogic.pendingAutoRetryDue(now+1,now,1,0,5),"future timestamp");
         ok(!SignLogic.pendingAutoRetryDue(now-1200000,now,3,0,5),"send cap");
         ok(!SignLogic.pendingAutoRetryDue(now-1200000,now,1,5,5),"ignored today");
+        ok(!SignLogic.pendingAutoRetryDue(now-1200000,now,0,0,5),"no known send must stay pending");
+        ok(!SignLogic.pendingAutoRetryDue(now-1200000,now,1,-1,5),"invalid retry budget");
+        long since=now-1200000;
+        ok(SignLogic.retryEvidence(SignLogic.R_NO_REPLY,true,false,since,0,now),"qualified silence");
+        ok(!SignLogic.retryEvidence(SignLogic.R_NO_REPLY,false,false,since,0,now),"missing evidence");
+        ok(!SignLogic.retryEvidence(SignLogic.R_NO_REPLY,true,true,since,0,now),"late reply");
+        for(int code:new int[]{-1,SignLogic.R_REPLIED_UNK,SignLogic.R_JUDGE_OFF,SignLogic.R_SIGNED,SignLogic.R_FAILED})
+            ok(!SignLogic.retryEvidence(code,true,false,since,now,now),"not replayable: "+code);
+        ok(SignLogic.retryEvidence(SignLogic.R_BTN_STALE,false,true,since,now-90000,now),"replacement panel");
+        for(long at:new long[]{0,since,now-90001,now+1})
+            ok(!SignLogic.retryEvidence(SignLogic.R_BTN_STALE,false,true,since,at,now),"invalid panel: "+at);
+        ok(SignLogic.replyCandidate(0,12),"peer fallback when unquoted");
+        ok(SignLogic.replyCandidate(12,12),"exact quote");
+        ok(!SignLogic.replyCandidate(12,11),"different quote");
+        ok(!SignLogic.replyCandidate(12,0),"missing outbound id");
         Set<String> ids=new HashSet<String>(Arrays.asList("A"));
         ok(SignLogic.batchTargetSelected("自动重试",ids,"A"),"selected A");
         ok(!SignLogic.batchTargetSelected("自动重试",ids,"B"),"must not fan out to B");

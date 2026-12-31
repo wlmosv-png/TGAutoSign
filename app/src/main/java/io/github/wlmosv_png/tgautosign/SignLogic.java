@@ -3734,6 +3734,17 @@ public final class SignLogic {
         return !"自动重试".equals(reason) || (ids != null && ids.contains(id));
     }
 
+    // Only qualified silence or a replaced button panel can justify an unattended replay.
+    public static boolean retryEvidence(int result, boolean qualifiedSilence, boolean answered,
+                                        long pendingAt, long panelAt, long now) {
+        if (result == R_NO_REPLY) return qualifiedSilence && !answered;
+        return result == R_BTN_STALE && panelAt > pendingAt && panelAt <= now && now-panelAt <= 90000L;
+    }
+
+    public static boolean replyCandidate(int replyTo, int sentId) {
+        return replyTo <= 0 || (sentId > 0 && replyTo == sentId);
+    }
+
     public static boolean pendingAutoRetryDue(long pendingAtMs, long nowMs, int attempts,
                                                int retryToday, int retryLimit) {
         return pendingAutoRetryDue(pendingAtMs, nowMs, attempts, retryToday, retryLimit, 0L);
@@ -3742,7 +3753,7 @@ public final class SignLogic {
     /** Kept for source compatibility. A day stamp does not prove the cooldown start. */
     public static boolean pendingAutoRetryDue(long pendingAtMs, long nowMs, int attempts,
                                                int retryToday, int retryLimit, long todayStartMs) {
-        if (retryToday >= retryLimit || attempts >= MAX_SEND_ATTEMPTS) return false;
+        if (attempts <= 0 || retryToday < 0 || retryToday >= retryLimit || attempts >= MAX_SEND_ATTEMPTS) return false;
         if (pendingAtMs <= 0L || pendingAtMs > nowMs) return false;
         return nowMs - pendingAtMs >= PENDING_AUTO_RETRY_MS;
     }

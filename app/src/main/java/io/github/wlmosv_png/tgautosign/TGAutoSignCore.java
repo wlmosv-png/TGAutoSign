@@ -9214,6 +9214,7 @@ public final class TGAutoSignCore {
                             if (!batchDay.equals(todayStr())) return;
                             Map<String, Object> current = findEntryById(entryId(fm), batchCtx.account);
                             if (current == null) return; // deleted while queued
+                            if (!judgeOn(batchCtx.prefix) || !retryWindow(batchCtx.account,batchCtx.prefix,entryId(current))) return;
                             if (fixedMinuteNotReached(batchCtx.prefix, batchCtx.account, entryId(current), entryDid(current))) return;
                             if (dailyUsed(batchCtx.account) >= DAILY_CAP) return;
                             sendSign(current, batchCtx, false); // recheck pending/signed/disabled at actual send
@@ -19797,6 +19798,32 @@ public final class TGAutoSignCore {
         return false;
     }
 
+    private boolean retryWindow(int account,String prefix,String id) {
+        return inWindowOf(account) || inMissBackTimeOf(account,prefix,id);
+    }
+
+    private boolean mayReleasePending(String prefix,String id,long since,int account) {
+        long now = System.currentTimeMillis();
+        if (!accountPrefix(account).equals(prefix) || !isAccountEnabled(account) || !judgeOn(prefix)
+                || !stateStore.pendingIsToday(prefix,id) || stateStore.retryDeadline(prefix,id)>now
+                || isFrozen(prefix,id) || isSnoozed(prefix,id) || isDailyBlocked(prefix,id)
+                || isPermanentFailedToday(prefix,id) || isPendingFresh(prefix,id)
+                || !retryWindow(account,prefix,id) || dailyUsed(account)>=DAILY_CAP) return false;
+        int result = stateStore.resultOf(prefix,id);
+        if (result != SignLogic.R_NO_REPLY && result != SignLogic.R_BTN_STALE) return false;
+        Map<String,Object> target = findEntryById(id,account);
+        if (target == null || isBotBlocked(entryDid(target))
+                || fixedMinuteNotReached(prefix,account,id,entryDid(target))) return false;
+        long panelAt = 0L;
+        if (result == SignLogic.R_BTN_STALE) {
+            PanelLive panel;
+            synchronized (panelLive) { panel = panelLive.get(AccountKey.peer(account,entryDid(target))); }
+            if (panel != null) synchronized (panel) { if (!panel.buttons.isEmpty()) panelAt=panel.ts; }
+        }
+        return SignLogic.retryEvidence(result,todayStr().equals(prefs.getString(Keys.noReplyOk(prefix,id),"")),
+                stateStore.isAnsweredToday(prefix,id),since,panelAt,now);
+    }
+
     private int sweepStalePendingConfirm() {
         int n = 0;
         int nAuto = 0;   // 2026-12-29：自动解除（冷却到期）单独计数 —— 与「跨天残留清理」区分开
@@ -19842,7 +19869,8 @@ public final class TGAutoSignCore {
                         int _retryToday = _retryDayToday ? prefs.getInt(kRetry(prefix, id), 0) : 0;
                         // Old pending records without a timestamp stay pending; midnight is not evidence.
                         if (SignLogic.pendingAutoRetryDue(_pendAt, System.currentTimeMillis(), _att,
-                                                          _retryToday, RETRY_LIMIT)) {
+                                                          _retryToday, RETRY_LIMIT)
+                                && mayReleasePending(prefix,id,_pendAt,accountOfPrefix(prefix))) {
                             e.remove(k);
                             e.remove(prefix + "pendcfm_day_" + id);
                             e.remove(prefix + "pendcfm_note_" + id);
@@ -19857,11 +19885,8 @@ public final class TGAutoSignCore {
                             //   刚解开的待确认 4 秒后又锁上。自动重试等于白做。
                             e.remove(Keys.opt(prefix, id));
                             e.remove(prefix + "sent_at_" + id);
-                            e.remove(Keys.retry(prefix, id));
-                            e.remove(Keys.retryAt(prefix, id));
-                            e.remove(prefix + "retry_day_" + id);
-                            e.remove(prefix + "panelstale_" + id);
-                            e.remove(prefix + "panelstale_day_" + id);
+                            // A new attempt must not erase daily failure or stale-button budgets.
+                            e.remove(Keys.progress(prefix,id));
                             e.remove(Keys.silent(prefix, id));
                             e.remove(prefix + "silent_day_" + id);
                             e.remove(Keys.noReplyOk(prefix, id));
@@ -19873,8 +19898,7 @@ public final class TGAutoSignCore {
                             //      不清的话「解除→重发仍无回复」会把 nr_ 累到 3 被标
                             //      「从不应答」（明明是个会回话的 bot）。
                             try {
-                                int _rd3 = 0;
-                                try { _rd3 = prefs.getInt(Keys.round(prefix, id), 0); } catch (Throwable ignored) {}
+                                int _rd3 = stateStore.roundOf(prefix,id);
                                 e.putInt(Keys.round(prefix, id), _rd3 + 1);
                                 e.putString(Keys.roundDay(prefix, id), today);
                             } catch (Throwable _eRD) { noteSwallowed("pendingAutoRetry.round", _eRD); }
@@ -19890,9 +19914,7 @@ public final class TGAutoSignCore {
                                 if (selected == null) { selected = new java.util.HashSet<String>(); autoRetryTargets.put(retryAcc, selected); }
                                 selected.add(id);
                             } catch (Throwable ignored) {}
-                            jlog("[自动重试] 待确认已冷却 " + SignLogic.PENDING_AUTO_RETRY_MS / 60000L
-                                 + " 分钟且今日发送未满 " + SignLogic.MAX_SEND_ATTEMPTS
-                                 + " 次 → 解除待确认（并清 silent 计数），等心跳自动重发：" + id);
+
                             continue;
                         }
                     } catch (Throwable _eAR) { noteSwallowed("pendingAutoRetry", _eAR); }
@@ -27226,15 +27248,9 @@ public final class TGAutoSignCore {
                 jlog("【回复判定】" + did + " 这是命令菜单/使用说明（不是结果，继续等）: " + clip(text, 50));
                 return;
             }
-            // ③ 媒体消息 + 按钮型目标：图里就是结果，文字层读不到内容。
-            //    放在失败词之后 —— 带说明文字的图（caption 含「失败」）已被①拦下。
-            // 2026-10-28 收口：媒体消息没有可读文本，**不能凭"收到一张图"就判成功**；
-            // 必须该目标此刻确在"已发出、等结论"窗口内（与其它成功路径同一证据标准）。
-            // 不在途 → 落到下面的未识别分支（证据不足不判成功）。
-            if (isMedia && !SignLogic.unsafeReminder(text) && KIND_CB.equals(entryKind(m)) && isSentPendingFresh(prefix, id)) {
-                logd("【回复判定】" + did + " 收到媒体消息（图片/贴纸）+ 有在途请求 → 按钮型目标视为签到成功");
-                markSigned(prefix, id, "按钮型目标收到媒体回复");
-                clearPendingConfirm(prefix, id);
+            // A sticker or picture proves a response, not success. Allow a later caption/result.
+            if (isMedia && isSentPendingFresh(prefix,id)) {
+                noteProgress(prefix,id);
                 return;
             }
 
@@ -27387,15 +27403,18 @@ public final class TGAutoSignCore {
                         String rid = entryId(m);
                         if (!(isSentPendingFresh(pfx, rid) || isPendingFresh(pfx, rid))) continue;
                         int sent = prefs.getInt(pfx + "msg_id_" + rid, 0);
-                        if (sent > 0 && sent == replyToId) { hitAcc = slot; hitPrefix = pfx; hitTarget = m; hitByReplyTo = true; break; }
+                        if (SignLogic.replyCandidate(replyToId,sent)) {
+                            if (hitTarget != null) return 0; // colliding IDs across accounts
+                            hitAcc = slot; hitPrefix = pfx; hitTarget = m; hitByReplyTo = true;
+                        }
                     }
-                    if (hitTarget != null) break;
                 }
+                if (hitTarget == null) return 0; // explicit reference must not degrade to peer-only matching
                 if (hitTarget != null) {
                     jlog("[引用回复] reply_to=" + replyToId + " 精确命中 " + entryId(hitTarget));
                 }
             }
-            // 未命中（非引用回复 / msg_id_ 没记上）→ 退回 peer 匹配。
+            // 仅无引用时才允许唯一会话匹配。
             // ── 唯一性约束（2026-10-14）──
             //  同一会话挂多个「已发出」目标时，只按 peer 取第一个会张冠李戴
             //  （一个 bot 有多个按钮入口、同一群里多个目标）。
