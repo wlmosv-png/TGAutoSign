@@ -168,7 +168,8 @@ if [ "${TGAS_SKIP_LOGROT:-0}" != 1 ]; then
   rm -rf "$_lcls"; mkdir -p "$_lcls"
   _lsrc="$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign"
   if javac -nowarn -encoding UTF-8 -d "$_lcls" \
-        "$_lsrc/LogRotation.java" "$_lsrc/Diag.java" \
+        "$_lsrc/LogRotation.java" "$_lsrc/Diag.java" "$_lsrc/DateUtils.java" \
+        "$_lsrc/LogPolicy.java" "$_lsrc/LogRec.java" "$_lsrc/Lang.java" \
         "$TGAS_SRC/tools/tests/LogRotationTest.java" 2>&1; then
     if ! java -cp "$_lcls" io.github.wlmosv_png.tgautosign.LogRotationTest; then
       rm -rf "$_lcls"
@@ -178,6 +179,33 @@ if [ "${TGAS_SKIP_LOGROT:-0}" != 1 ]; then
   else
     rm -rf "$_lcls"
     echo "FATAL: 日志落盘/轮转/保留测试组编译失败（临时跳过：TGAS_SKIP_LOGROT=1）" >&2; exit 1
+  fi
+fi
+
+# ── 日志模型 v2 测试组（2026-12-31 运行日志整改）──
+# 背景：v1 的级别被当成落盘开关 → 真机一天 12586 行里 10372 行「警告」、错误 1 行；
+#   诊断流水（evt2/probe）与业务日志共用一个文件与配额；页面/导出/诊断包三套行数上限。
+# 本组覆盖：行格式往返、v1 真机样本解析、通道落盘矩阵、聚合计数、环形缓冲、
+#   分通道文件命名与轮转保留、磁盘尾部读取与时间过滤、事件码话术表。
+# 跳过：TGAS_SKIP_LOGV2=1
+if [ "${TGAS_SKIP_LOGV2:-0}" != 1 ]; then
+  echo "== 日志模型 v2 测试组 =="
+  _vcls="${TMPDIR:-/tmp}/tgas-vcls-$$"
+  rm -rf "$_vcls"; mkdir -p "$_vcls"
+  _vsrc="$TGAS_SRC/app/src/main/java/io/github/wlmosv_png/tgautosign"
+  if javac -nowarn -encoding UTF-8 -d "$_vcls" \
+        "$_vsrc/LogRec.java" "$_vsrc/LogPolicy.java" "$_vsrc/LogStore.java" \
+        "$_vsrc/LogRotation.java" "$_vsrc/LogSay.java" "$_vsrc/Lang.java" \
+        "$_vsrc/DateUtils.java" "$_vsrc/Diag.java" \
+        "$TGAS_SRC/tools/tests/LogV2Test.java" 2>&1; then
+    if ! java -cp "$_vcls" io.github.wlmosv_png.tgautosign.LogV2Test; then
+      rm -rf "$_vcls"
+      echo "FATAL: 日志模型 v2 测试失败（临时跳过：TGAS_SKIP_LOGV2=1）" >&2; exit 1
+    fi
+    rm -rf "$_vcls"
+  else
+    rm -rf "$_vcls"
+    echo "FATAL: 日志模型 v2 测试编译失败（临时跳过：TGAS_SKIP_LOGV2=1）" >&2; exit 1
   fi
 fi
 

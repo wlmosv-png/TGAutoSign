@@ -1720,6 +1720,54 @@ public final class Lang {
         EN.put("打开会话 ›", "Open chat ›");
         EN.put("打不开会话：{0}", "Cannot open chat: {0}");
         EN.put("没有这个 bot 的用户名，打不开会话", "No username for this bot — cannot open chat");
+        EN.put("历史", "History");
+        EN.put(" · 历史 {0}", " · history {0}");
+
+        // 2026-12-31 日志模型 v2：通道 / 事件码 / 范围芯片文案
+        EN.put(" ｜ 错误 {0} · 警告 {1}", " | errors {0} · warnings {1}");
+        EN.put("业务", "Business");
+        EN.put("运维", "Ops");
+        EN.put("诊断", "Debug");
+        EN.put("业务 {0} · 运维 {1} · 诊断 {2}", "Business {0} · Ops {1} · Debug {2}");
+        EN.put("今天已放弃这个目标", "Gave up on this target for today");
+        EN.put("信息", "Info");
+        EN.put("先放进「待确认」，你确认后才生效", "Moved to Pending — takes effect after you confirm");
+        EN.put("学会了这个按钮，已加入签到目标", "Learned this button and added it as a target");
+        EN.put("已关闭诊断日志", "Diagnostic log turned off");
+        EN.put("已删除目标", "Target deleted");
+        EN.put("已发送每日摘要到收藏夹", "Daily digest sent to Saved Messages");
+        EN.put("已开启诊断日志：evt2 / 探针 / 钩子表会写入文件，排障完请关掉", "Diagnostic log on: evt2 / probes / hook table will be written to disk. Turn it off when done.");
+        EN.put("已排好今天的签到时刻", "Today's signing times are scheduled");
+        EN.put("已自动备份配置", "Config backed up automatically");
+        EN.put("成功", "OK");
+        EN.put("播放签到提示音", "Played the sign-in sound");
+        EN.put("新增签到目标", "New target added");
+        EN.put("有目标连续失败，已提醒你", "A target keeps failing — you were alerted");
+        EN.put("根据你发的文字学会了签到指令", "Learned the sign-in command from what you sent");
+        EN.put("检查到新版本", "New version available");
+        EN.put("模块已加载", "Module loaded");
+        EN.put("没成功，稍后自动重试", "Didn't succeed — will retry automatically");
+        EN.put("目标已暂停 / 冻结", "Target paused / frozen");
+        EN.put("自动判定已关闭，回复只记录", "Auto-verdict is off — replies are only recorded");
+        EN.put("范围：今天", "Range: today");
+        EN.put("范围：全部", "Range: all");
+        EN.put("范围：近 2 天", "Range: last 2 days");
+        EN.put("范围：近 3 天", "Range: last 3 days");
+        EN.put("补签：原定时刻已错过，稍后执行", "Make-up: planned time was missed, running shortly");
+        EN.put("警告", "Warning");
+        EN.put("诊断日志：关", "Diagnostic log: off");
+        EN.put("诊断日志：开", "Diagnostic log: on");
+        EN.put("调试", "Debug");
+        EN.put("这次跳过（今天已签或没到点）", "Skipped this time (already signed or not due yet)");
+        EN.put("通道：{0}", "Channel: {0}");
+        EN.put("通道：全部", "Channel: all");
+        EN.put("配置 / 日志已导出", "Config / log exported");
+        EN.put("配置已导入", "Config imported");
+        EN.put("错误", "Error");
+        EN.put("今天已签或没到点", "already signed or not due");
+        EN.put("稍后自动重试", "will retry automatically");
+        EN.put("已发送每日摘要到收藏夹", "Daily digest sent to Saved Messages");
+
 
         // 2026-12-31 设置项审查：文案与实际行为对齐（见 docs/AUDIT-SETTINGS-20261231.md）
         EN.put("0=把窗口按目标数均分，各自在本份内随机。\n设 N：本份内随机范围收窄到 N 分钟（只限制抖动幅度，不保证相邻目标间隔）。", "0 = split the window evenly by target count, each picks randomly inside its own slot.\nSet N: narrow each slot\'s random range to N minutes (limits jitter only; it does NOT guarantee spacing between targets).");

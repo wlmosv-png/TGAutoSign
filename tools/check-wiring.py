@@ -26,13 +26,15 @@ MEMBERS = ['showCopyTargets', 'copyTargetsTo', 'perAccountLine', 'acctTargetCoun
            'showImportPicker', 'showImportMode', 'doImportNow', 'migrateLegacyKeys', 'bootToast',
            'toastDaily', 'toastOnce', 'noteResult', 'flushRoundToast', 'peerFromDialogs', 'countSoftFail',
            'isChatOrChannel', 'accountLabel', 'mergedLog', 'logChip', 'logRow',
-           'refreshLog', 'copyToClip', 'confirmClearLog', 'clearLogNow', 'appendDisk', 'parseLogLine',
+           'refreshLog', 'copyToClip', 'confirmClearLog', 'clearLogNow',
+           # 2026-12-31 日志模型 v2：appendDisk / parseLogLine 已迁进 LogRotation 与 LogRec，
+           # 由 WATCH_FILES 里的新文件接住，不再在 Core 清单里重复要求。
            # 1.6.3：执行结果归类 + 待处理聚合条（新增即须有人调用）
            'markResultCode', 'resultCodeOf', 'countNeedsAttention', 'attentionHint',
            # 2026-10-14：reopenPendingWork 已删除（它的职责并入自持处置面板），
            # 从清单移除，否则会误报孤儿。
            'attentionLabel', 'showPendingWork',
-           'guessLevel', 'isEntryKey', 'syncAccount', 'targetsSnapshot', 'isPendingFresh', 'numLong', 'strOf']
+           'guessLevelLegacy', 'flushNow', 'plainParts', 'logSinceMs', 'logevt', 'isEntryKey', 'syncAccount', 'targetsSnapshot', 'isPendingFresh', 'numLong', 'strOf']
 orphan = [m for m in MEMBERS if t.count(m) < 2]
 if orphan:
     bad = 1
@@ -55,6 +57,11 @@ WATCH_FILES = [
     'LearnPage.java',
     'SignStateStore.java',
     'StatsData.java',
+    # 2026-12-31 日志模型 v2：新增即须有人调用（防「写了没人用」）
+    'LogRec.java',
+    'LogStore.java',
+    'LogPolicy.java',
+    'LogSay.java',
 ]
 # 生命周期 / 框架回调 / 纯数据载体，不参与「必须有调用」判定
 WHITELIST = {

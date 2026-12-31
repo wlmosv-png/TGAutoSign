@@ -215,23 +215,37 @@ public final class TGAutoSignCore {
                     return t;
                 }
             });
+    /**
+     * 界面用的日志行（日志模型 v2，2026-12-31）。
+     *
+     * <p>内部只包一个 {@link LogRec}：时间 / 级别 / 通道 / 事件码 / 正文都在里面，
+     * 导出与落盘用同一个 {@code flat()}，不再有「界面一套、文件一套」两份格式。
+     */
     private static final class LogLine {
+        final LogRec rec;
         final long ts; final int lv; final String msg;
-        final String ctx;   // 账号/轮次/链路上下文，空则不带前缀
-        LogLine(long t, int l, String m) { this(t, l, m, ""); }
-        LogLine(long t, int l, String m, String cx) { ts = t; lv = l; msg = m; ctx = cx == null ? "" : cx; }
-        String flat() {
-            String tag = lv == LV_DEBUG ? "[调试]" : lv == LV_OK ? "[成功]"
-                    : lv == LV_WARN ? "[警告]" : lv == LV_ERR ? "[错误]" : "";
-            return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date(ts))
-                    + (tag.length() == 0 ? "" : " " + tag)
-                    + (ctx.isEmpty() ? "" : " [" + ctx + "]")
-                    + "  " + msg;
+        final String ctx;   // 账号/目标上下文，空则不带前缀
+        LogLine(LogRec r) {
+            rec = r; ts = r.ts; lv = r.lv; msg = r.msg; ctx = r.ctx();
         }
+        LogLine(long t, int l, String m) {
+            this(new LogRec(t, l, LogRec.CH_SYS, null, null, null, null, m));
+        }
+        LogLine(long t, int l, String m, String cx) {
+            this(new LogRec(t, l, LogRec.CH_SYS, cx, null, null, null, m));
+        }
+        String flat() { return rec.flat(); }
+        int chan() { return rec.chan; }
+        String evt() { return rec.evt; }
+        int times() { return rec.n; }
     }
-    private final List<LogLine> logBuffer = new ArrayList<LogLine>();
-    private final List<String> diskQueue = new ArrayList<String>();
-    private long diskFlushAt = 0L;
+
+    /** 运行日志的唯一存储层（内存环形 + 待落盘 + 聚合 + 磁盘读取）。 */
+    private final LogStore LOGS = new LogStore();
+    /** 诊断日志开关（设置页/日志页可切）：开 = evt2 / probe / hook 表落盘。 */
+    static final String KEY_DIAG_LOG = "jmb_diag_log";
+    /** 诊断探针开关（比诊断日志更细：记录每次 hook 的参数面）。 */
+    static final String KEY_DIAG_PROBE = "jmb_diag_probe";
     private int logFilter = LV_DEBUG;
     private boolean logShowDebug = true;   // 默认含调试（与「全部」芯片一致）
     private String logQuery = "";
@@ -247,6 +261,16 @@ public final class TGAutoSignCore {
     private TextView logHeadSub;
     private TextView logHeadStat;
     private int logRendered = 0;         // 当前已渲染条数（游标，用于追加）
+    /** 通道过滤：-1 = 全部，否则 {@link LogRec#CH_*}（日志模型 v2）。 */
+    private int logChan = -1;
+    /** 时间范围：0=今天，1=近 2 天，2=近 3 天，3=全部。 */
+    private int logRange = 0;
+    /** 搜索防抖：每敲一个字就全量读盘是 v1 打开日志页卡顿的根因。 */
+    private final android.os.Handler logSearchH =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable logSearchTask = new Runnable() {
+        @Override public void run() { refreshLog(); }
+    };
     // 日志上下文：账号 / 轮次 / 链路，统一由 jlog 自动带上，便于筛选与归因
     private volatile String ctxAcc = "";
     private volatile int ctxRound = 0;
@@ -526,14 +550,15 @@ public final class TGAutoSignCore {
         try {
             body.removeAllViews();
             java.util.List<LogLine> recent = new ArrayList<>();
-            synchronized (logBuffer) {
-                int end = logBuffer.size();
-                if (SHOT_MODE && SHOT_LOG_CUTOFF >= 0 && SHOT_LOG_CUTOFF < end) end = SHOT_LOG_CUTOFF;
+            {
+                int cap = SHOT_MODE && SHOT_LOG_CUTOFF > 0 ? SHOT_LOG_CUTOFF : LogStore.RING_MAX;
+                java.util.List<LogRec> tail = LOGS.recent(cap);
+                int end = tail.size();
                 if (SHOT_MODE) {
                     // 导出图：从尾部往前挑真正有内容的行（跳过启动/机制噪声），
                     // 这样即使最近几行是启动信息，图上也会显示靠前的签到动态。
                     for (int i = end - 1; i >= 0 && recent.size() < 4; i--) {
-                        LogLine cand = logBuffer.get(i);
+                        LogLine cand = new LogLine(tail.get(i));
                         if (isShotHiddenLog(cand.msg)) continue;
                         recent.add(0, cand);
                     }
@@ -550,16 +575,15 @@ public final class TGAutoSignCore {
                         // 用户看到的就是文案，文案相同即为重复。
                         java.util.LinkedHashSet<String> seenText = new java.util.LinkedHashSet<String>();
                         for (int i = end - 1; i >= 0 && recent.size() < 4; i--) {
-                            LogLine cand = logBuffer.get(i);
-                            if (isInternalLog(String.valueOf(cand.msg))) continue;
-                            String[] pp = plainLogParts(String.valueOf(cand.msg));
+                            LogLine cand = new LogLine(tail.get(i));
+                            String[] pp = plainParts(cand);
                             if (pp == null) continue;
                             if (!seenText.add(pp[1])) continue;      // 同文案已有更近的一条
                             recent.add(0, cand);
                         }
                     } else {
                         int f = Math.max(0, end - 4);
-                        for (int i = f; i < end; i++) recent.add(logBuffer.get(i));
+                        for (int i = f; i < end; i++) recent.add(new LogLine(tail.get(i)));
                     }
                 }
             }
@@ -3497,7 +3521,10 @@ public final class TGAutoSignCore {
             boolean silent = SignSound.isSilent(appContext);               // ④ 静音/勿扰
             if (!SoundGate.allow(true, true, false, nowMin, SOUND_FROM, SOUND_TO, silent)) {
                 // 2026-10-27：这条以前是 logd（默认不落盘）→ 用户"签到没声音"时完全查不到原因。
-                logw("[音效] 不响：" + (silent ? "静音/勿打扰" : "时段 " + SoundGate.fmtHM(nowMin) + " 之外")
+                // 2026-12-31 v2：心跳每轮都会走到这里，改成「同账号同原因每天一条」，
+                //   否则一天几十条同样的 WARN 把真正的警告淹没。
+                logOnce("sound_skip:" + day + ":" + account + ":" + (silent ? "silent" : "win"),
+                        LV_WARN, "[音效] 不响：" + (silent ? "静音/勿打扰" : "时段 " + SoundGate.fmtHM(nowMin) + " 之外")
                      + (SignSound.notificationVolumeZero(appContext) ? "；且通知音量为 0" : ""));
                 return;
             }
@@ -3508,7 +3535,9 @@ public final class TGAutoSignCore {
                 return;
             }
             SignSound.play(appContext, SOUND_STYLE);
-            logw("[音效] 签到提示音（" + (kind == SoundGate.KIND_FIRST_SIGN ? "首次签成功" : "全部签完")
+            logevt(LV_INFO, LogRec.CH_BIZ, LogSay.EV_SOUND,
+                   "kind=" + (kind == SoundGate.KIND_FIRST_SIGN ? "first" : "round"),
+                   "[音效] 签到提示音（" + (kind == SoundGate.KIND_FIRST_SIGN ? "首次签成功" : "全部签完")
                  + "·" + SoundGate.styleName(SOUND_STYLE) + "）账号" + accountLabel(account));
         } catch (Throwable t) { noteSwallowed("maybePlaySignSound", t); }
     }
@@ -3531,7 +3560,8 @@ public final class TGAutoSignCore {
             Object peer = savedMessagesPeer(account);
             if (peer == null) { logd("[通知] 收藏夹 peer 获取失败，跳过通知"); return; }
             sendText(peer, account, text);
-            logd("[通知] 已发送到收藏夹");
+            logevt(LV_OK, LogRec.CH_BIZ, LogSay.EV_DIGEST, "acc=" + account,
+                   "[通知] 已发送到收藏夹");
         } catch (Throwable t) { logException("[通知] 发送", t); }
     }
 
@@ -3674,81 +3704,91 @@ public final class TGAutoSignCore {
         } catch (Throwable t) { logException("[通知] 汇总", t); }
     }
 
-    void jlog(String msg) { jlog(guessLevel(msg), msg); }
-        void logd(String msg) { jlog(LV_DEBUG, msg); }
+    /** 兼容入口：老代码的纯文本日志。级别上限为 OK —— 警告/错误必须显式用 logw/loge。 */
+    void jlog(String msg) { jlog(guessLevelLegacy(msg), LogRec.CH_SYS, null, null, msg); }
+
+        void logd(String msg) { jlog(LV_DEBUG, LogRec.CH_SYS, null, null, msg); }
+
+        /** 事件码版：易懂档按事件码出话术，不再猜字符串（用户可感知路径优先用它）。 */
+        void logevt(int lv, int chan, String evt, String kv, String msg) {
+            jlog(lv, chan, evt, kv, msg);
+        }
         /** 强制落盘：绕过 INFO 采样（采样 5 秒窗口会把同批启动行丢掉），启动/诊断信息必须用它 */
         void jlogForce(String msg) {
             try {
-                long now = System.currentTimeMillis();
-                String cx = ctxTag();
-                LogLine l = new LogLine(now, LV_INFO, String.valueOf(msg), cx);
-                Log.i(TAG, msg);
-                synchronized (logBuffer) {
-                    logBuffer.add(l);
-                    while (logBuffer.size() > 1200) logBuffer.remove(0);
-                    diskQueue.add(l.flat());
-                }
+                logevt(LV_INFO, LogRec.CH_SYS, null, null, String.valueOf(msg));
+                flushNow();     // 启动/诊断行必须立刻可见，不等 20 条或 5 秒
             } catch (Throwable ignored) {}
         }
 
         /** 立即落盘：jlog 有采样（INFO 连续输出会被丢），启动信息必须完整进文件 */
-        void logFlush() {
+        void logFlush() { flushNow(); }
+
+        /**
+         * 立刻把待落盘队列写出去（按通道分组，各自轮转与保留）。
+         *
+         * <p>聚合在 {@link LogStore#drain()} 里完成：同一批内同通道同事件同目标的重复条目
+         * 合并成一行带 {@code xN}；错误与警告不聚合（次数本身是证据）。
+         */
+        void flushNow() {
             try {
-                final List<String> batch;
-                synchronized (logBuffer) {
-                    if (diskQueue.isEmpty()) return;
-                    batch = new ArrayList<String>(diskQueue);
-                    diskQueue.clear();
-                    diskFlushAt = System.currentTimeMillis();
-                }
+                final List<LogRec> batch = LOGS.drain();
+                if (batch.isEmpty()) return;
                 final java.io.File dir = logDir();
-                final String day = dayStr();
-                LOG_IO.execute(new Runnable() { @Override public void run() { LogRotation.appendDisk(dir, day, batch); } });
+                LOG_IO.execute(new Runnable() { @Override public void run() {
+                    try {
+                        // 按「通道 + 日期」分桶：跨天那一批会分别落到两天的文件
+                        java.util.LinkedHashMap<String, List<String>> buckets =
+                                new java.util.LinkedHashMap<String, List<String>>();
+                        for (LogRec r : batch) {
+                            if (r == null) continue;
+                            String day = DateUtils.fromMillis(r.ts).replace("-", "");
+                            String k = r.chan + "\u0001" + day;
+                            List<String> l = buckets.get(k);
+                            if (l == null) { l = new ArrayList<String>(); buckets.put(k, l); }
+                            l.add(r.flat());
+                        }
+                        for (java.util.Map.Entry<String, List<String>> e : buckets.entrySet()) {
+                            String[] kk = e.getKey().split("\u0001");
+                            if (kk.length != 2) continue;
+                            int chan = Integer.parseInt(kk[0]);
+                            LogRotation.appendDisk(dir, chan, kk[1], e.getValue());
+                        }
+                    } catch (Throwable t) { Diag.noteWriteFailure(); }
+                } });
             } catch (Throwable ignored) {}
         }
 
-        void logs(String msg) { jlog(LV_OK, msg); }
-        void logw(String msg) { jlog(LV_WARN, msg); }
-        void loge(String msg) { jlog(LV_ERR, msg); }
+        void logs(String msg) { jlog(LV_OK, LogRec.CH_SYS, null, null, msg); }
+        void logw(String msg) { jlog(LV_WARN, LogRec.CH_SYS, null, null, msg); }
+        void loge(String msg) { jlog(LV_ERR, LogRec.CH_SYS, null, null, msg); }
 
-        void jlog(int lv, String msg) {
+        void jlog(int lv, String msg) { jlog(lv, LogRec.CH_SYS, null, null, msg); }
+
+        /**
+         * 唯一的写入点（日志模型 v2）。
+         *
+         * <p>落盘条件由 {@link LogPolicy#persist} 决定，**不再**用「级别 ≥ WARN」当开关 ——
+         * 那正是 v1 把 82% 的行写成「警告」的原因。
+         *
+         * @param chan {@link LogRec#CH_BIZ} 业务 / {@link LogRec#CH_SYS} 运维 / {@link LogRec#CH_DIAG} 诊断
+         * @param evt  事件码（{@link LogSay}），null 表示老式自由文本
+         * @param kv   结构化字段串（k=v k=v），null 表示无
+         */
+        void jlog(int lv, int chan, String evt, String kv, String msg) {
             try {
                 long now = System.currentTimeMillis();
-                String cx = ctxTag();
-                LogLine l = new LogLine(now, lv, String.valueOf(msg), cx);
-                Log.i(TAG, (cx.isEmpty() ? "" : "[" + cx + "] ") + msg);
-                synchronized (logBuffer) {
-                    logBuffer.add(l);
-                    while (logBuffer.size() > 1200) logBuffer.remove(0);
-                    // 落盘条件（步骤 5 显式化）：
-                    //   lv >= LV_WARN           → 状态变更/错误，必定落盘（排障骨架）
-                    //   队列达 20 条 / 距上次 5s → 顺带把低级别也刷下去
-                    // 也就是说 LV_DEBUG/LV_INFO **可能永久丢失**，别把关键证据放这两级。
-                    // ── 2026-10-06 降噪：DEBUG 默认不落盘 ──
-                    // 实测导出 2575 行里 825 行是 [调试]（32%），
-                    // 它们对排查没帮助、却把文件刷大、把真正的问题淹掉。
-                    // 开关：prefs 键 jmb_log_debug_disk（默认 false），
-                    // 需要深挖时在设置里打开。
-                    boolean debugToDisk = false;
-                    try { debugToDisk = prefs.getBoolean("jmb_log_debug_disk", false); } catch (Throwable ignored) {}
-                    if (lv == LV_DEBUG && !debugToDisk) {
-                        // 连队列都不进，避免它把「20 条刷盘」的阈值提前触发。
-                        // 注意：logBuffer 与 Log.i 已在上面写过 —— 界面/ logcat 仍可见，
-                        // 只是不落盘到 run-*.log。
-                        return;
-                    }
-                    if (shouldPersist(lv, diskQueue.size(), now - diskFlushAt)) {
-                        diskQueue.add(l.flat());
-                    }
-                    if (diskQueue.size() >= 20 || now - diskFlushAt > 5000L) {
-                        final List<String> batch = new ArrayList<String>(diskQueue);
-                        diskQueue.clear();
-                        diskFlushAt = now;
-                        final java.io.File dir = logDir();
-                        final String day = dayStr();
-                        LOG_IO.execute(new Runnable() { @Override public void run() { LogRotation.appendDisk(dir, day, batch); } });
-                    }
-                }
+                LogRec r = new LogRec(now, lv, chan, ctxAcc, "", evt, kv, String.valueOf(msg));
+                boolean debugOn = false, diagOn = false;
+                try { debugOn = prefs.getBoolean("jmb_log_debug_disk", false); } catch (Throwable ignored) {}
+                try { diagOn = prefs.getBoolean(KEY_DIAG_LOG, false); } catch (Throwable ignored) {}
+                boolean toDisk = LogPolicy.persist(chan, lv, diagOn, debugOn);
+                // 诊断关闭 = 完全静默（连环形缓冲都不进）：
+                // 否则统计里会出现「诊断 N 条」，用户以为开了诊断日志。
+                if (chan != LogRec.CH_DIAG || diagOn) LOGS.append(r, toDisk);
+                // 诊断流只进缓冲/文件，不刷 logcat（避免污染宿主日志）
+                if (chan != LogRec.CH_DIAG) Log.i(TAG, r.flat());
+                if (LOGS.shouldFlush(now)) flushNow();
             } catch (Throwable ignored) {}
         }
 
@@ -3774,11 +3814,6 @@ public final class TGAutoSignCore {
                     });
                 }
             } catch (Throwable ignored) {}
-        }
-
-        /** 是否应该落盘（规则见调用点注释与 guessLevel 文档）。 */
-        private static boolean shouldPersist(int lv, int queueSize, long sinceFlushMs) {
-            return lv >= LV_WARN || queueSize >= 20 || sinceFlushMs > 5000L;
         }
 
         /** 当前上下文串：账号|轮次|链路（没有的不带）。 */
@@ -3827,147 +3862,62 @@ public final class TGAutoSignCore {
         }
 
         /** 内存与落盘历史合并（按整行文本去重），供日志页与导出使用 */
-        private List<LogLine> mergedLog(int max) {
+        /**
+         * 内存 + 磁盘合并，按整行文本去重，返回**时间正序**的最近 max 条。
+         *
+         * <p>v2 起读盘交给 {@link LogStore#loadRecent}：从最新文件末尾往前读、读满即停 ——
+         * v1 的四个不同上限（1200/4000/8000）统一到这里，页面 / 导出 / 诊断包只是条数不同。
+         */
+        private List<LogLine> mergedLog(int max) { return mergedLog(0L, max); }
+
+        private List<LogLine> mergedLog(long sinceMs, int max) {
             List<LogLine> out = new ArrayList<LogLine>();
             try {
-                synchronized (logBuffer) { out.addAll(logBuffer); }
-                java.io.File dir = logDir();
-                if (dir != null && dir.isDirectory()) {
-                    // 读全部日志文件：run.log（旧命名）+ run-YYYYMMDD.log + run-YYYYMMDD-N.log
-                    java.util.List<java.io.File> files = new java.util.ArrayList<java.io.File>();
-                    java.io.File[] fs = dir.listFiles();
-                    if (fs != null) for (java.io.File f : fs) {
-                        if (f == null || !f.isFile()) continue;
-                        String n = f.getName();
-                        if (!n.endsWith(".log")) continue;
-                        if (n.equals("run.log") || n.startsWith("run-")) files.add(f);
-                    }
-                    java.util.Collections.sort(files, new java.util.Comparator<java.io.File>() {
-                        @Override public int compare(java.io.File a, java.io.File b) {
-                            // run.log 是旧命名遗留，内容最老，必须排最前。
-                            // 注意不能直接比名字：'-'(45) < '.'(46)，run.log 会排到
-                            // run-YYYYMMDD 之后，从而被当成"最新文件"读进来。
-                            boolean la = a.getName().equals("run.log"), lb = b.getName().equals("run.log");
-                            if (la != lb) return la ? -1 : 1;
-                            return a.getName().compareTo(b.getName());
-                        }
-                    });
-                    java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<String>();
-                    for (LogLine l : out) seen.add(l.flat());
-                    List<LogLine> older = new ArrayList<LogLine>();
-                    long totalRead = 0L;
-                    // 2026-11-12 修复：日志预算必须花在**最新**的文件上。
-                    //   旧实现按文件名升序（最旧在前）逐文件、逐行读到满 max 就 break，
-                    //   再从头部裁剪 —— 于是"最近 N 行"永远拿不到：预算全被最旧的文件吃掉，
-                    //   中间的整天根本没被读进来。实测：用户导出的日志里 11-11 一整天
-                    //   （磁盘上 run-20261111*.log 共约 1.3MB 都还在）完全缺失，
-                    //   而他正是要排查那一天。
-                    //   现在从最新文件开始、文件内从后往前读，读满 max 即停，
-                    //   用 addFirst 还原时间正序。语义 = 最近 max 行。
-                    java.util.LinkedList<LogLine> newestFirst = new java.util.LinkedList<LogLine>();
-                    readAll:
-                    for (int fi = files.size() - 1; fi >= 0; fi--) {
-                        java.io.File f = files.get(fi);
-                        if (!f.exists() || f.length() <= 0L) continue;
-                        if (f.length() > 8L * 1024 * 1024) continue;
-                        java.util.ArrayList<String> lines = new java.util.ArrayList<String>();
-                        java.io.BufferedReader br = new java.io.BufferedReader(
-                                new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
-                        try {
-                            String ln;
-                            while ((ln = br.readLine()) != null) lines.add(ln);
-                        } finally { try { br.close(); } catch (Throwable ignored) {} }
-                        for (int i = lines.size() - 1; i >= 0; i--) {
-                            String t = lines.get(i);
-                            if (t == null || t.trim().length() == 0) continue;
-                            if (seen.contains(t)) continue;
-                            seen.add(t);
-                            LogLine _pl = parseLogLine(t);
-                            if (_pl == null) continue;
-                            newestFirst.addFirst(_pl);
-                            if (++totalRead >= max) break readAll;
-                        }
-                    }
-                    older.addAll(newestFirst);
-                    out.addAll(0, older);
+                int cap = max <= 0 ? 200 : max;
+                List<LogRec> mem = LOGS.recent(cap);
+                java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<String>();
+                List<LogLine> merged = new ArrayList<LogLine>();
+                List<LogRec> disk = LogStore.loadRecent(logDir(), sinceMs, cap);
+                for (LogRec r : disk) {
+                    if (seen.add(r.flat())) merged.add(new LogLine(r));
                 }
+                for (LogRec r : mem) {
+                    if (seen.add(r.flat())) merged.add(new LogLine(r));
+                }
+                // 时间正序（磁盘与内存两段各自有序，合并不一定整体有序）
+                java.util.Collections.sort(merged, new java.util.Comparator<LogLine>() {
+                    @Override public int compare(LogLine a, LogLine b) {
+                        return Long.compare(a.ts, b.ts);
+                    }
+                });
+                out.addAll(merged);
             } catch (Throwable ignored) {}
             while (out.size() > max) out.remove(0);
             return out;
         }
 
-        private static LogLine parseLogLine(String flat) {
-            if (flat == null || flat.length() < 19) return null;   // 太短，不可能是日志行
-            try {
-                java.util.Date d = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).parse(flat.substring(0, 19));
-                if (d == null) return null;                        // 前 19 字符不是时间戳 → 不是日志行
-                String rest = flat.substring(19).trim();
-                int lv = LV_INFO;
-                if (rest.startsWith("[调试]")) { lv = LV_DEBUG; rest = rest.substring(5).trim(); }
-                else if (rest.startsWith("[成功]")) { lv = LV_OK; rest = rest.substring(5).trim(); }
-                else if (rest.startsWith("[警告]")) { lv = LV_WARN; rest = rest.substring(5).trim(); }
-                else if (rest.startsWith("[错误]")) { lv = LV_ERR; rest = rest.substring(5).trim(); }
-                return new LogLine(d.getTime(), lv, rest);
-            } catch (Throwable t) {
-                // 解析失败 = 这行不是模块写的日志（可能是被误当日志读进来的外部文本）。
-                // 以前这里返回 ts=0，导出后显示成 1970-01-01，误导排查。
-                return null;
-            }
-        }
-
-
-        /** 旧的 jlog(String) 调用点按关键词推断级别；重要路径已改成显式 logs/logw/loge */
         /**
-         * 按文案猜级别（仅在调用 jlog(String) 时使用）。
+         * 老式纯文本日志的级别推断（**仅兼容**，新代码不要用）。
          *
-         * ⚠️ 分级规则（步骤 5 固化，新增日志照此归类）：
-         *   唯一硬约束是"落盘条件"：{@code lv >= LV_WARN} 才**必定**写盘；
-         *   LV_INFO/LV_DEBUG 会被采样丢弃（队列满 20 或 5 秒刷盘才顺带写）。
-         *   而排障最需要的"状态变更"证据绝不能丢，所以它们必须是 LV_WARN。
-         *
-         *   宁可高报级别（多写几条盘）也不要漏证据 —— 日志文件不大，
-         *   而漏掉"今天签上了"的代价是用户以为功能坏了。
+         * <p>v2 的关键变化：推断结果**上限为 OK**。v1 直接返回 WARN/ERR，于是
+         * 「跳过发送」「重试中」这类状态流水全变成黄色警告 —— 实测一天 10372 条警告。
+         * 现在真正的警告/错误必须由调用点显式声明（{@code logw} / {@code loge} 或事件码），
+         * 让「警告」恢复「需要人看看」的语义。
          */
-        private static int guessLevel(String m) {
+        private static int guessLevelLegacy(String m) {
             if (m == null) return LV_INFO;
-            // ① 错误
             if (m.contains("异常") || m.contains("失败") || m.contains("错误") || m.contains("崩溃")
-                    || m.contains("熔断")) return LV_ERR;
-            // ② 状态变更 —— 必须落盘（这些是排障的骨架）
-            // 2026-10-09：把「标记今日已签」从警告里摘出去 ——
-            //   它是**签到成功**的状态变更，被判成警告会让用户以为出了问题。
-            //   改到下面的 LV_OK 分支。
-            if (m.contains("标记已发出") || m.contains("标记为「待确认」")
-                    || m.contains("待确认") || m.contains("已计入已签") || m.contains("计入已签")
-                    || m.contains("已停止重试") || m.contains("停止重试")
-                    // 2026-10-09：`contains("重试")` 太宽 ——
-                    //   「设置更新: …重试上限=5…」也命中 → 整条被判警告。
-                    //   收窄为下面两种真正值得关注的说法。
-                    || m.contains("重试中") || m.contains("重试次数") || m.contains("第 ") && m.contains("次")
-                    || m.contains("退避") || m.contains("限流")
-                    || m.contains("跳过发送") || m.contains("跳过排期") || m.contains("跳过本次")
-                    || m.contains("未找到") || m.contains("警告") || m.contains("没有可签")
-                    || m.contains("账号跟随") || m.contains("越过")) return LV_WARN;
-                    // 注：2026-09-30 起「账号实况」不再强制升为警告 ——
-                    //   它已改为「正常走 logd、异常才 logw」，这里再强升会把调试条也染成黄色。
-            // ③ 用户可感知的成功动作
+                    || m.contains("熔断") || m.contains("警告") || m.contains("限流")
+                    || m.contains("退避") || m.contains("跳过") || m.contains("未找到")
+                    || m.contains("没有可签") || m.contains("越过")) return LV_OK;
             if (m.contains("成功") || m.contains("已添加") || m.contains("已保存") || m.contains("已绑定")
                     || m.contains("已删除") || m.contains("已导入") || m.contains("已导出")
-                    || m.contains("已复制") || m.contains("已发送") || m.contains("已冻结") || m.contains("已解冻")
-                    || m.contains("已恢复") || m.contains("已暂停") || m.contains("已排除")
-                    // 2026-10-09：签到成功的状态变更归"成功"（原来是警告）
-                    || m.contains("标记今日已签")) return LV_OK;
-            // 2026-10-09：保存设置的流水账归"普通信息"。
-            //   它每次点保存都打一条长文本，被判警告时既刷屏又误导。
-            if (m.contains("设置更新:")) return LV_INFO;
-            // ④ 内部细节（可丢）
-            if (m.contains("[按钮]") || m.contains("dump:") || m.contains("[候选]") || m.contains("已登记")
-                    || m.contains("[面板]") || m.contains("[去重]") || m.contains("节流")
-                    || m.contains("[回复判定]") || m.contains("窗口外") || m.contains("[活动]")
-                    || m.contains("[定时]") && m.contains("跳过")) return LV_DEBUG;
+                    || m.contains("已复制") || m.contains("已发送") || m.contains("已冻结")
+                    || m.contains("已解冻") || m.contains("已恢复") || m.contains("已暂停")
+                    || m.contains("已排除") || m.contains("标记今日已签") || m.contains("已停止重试")
+                    || m.contains("已计入已签") || m.contains("计入已签")) return LV_OK;
             return LV_INFO;
         }
-
     // ---------------- 目标条目模型（v1.3.0：一 bot 多指令 + 回调按钮） ----------------
 
     private static java.util.Set<String> cs() {
@@ -5978,7 +5928,7 @@ public final class TGAutoSignCore {
     private void clearLogTop() {
         int deleted = 0;
         try {
-            synchronized (logBuffer) { logBuffer.clear(); }
+            LOGS.clear();
             java.io.File dir = logDir();
             if (dir != null) {
                 java.io.File[] fs = dir.listFiles();
@@ -7601,9 +7551,19 @@ public final class TGAutoSignCore {
         } catch (Throwable t) { return false; }
     }
 
-    /** Diag 的输出通道（F1：走 WARN，保证落盘）。任何异常都在 Diag 内部被吞并计数。 */
+    /**
+     * Diag 的输出通道（日志模型 v2）。
+     *
+     * <p>v1 这里写的是 {@code logw} —— 因为「WARN 必定落盘」。代价是每条 evt2/probe
+     * 都变成黄色警告（一天 1 万条），「只看重要」等于不过滤。
+     * 现在走独立的诊断通道：级别照实（TRACE→DEBUG），是否落盘由诊断开关决定，
+     * 不参与业务日志的统计与保留配额。
+     */
     public void diagLine(int lv, String line) {
-        try { logw(line); } catch (Throwable ignored) {}
+        try {
+            int l = lv <= 2 ? LV_INFO : (lv == 3 ? LogRec.LV_WARN : LogRec.LV_ERR);
+            logevt(l, LogRec.CH_DIAG, null, null, line);
+        } catch (Throwable ignored) {}
     }
 
     /** F0：由入口调用，输出 Hook 生命周期表 + 周期汇总。 */
@@ -7822,7 +7782,9 @@ public final class TGAutoSignCore {
                 }
                 if (pl.buttons.isEmpty()) return;
             }
-            jlog("[面板] 更新 uid="+did+" msg="+mid+" 回调按钮="+pl.buttons.size());
+            // 2026-12-31 v2：面板刷新是内部机制，不是「发生了一件事」——
+            // 降为 DEBUG（默认不落盘），否则每个 bot 每次刷新都是一行 INFO（实测一天上千条）。
+            logd("[面板] 更新 uid="+did+" msg="+mid+" 回调按钮="+pl.buttons.size());
             // 改革：先看有没有条目正等这个 did 的面板（前置命令刚发出），有就立即点按钮
             onPanelRefreshedForWaiting(did, account);
             if (inWindowOf(account) || inMissBackTimeOf(account)) fireLiveSign(did, account); else logOnce("panelwin_out:" + did, LV_DEBUG, "[面板] 窗口外且非补签时段，不触发补签 uid=" + did);
@@ -11637,6 +11599,42 @@ public final class TGAutoSignCore {
             logChip(act, chips, "全部", new Runnable() { @Override public void run() { logFilter = LV_DEBUG; logShowDebug = true; refreshLog(); } });
             logChip(act, chips, "只看重要", new Runnable() { @Override public void run() { logFilter = LV_WARN; logShowDebug = false; refreshLog(); } });
             logChip(act, chips, "只看错误", new Runnable() { @Override public void run() { logFilter = LV_ERR; logShowDebug = false; refreshLog(); } });
+            // ── 通道 / 时间范围 / 诊断开关（日志模型 v2，2026-12-31）──
+            // 点一下循环切换，不弹窗：日志页已经够满，弹窗叠弹窗正是历史卡顿的来源之一。
+            final TextView[] chanH = new TextView[1];
+            final TextView[] rangeH = new TextView[1];
+            final TextView[] diagH = new TextView[1];
+            chanH[0] = logChip(act, chips, logChanLabel(), "layers", Theme.termMuted(act),
+                    new Runnable() { @Override public void run() {
+                        logChan = logChan < 0 ? LogRec.CH_BIZ
+                                : (logChan == LogRec.CH_BIZ ? LogRec.CH_SYS
+                                : (logChan == LogRec.CH_SYS ? LogRec.CH_DIAG
+                                : (logChan == LogRec.CH_DIAG ? LogRec.CH_LEGACY : -1)));
+                        if (chanH[0] != null) chanH[0].setText(logChanLabel());
+                        logRendered = 0;
+                        refreshLog();
+                    } });
+            rangeH[0] = logChip(act, chips, logRangeLabel(), "clock", Theme.termCyan(act),
+                    new Runnable() { @Override public void run() {
+                        logRange = (logRange + 1) % 4;
+                        if (rangeH[0] != null) rangeH[0].setText(logRangeLabel());
+                        logRendered = 0;
+                        refreshLog();
+                    } });
+            diagH[0] = logChip(act, chips, logDiagLabel(), "pulse",
+                    diagLogOn() ? Theme.termGreen(act) : Theme.termMuted(act),
+                    new Runnable() { @Override public void run() {
+                        final boolean on = !diagLogOn();
+                        try {
+                            prefs.edit().putBoolean(KEY_DIAG_LOG, on).commit();
+                        } catch (Throwable ignored) {}
+                        if (diagH[0] != null) {
+                            diagH[0].setText(logDiagLabel());
+                            diagH[0].setTextColor(on ? Theme.termGreen(act) : Theme.termMuted(act));
+                        }
+                        toast(on ? Lang.tr("已开启诊断日志：evt2 / 探针 / 钩子表会写入文件，排障完请关掉")
+                                 : Lang.tr("已关闭诊断日志"));
+                    } });
             logChip(act, chips, "回到最新", "chevron-u", Theme.termCyan(act), new Runnable() { @Override public void run() { jumpLogNewest(); } });
             final String[] targetNames = collectTargetNames();
             logChip(act, chips, logTarget.length() == 0 ? Lang.tr("目标：全部") : Lang.tf("目标：{0}", logTarget), "target", Theme.termAmber(act), new Runnable() { @Override public void run() {
@@ -11695,7 +11693,9 @@ public final class TGAutoSignCore {
                 @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
                 @Override public void afterTextChanged(android.text.Editable s) {
                     logQuery = String.valueOf(s).trim();
-                    refreshLog();
+                    // 防抖 250ms：v1 每敲一个字就重读全部日志文件并全量翻译
+                    logSearchH.removeCallbacks(logSearchTask);
+                    logSearchH.postDelayed(logSearchTask, 250);
                 }
             });
             root.addView(q);
@@ -11864,6 +11864,49 @@ public final class TGAutoSignCore {
                     try { svv.fullScroll(android.view.View.FOCUS_UP); } catch (Throwable ignored) {}
                 } });
             } catch (Throwable ignored) {}
+        }
+
+        /** 时间范围 → 起始毫秒（0 = 不限）。 */
+        private long logSinceMs() {
+            if (logRange >= 3) return 0L;
+            int daysAgo = logRange == 0 ? 0 : (logRange == 1 ? 1 : 2);
+            java.util.Calendar c = java.util.Calendar.getInstance();
+            c.add(java.util.Calendar.DAY_OF_MONTH, -daysAgo);
+            c.set(java.util.Calendar.HOUR_OF_DAY, 0);
+            c.set(java.util.Calendar.MINUTE, 0);
+            c.set(java.util.Calendar.SECOND, 0);
+            c.set(java.util.Calendar.MILLISECOND, 0);
+            return c.getTimeInMillis();
+        }
+
+        /** 通道芯片文案。 */
+        private String logChanLabel() {
+            switch (logChan) {
+                case LogRec.CH_BIZ:  return Lang.tf("通道：{0}", Lang.tr("业务"));
+                case LogRec.CH_SYS:  return Lang.tf("通道：{0}", Lang.tr("运维"));
+                case LogRec.CH_DIAG: return Lang.tf("通道：{0}", Lang.tr("诊断"));
+                case LogRec.CH_LEGACY: return Lang.tf("通道：{0}", Lang.tr("历史"));
+                default:             return Lang.tr("通道：全部");
+            }
+        }
+
+        /** 范围芯片文案。 */
+        private String logRangeLabel() {
+            switch (logRange) {
+                case 0:  return Lang.tr("范围：今天");
+                case 1:  return Lang.tr("范围：近 2 天");
+                case 2:  return Lang.tr("范围：近 3 天");
+                default: return Lang.tr("范围：全部");
+            }
+        }
+
+        /** 诊断日志开关（evt2 / probe / hook 表落盘）。 */
+        private boolean diagLogOn() {
+            try { return prefs.getBoolean(KEY_DIAG_LOG, false); } catch (Throwable t) { return false; }
+        }
+
+        private String logDiagLabel() {
+            return diagLogOn() ? Lang.tr("诊断日志：开") : Lang.tr("诊断日志：关");
         }
 
         private List<LogLine> logViewCache = new ArrayList<LogLine>();
@@ -12078,7 +12121,7 @@ public final class TGAutoSignCore {
                 java.text.SimpleDateFormat dayFmt = new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US);
                 for (int i = show.size() - 1; i >= 0; i--) {     // 最新 -> 最旧
                     LogLine l = show.get(i);
-                    String[] pp = plainLogParts(String.valueOf(l.msg));
+                    String[] pp = plainParts(l);
                     String fk = (pp != null && pp.length > 3) ? pp[3] : null;
                     if (fk == null) { out.add(l); continue; }
                     // D: 前缀 = 按天折叠（跨天重新计数，避免"×90"失去时间感）
@@ -12112,7 +12155,7 @@ public final class TGAutoSignCore {
                 // 而 renderLog 要对**读进来的每一行**跑一次易懂档翻译过滤
                 // （即使最终只显示几百行），2 万行就是 2 万次字符串扫描 + 正则。
                 // 8000 行足够覆盖"翻几屏 + 加载更多"的实际使用。
-                final List<LogLine> got = mergedLog(8000);
+                final List<LogLine> got = mergedLog(logSinceMs(), logRange >= 2 ? 20000 : (logRange == 1 ? 12000 : 8000));
                 mainHandler.post(new Runnable() { @Override public void run() { renderLog(got); } });
             } });
         }
@@ -12125,9 +12168,20 @@ public final class TGAutoSignCore {
                 int errs = 0, warns = 0;
                 String qq = logQuery.toLowerCase(Locale.US);
                 String tf = logTarget;
+                final long since = logSinceMs();
+                int cBiz = 0, cSys = 0, cDiag = 0, cLegacy = 0;
                 for (LogLine l : all) {
-                    if (l.lv == LV_ERR) errs++;
-                    else if (l.lv == LV_WARN) warns++;
+                    if (since > 0 && l.ts < since) continue;
+                    if (l.rec.chan == LogRec.CH_BIZ) cBiz++;
+                    else if (l.rec.chan == LogRec.CH_DIAG) cDiag++;
+                    else if (l.rec.chan == LogRec.CH_LEGACY) cLegacy++;
+                    else cSys++;
+                    // 级别统计只算业务/运维：诊断流不是「问题」，历史流的级别语义是坏的
+                    if (l.rec.chan != LogRec.CH_DIAG && l.rec.chan != LogRec.CH_LEGACY) {
+                        if (l.lv == LV_ERR) errs++;
+                        else if (l.lv == LV_WARN) warns++;
+                    }
+                    if (logChan >= 0 && l.rec.chan != logChan) continue;
                     // 易懂档：**不按级别过滤**（2026-10-03 修"首页有、日志页没有"）。
                     // 级别是给详细档的分档工具；易懂档的过滤靠 plainLogParts 的
                     // 翻译结果（译不出来的返回 null，已在上面跳过）。
@@ -12144,7 +12198,7 @@ public final class TGAutoSignCore {
                     // 易懂档：译不出人话的条目直接不参与分页（2026-10-03）。
                     // 以前只在渲染时 return，空条目照样占"已载入 N 条"的名额，
                     // 首屏 400 条里常常一大半是看不见的，用户以为日志很少。
-                    if (logPlain && plainLogParts(String.valueOf(l.msg)) == null) continue;
+                    if (logPlain && plainParts(l) == null) continue;
                     if (tf.length() > 0) {
                         String lm = String.valueOf(l.msg);
                         if (lm.indexOf(tf) < 0) {
@@ -12170,9 +12224,16 @@ public final class TGAutoSignCore {
                     span = " · 时间 " + new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date(all.get(0).ts))
                             + " 起 " + all.size() + " 条";
                 }
-                if (logStat != null) logStat.setText(Lang.tf("错误 {0} · 警告 {1}{2}", errs, warns, span)
-                        + Lang.tf(" · 已载入 {0} / 共 {1} 条", n, show.size())
-                        + (show.size() > n ? Lang.tr("（点下方按钮继续）") : ""));
+                if (logStat != null) {
+                    StringBuilder st = new StringBuilder();
+                    st.append(Lang.tf("业务 {0} · 运维 {1} · 诊断 {2}", cBiz, cSys, cDiag));
+                    if (cLegacy > 0) st.append(Lang.tf(" · 历史 {0}", cLegacy));
+                    st.append(Lang.tf(" ｜ 错误 {0} · 警告 {1}", errs, warns));
+                    st.append(span);
+                    st.append(Lang.tf(" · 已载入 {0} / 共 {1} 条", n, show.size()));
+                    if (show.size() > n) st.append(Lang.tr("（点下方按钮继续）"));
+                    logStat.setText(st.toString());
+                }
             } catch (Throwable t) {
                 try { loge("日志页刷新失败: " + t); } catch (Throwable ignored) {}
             }
@@ -12184,7 +12245,7 @@ public final class TGAutoSignCore {
         private void logRowAt(LinearLayout parent, LogLine li) {
             String fk = null;
             try {
-                String[] pp = logPlain ? plainLogParts(String.valueOf(li.msg)) : null;
+                String[] pp = logPlain ? plainParts(li) : null;
                 fk = (pp != null && pp.length > 3) ? pp[3] : null;
             } catch (Throwable ignored) {}
             Integer fc = (fk == null) ? null : logFoldCnt.get(fk);
@@ -12200,7 +12261,7 @@ public final class TGAutoSignCore {
             String plainIcon = null;
             String plainSem = null;
             if (logPlain) {
-                String[] pp = plainLogParts(l.msg);
+                String[] pp = plainParts(l);
                 if (pp == null) return;
                 plainIcon = pp[0];
                 body = pp[1];
@@ -12313,7 +12374,7 @@ public final class TGAutoSignCore {
         private void clearLogNow() {
             int deleted = 0;
             try {
-                synchronized (logBuffer) { logBuffer.clear(); diskQueue.clear(); }
+                LOGS.clear();
                 java.io.File dir = logDir();
                 if (dir != null) {
                     java.io.File[] fs = dir.listFiles();
@@ -13925,7 +13986,7 @@ public final class TGAutoSignCore {
         final int savedTheme = THEME_MODE;
         SHOT_MASK = true;
         shotNameMap.clear(); shotNameSeq = 0;
-        try { synchronized (logBuffer) { SHOT_LOG_CUTOFF = logBuffer.size(); } } catch (Throwable ignored) {}
+        try { SHOT_LOG_CUTOFF = LOGS.recent(LogStore.RING_MAX).size(); } catch (Throwable ignored) {}
         shotTable = shotScrubTable();   // 先建脱敏表，再截断日志
         // 2026-10-04：从 3 页扩到 7 页。
         //   起因：1.6.3 这轮把界面整体重做（菜单分组卡片、编辑目标外置标签、
@@ -15424,12 +15485,13 @@ public final class TGAutoSignCore {
             body.setPadding(dp(6), dp(4), dp(6), dp(4));
             // 取最近若干条（易懂档翻译后的）
             StringBuilder sb = new StringBuilder();
-            synchronized (logBuffer) {
+            {
+                java.util.List<LogRec> tail = LOGS.recent(400);
                 int cnt = 0;
-                for (int i = logBuffer.size() - 1; i >= 0 && cnt < 25; i--) {
-                    LogLine l = logBuffer.get(i);
+                for (int i = tail.size() - 1; i >= 0 && cnt < 25; i--) {
+                    LogLine l = new LogLine(tail.get(i));
                     if (logPlain) {
-                        String[] pp = plainLogParts(String.valueOf(l.msg));
+                        String[] pp = plainParts(l);
                         if (pp == null) continue;
                         sb.append(new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
                                         .format(new java.util.Date(l.ts)))
@@ -16879,6 +16941,27 @@ public final class TGAutoSignCore {
             plainCache.put(m, res == null ? new String[0] : res);
         } catch (Throwable ignored) {}
         return res;
+    }
+
+    /**
+     * 易懂档的一条：优先按**事件码**出话术，老式文本才走关键词翻译。
+     *
+     * <p>返回 {@code {图标名, 文案, 语义, 折叠键}}；null = 不进易懂档。
+     * 事件码是 v2 的主路径（{@link LogSay}），关键词翻译只服务历史调用点。
+     */
+    private String[] plainParts(LogLine l) {
+        if (l == null) return null;
+        try {
+            String evt = l.rec.evt;
+            if (evt != null && evt.length() > 0) {
+                String h = LogSay.human(evt);
+                if (h == null) return null;
+                String ic = LogSay.icon(evt);
+                String fk = "e:" + evt + "|" + l.rec.acc + "|" + l.rec.tgt;
+                return new String[]{ic == null ? "" : ic, h, LogSay.sem(evt), fk};
+            }
+        } catch (Throwable ignored) {}
+        return plainLogParts(String.valueOf(l.msg));
     }
 
     /** 翻译结果缓存：key = 原始日志文本，value = 结果（空数组表示"译不出/该隐藏"）。 */
@@ -21563,7 +21646,8 @@ public final class TGAutoSignCore {
                 try { syncNow(true); } catch (Throwable ignored) {}
                 toast(_cfgSaveOk ? Lang.tr("设置已保存")
                                 : Lang.tr("设置保存失败：写盘出错，请检查存储空间"));
-                jlog("设置更新: 关键词=" + LEARN_KEYWORDS + " 重试上限=" + RETRY_LIMIT + " 唤醒命令=" + WAKE_CMD + " 窗口=" + WINDOW + " 定时=" + (TIMER_ENABLED ? "开" : "关")
+                logevt(LV_OK, LogRec.CH_BIZ, LogSay.EV_CFG_SAVE, "acc=" + currentAccount(),
+                       "设置更新: 关键词=" + LEARN_KEYWORDS + " 重试上限=" + RETRY_LIMIT + " 唤醒命令=" + WAKE_CMD + " 窗口=" + WINDOW + " 定时=" + (TIMER_ENABLED ? "开" : "关")
                         + " 自动判定=" + (JUDGE_ENABLED ? "开" : "关") + " 宽松模式=" + (LOOSE_MODE ? "开" : "关") + " 间隔=" + GAP_MIN + " 错过补签=" + (MISS_BACK ? "开" : "关") + " 补签截止=" + String.format("%02d:%02d", MISS_DEADLINE / 60, MISS_DEADLINE % 60)
                     + " 按钮学习=" + (AUTO_LEARN ? "开" : "关") + " 网络学习=" + (AUTO_LEARN_NET ? "开" : "关"));
             });
@@ -22104,7 +22188,9 @@ public final class TGAutoSignCore {
 
     /** 命令路径诊断（写 run 日志，用警告级别保证不被降噪丢掉）。 */
     private void diagCmd(String msg) {
-        try { jlog(3, "[命令清理] " + msg); } catch (Throwable ignored) {}
+        // 2026-12-31 v2：命令清理属内部细节（v1 一天 509 条，且全被 guessLevel 判成 WARN），
+        // 降为 DEBUG；真需要时打开「记录调试日志」即可。
+        try { logd("[命令清理] " + msg); } catch (Throwable ignored) {}
     }
 
     /**
@@ -22966,7 +23052,8 @@ public final class TGAutoSignCore {
             ConfigStore.Report rep = ConfigStore.exportBackup(appContext);
             if (!rep.ok) { loge("自动备份失败: " + rep.message); return false; }
             prefs.edit().putString(kBackupDay(), today).apply();
-            jlog("[备份] 已生成 " + rep.path);
+            logevt(LV_OK, LogRec.CH_BIZ, LogSay.EV_BACKUP, "path=" + rep.path,
+                   "[备份] 已生成 " + rep.path);
             pruneBackups(BACKUP_KEEP);
             return true;
         } catch (Throwable t) { noteSwallowed("doAutoBackup", t); return false; }
@@ -23114,15 +23201,32 @@ public final class TGAutoSignCore {
                 if (tl.isEmpty()) sb.append("(无目标)\n");
             } catch (Throwable t) { sb.append("(读取失败: ").append(t).append(")\n"); }
             sb.append("------------------------------\n");
-            int errs = 0, warns = 0;
-            for (LogLine l : all) { if (l.lv == LV_ERR) errs++; else if (l.lv == LV_WARN) warns++; }
+            int errs = 0, warns = 0, cBiz = 0, cSys = 0, cDiag = 0;
+            for (LogLine l : all) {
+                if (l.rec.chan == LogRec.CH_DIAG) { cDiag++; continue; }
+                if (l.rec.chan == LogRec.CH_BIZ) cBiz++; else cSys++;
+                if (l.lv == LV_ERR) errs++; else if (l.lv == LV_WARN) warns++;
+            }
+            sb.append("日志: 业务 ").append(cBiz).append(" · 运维 ").append(cSys)
+              .append(" · 诊断 ").append(cDiag)
+              .append("（诊断开关=").append(diagLogOn() ? "开" : "关").append("）\n");
             sb.append("错误 ").append(errs).append(" 条 · 警告 ").append(warns).append(" 条\n");
             sb.append("===== 错误/警告 =====").append("\n");
             int cnt = 0;
             for (LogLine l : all) {
+                if (l.rec.chan == LogRec.CH_DIAG) continue;   // 诊断流水不是「问题」，不进错误/警告表
                 if (l.lv != LV_ERR && l.lv != LV_WARN) continue;
                 sb.append(l.flat()).append("\n");
                 if (++cnt >= 60) break;
+            }
+            // 最近业务动态：只取业务通道最后 40 条，帮排查时一眼看到「今天到底发生什么」
+            sb.append("\n===== 最近业务动态 =====").append("\n");
+            int bcnt = 0;
+            for (int i = all.size() - 1; i >= 0 && bcnt < 40; i--) {
+                LogLine l = all.get(i);
+                if (l.rec.chan != LogRec.CH_BIZ) continue;
+                sb.append(l.flat()).append("\n");
+                bcnt++;
             }
             sb.append("===== 最近 50 条 =====").append("\n");
             int from = Math.max(0, all.size() - 50);
@@ -23140,25 +23244,36 @@ public final class TGAutoSignCore {
 
     private void doExportLog(Activity act) {
             try {
-                List<LogLine> all = mergedLog(4000);
+                // 范围跟随日志页当前的「范围」芯片；上限按范围给足，
+                // 不再出现「页面看得到、导出的文件里没有」（v1 是 8000 vs 4000 两套口径）。
+                final long since = logSinceMs();
+                List<LogLine> all = mergedLog(since, logRange >= 2 ? 20000 : 12000);
                 if (all.isEmpty()) { toast("暂无日志可导出"); return; }
                 // 2026-10-06 降噪：导出默认**不含 [调试]**。
                 // 实测原导出 2575 行里 825 行是 [调试]（32%），
                 // 淹没了真正的错误/警告。需要全量时打开「记录调试日志」。
                 boolean debugToDisk = false;
                 try { debugToDisk = prefs.getBoolean("jmb_log_debug_disk", false); } catch (Throwable ignored) {}
-                int kept = 0, dropped = 0;
-                StringBuilder sb = new StringBuilder();
+                final boolean diagOn = diagLogOn();
+                int kept = 0, dropped = 0, cBiz = 0, cSys = 0, cDiag = 0;
                 for (LogLine l : all) {
+                    if (!diagOn && l.rec.chan == LogRec.CH_DIAG) { dropped++; continue; }
                     if (!debugToDisk && l.lv == LV_DEBUG) { dropped++; continue; }
                     kept++;
+                    if (l.rec.chan == LogRec.CH_BIZ) cBiz++;
+                    else if (l.rec.chan == LogRec.CH_DIAG) cDiag++;
+                    else cSys++;
                 }
+                StringBuilder sb = new StringBuilder();
                 sb.append("TGAutoSign v").append(UpdateChecker.VERSION_NAME)
                   .append("  宿主=").append(safePkg())
                   .append("  当前账号=").append(accountLabel(currentAccount()))
                   .append("  目标=").append(acctTargetCount(currentAccount()))
                   .append("  导出=").append(DateUtils.nowHms())
                   .append("  行数=").append(kept)
+                  .append("  范围=").append(logRangeLabel().replace("范围：", ""))
+                  .append("  通道 业务=").append(cBiz).append(" 运维=").append(cSys)
+                  .append(" 诊断=").append(cDiag)
                   // ── 2026-10-09 措辞修正 ──
                   // 原句「已滤掉 N 条调试日志」会让用户以为"还有 N 条问题没给我看"。
                   // 实际上那是**内部实现细节**（心跳、尺寸计算、缓存命中之类），
@@ -23167,6 +23282,7 @@ public final class TGAutoSignCore {
                   .append(dropped > 0 ? ("  （另有 " + dropped + " 条内部细节已略去，那类内容不影响使用）") : "")
                   .append('\n');
                 for (LogLine l : all) {
+                    if (!diagOn && l.rec.chan == LogRec.CH_DIAG) continue;
                     if (!debugToDisk && l.lv == LV_DEBUG) continue;
                     sb.append(l.flat()).append('\n');
                 }
@@ -24326,13 +24442,15 @@ public final class TGAutoSignCore {
                     // 2026-10-04：需确认时先进待确认池，用户确认才进目标列表。
                     if (buttonLearnNeedsConfirm(did, t, new String(data, "UTF-8"), panelContext(did))) {
                         if (pendingConfirmAdd(currentAccount(), did, t)) {
-                            jlog("【按钮·结构·待确认】uid=" + did + " -> " + t + "（未确认，暂不加入）");
+                            logevt(LV_INFO, LogRec.CH_BIZ, LogSay.EV_LEARN_PENDING, "uid=" + did,
+                                   "【按钮·结构·待确认】uid=" + did + " -> " + t + "（未确认，暂不加入）");
                         }
                         return;
                     }
                     int msgId = resolveMsgIdFromEnterView(enterView);
                     learnCallback(did, t, data, buttonHash(button), msgId);
-                    jlog("【按钮·结构】回调学习 uid=" + did + " text=" + t + " msg_id=" + msgId);
+                    logevt(LV_OK, LogRec.CH_BIZ, LogSay.EV_LEARN_BTN, "uid=" + did + " text=" + t,
+                           "【按钮·结构】回调学习 uid=" + did + " text=" + t + " msg_id=" + msgId);
                 } else {
                     logd("[按钮·结构] uid=" + did + " text=" + t + "（无回调 data，跳过）");
                 }
@@ -25590,7 +25708,8 @@ public final class TGAutoSignCore {
                 String hit = vd.hitWord;
                 if (v == SignLogic.V_SIGNED) {
                     // 2026-10-28 P2：同样带来源 + 原文片段，便于逐案回溯
-                    logw("【回复判定】" + did + " 命中「" + hit + "」→ 计入已签（锚点B）"
+                    logevt(LV_OK, LogRec.CH_BIZ, LogSay.EV_SIGN_OK, "did=" + did + " hit=" + hit,
+                           "【回复判定】" + did + " 命中「" + hit + "」→ 计入已签（锚点B）"
                          + "｜原文: " + clip(text, 60));
                     markSigned(prefix, id, "命中「" + hit + "」");
                     clearPendingConfirm(prefix, id);
@@ -25598,7 +25717,8 @@ public final class TGAutoSignCore {
                     return;
                 }
                 if (v == SignLogic.V_FAILED) {
-                    jlog("【回复判定】" + did + " 命中失败词「" + hit + "」→ 判定未成功: " + clip(text, 40));
+                    logevt(LV_WARN, LogRec.CH_BIZ, LogSay.EV_SIGN_FAIL, "did=" + did + " hit=" + hit,
+                           "【回复判定】" + did + " 命中失败词「" + hit + "」→ 判定未成功: " + clip(text, 40));
                     markResultCode(prefix, id, SignLogic.R_FAILED);
                     // 与长消息链（onUpdateProcessed 的失败分支）同口径：
                     // 失败要记连续失败天数、撤销已签、按退避安排重试 ——
@@ -25689,7 +25809,8 @@ public final class TGAutoSignCore {
             // 界面提示「有回复需要你确认」→ 用户被迫去点一遍。
             // 已经签上了就不该再让他为同一个目标的后续噪声做判断。
             if (signedTodayProtected(prefix, id, "回复认不出")) return;
-            jlog("【回复判定】" + did + " 回复认不出，已记录一条（可去「设置 → 回复判定词」补词）："
+            logevt(LV_WARN, LogRec.CH_BIZ, LogSay.EV_JUDGE_UNKNOWN, "did=" + did,
+                   "【回复判定】" + did + " 回复认不出，已记录一条（可去「设置 → 回复判定词」补词）："
                  + clip(text, 60));
             try {
                 io.github.wlmosv_png.tgautosign.judge.UnkPool.add(
@@ -26580,7 +26701,8 @@ public final class TGAutoSignCore {
                         //
                         // 2026-09-28：原来只写日志，界面上毫无体现 —— 用户只看到"等待"，
                         // 看不出是这个原因。现在落到归类 judge_off，界面显式标注。
-                        logw("【回复判定】自动判定已关闭，本次回复只记录不判定: " + clip(replyText, 50)
+                        logevt(LV_INFO, LogRec.CH_BIZ, LogSay.EV_JUDGE_OFF, "did=" + did,
+                               "【回复判定】自动判定已关闭，本次回复只记录不判定: " + clip(replyText, 50)
                              + "（如需自动判成败，去 设置 → 判定机器人回复 → 打开「自动判定成功 / 失败」）");
                         for (Map<String, Object> m : judgeTargets) {
                             if (entryDid(m) != did) continue;

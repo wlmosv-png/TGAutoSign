@@ -8,112 +8,154 @@ import java.util.Comparator;
 import java.util.List;
 
 /**
- * 运行日志的落盘与保留（2026-12-12 运行日志审计修复）。
+ * 运行日志的落盘与保留（2026-12-12 首版，2026-12-31 日志模型 v2 扩展为**分通道**）。
  *
- * <p>命名：{@code run-YYYYMMDD.log} 为当日主文件；当日写满 {@link #SEGMENT_BYTES} 后
- * 主文件轮转为 {@code run-YYYYMMDD-1.log}，再满则依次下推 -2/-3…。
+ * <p>命名：
+ * <ul>
+ *   <li>{@code biz-YYYYMMDD.log} —— 业务流（{@link LogRec#CH_BIZ}）</li>
+ *   <li>{@code sys-YYYYMMDD.log} —— 运维流（{@link LogRec#CH_SYS}）</li>
+ *   <li>{@code diag-YYYYMMDD.log} —— 诊断流（{@link LogRec#CH_DIAG}，默认不落盘）</li>
+ * </ul>
+ * 当日主文件写满 {@link LogPolicy#segmentBytes} 后轮转为 {@code <prefix>-YYYYMMDD-1.log}，
+ * 再满依次下推；单日分片上限与保留天数由 {@link LogPolicy} 给定。
  *
- * <p>本类只做文件管理，不依赖 Android，纯 JVM 可测 —— 因此轮转与保留策略
- * 可以由单测直接验证（修复前这两块逻辑藏在 TGAutoSignCore 内部，无法覆盖）。
+ * <p>历史兼容：v1 的文件名是 {@code run-YYYYMMDD[-N].log}，仍然被识别、可读，
+ * 但不再写入。{@link #appendDisk(File, String, List)} 保留为旧签名（写 {@code run-}），
+ * 仅供历史测试与迁移期使用。
  *
- * <p>修复的两处缺陷（均有真机日志证据，见 docs/AUDIT-174-RUNTIME-STABILITY.md）：
+ * <p>本类只做文件管理，不依赖 Android，纯 JVM 可测。
+ *
+ * <p>历史缺陷（保留记录，勿回退）：
  * <ol>
- *   <li><b>每日分片上限太小</b>：旧实现只保留 3 个分片（-1/-2/-3），第 4 次轮转
- *       直接把当日最早的分片删掉。实测 2026-12-12 当天产生 4 个分片，
- *       00:00–01:30 的记录被整体丢弃 —— 恰好丢掉「跨日之后」这段最需要审计的窗口。
- *       现在保留 {@link #MAX_SEGMENTS_PER_DAY} 个分片。</li>
- *   <li><b>清理按文件名排序</b>：旧实现用 {@code String.compareTo} 排序，
- *       而 {@code '-'(45) < '.'(46)}，导致 {@code run-YYYYMMDD-1.log} 排在
- *       {@code run-YYYYMMDD.log} **之前**。文件超过保留数时，被删的是最**新**的
- *       分片，而更老的日期反而被留下。现在按「日期 + 分片号」排序，删最旧。</li>
+ *   <li>每日分片上限太小：旧实现只留 3 片，第 4 次轮转把当日最早的分片删掉
+ *       （2026-12-12 实测丢掉 00:00–01:30）。现在按通道给 4～6 片。</li>
+ *   <li>清理按文件名排序：{@code '-'(45) < '.'(46)} 使 {@code -1} 排在主文件**之前**，
+ *       超量时删的是最**新**的分片。现在按「日期 + 分片号」排序。</li>
  * </ol>
  */
 public final class LogRotation {
 
-    /** 单个分片的大小上限。与修复前一致，不改动。 */
+    /** 旧版单分片上限（v1 兼容签名使用）。 */
     public static final long SEGMENT_BYTES = 512L * 1024L;
 
-    /** 单日最多保留的分片数（主文件 + 轮转分片）。修复前等价于 3。 */
+    /** 旧版单日分片数（v1 兼容签名使用）。 */
     public static final int MAX_SEGMENTS_PER_DAY = 6;
 
-    /** 目录里最多保留的日志文件总数（跨天）。修复前等价于 7。 */
+    /** 旧版目录文件总数上限（{@link #pruneLogs} 使用）。 */
     public static final int MAX_KEEP_FILES = 7;
+
+    /** v1 文件名前缀。 */
+    public static final String LEGACY_PREFIX = "run";
 
     private LogRotation() { }
 
-    /** 是否为本模块的日志文件名（run.log / run-*.log）。与 TGAutoSignCore 原有判据一致。 */
+    /** 是否为本模块的日志文件名（run.log / run-*.log / biz-* / sys-* / diag-*）。 */
     public static boolean isLogFileName(String n) {
         if (n == null) return false;
         if (!n.endsWith(".log")) return false;
-        return n.equals("run.log") || n.startsWith("run-") || n.startsWith("run.");
+        return n.equals("run.log") || n.startsWith("run-") || n.startsWith("run.")
+                || n.startsWith("biz-") || n.startsWith("sys-") || n.startsWith("diag-");
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    //  写入
+    // ══════════════════════════════════════════════════════════════
+
+    /**
+     * 旧签名（写 {@code run-}）：保留给历史测试与迁移期调用。
+     *
+     * @deprecated 新代码请用 {@link #appendDisk(File, int, String, List)}。
+     */
+    @Deprecated
+    public static void appendDisk(File dir, String day, List<String> batch) {
+        append(dir, LEGACY_PREFIX, day, batch, SEGMENT_BYTES, MAX_SEGMENTS_PER_DAY, -1);
     }
 
     /**
-     * 把一批日志追加到当日文件；写满则轮转。
+     * 按通道追加一批日志；写满则轮转，随后清理该通道过期文件。
      *
-     * <p>写失败必须可观察（Diag 计数），不能静默假装成功。
+     * @param chan  {@link LogRec#CH_BIZ} / {@link LogRec#CH_SYS} / {@link LogRec#CH_DIAG}
+     * @param day   yyyyMMdd
      */
-    public static void appendDisk(File dir, String day, List<String> batch) {
+    public static void appendDisk(File dir, int chan, String day, List<String> batch) {
+        String prefix = LogPolicy.prefix(chan);
+        append(dir, prefix, day, batch, LogPolicy.segmentBytes(chan),
+                LogPolicy.maxSegments(chan), LogPolicy.keepDays(chan));
+    }
+
+    private static void append(File dir, String prefix, String day, List<String> batch,
+                               long segBytes, int maxSeg, int keepDays) {
         try {
             if (dir == null || batch == null || batch.isEmpty()) return;
-            File cur = new File(dir, "run-" + day + ".log");
-            if (cur.length() > SEGMENT_BYTES) {
-                rotate(dir, day);
-                cur = new File(dir, "run-" + day + ".log");
+            if (day == null || day.length() == 0) return;
+            if (!dir.exists()) dir.mkdirs();
+            File cur = new File(dir, prefix + "-" + day + ".log");
+            if (cur.length() > segBytes) {
+                rotate(dir, prefix, day, maxSeg);
+                cur = new File(dir, prefix + "-" + day + ".log");
             }
-            StringBuilder sb = new StringBuilder();
-            for (String s : batch) sb.append(s).append('\n');
+            StringBuilder sb = new StringBuilder(batch.size() * 96);
+            for (String s : batch) {
+                if (s == null) continue;
+                sb.append(s).append('\n');
+            }
+            if (sb.length() == 0) return;
             FileOutputStream os = new FileOutputStream(cur, true);
-            os.write(sb.toString().getBytes("UTF-8"));
-            os.close();
+            try {
+                os.write(sb.toString().getBytes("UTF-8"));
+            } finally {
+                try { os.close(); } catch (Throwable ignored) { }
+            }
             Diag.noteWriteOk();
-            pruneLogs(dir);
+            if (keepDays > 0) pruneChannel(dir, prefix, day, maxSeg, keepDays);
         } catch (Throwable t) {
             Diag.noteWriteFailure();
         }
     }
 
+    // ══════════════════════════════════════════════════════════════
+    //  轮转
+    // ══════════════════════════════════════════════════════════════
+
+    /** 旧签名：轮转 {@code run-} 前缀，单日 {@link #MAX_SEGMENTS_PER_DAY} 片。 */
+    public static void rotate(File dir, String day) {
+        rotate(dir, LEGACY_PREFIX, day, MAX_SEGMENTS_PER_DAY);
+    }
+
     /**
-     * 轮转：把最旧的分片丢掉，其余依次下推一位，主文件成为 -1。
+     * 轮转：丢掉最旧的分片，其余依次下推一位，主文件成为 {@code -1}。
      *
      * <p>顺序固定为「最旧 → 最新」：[-(max-1), …, -2, -1, 主文件]。
      * 先删最旧的 -(max-1)，再从高到低下推，避免 renameTo 撞上尚未移走的同名文件。
      */
-    static void rotate(File dir, String day) {
-        int max = MAX_SEGMENTS_PER_DAY;
-        File oldest = new File(dir, "run-" + day + "-" + (max - 1) + ".log");
-        if (oldest.exists()) oldest.delete();
-        for (int i = max - 1; i >= 1; i--) {
-            File dst = new File(dir, "run-" + day + "-" + i + ".log");
-            File src = (i == 1) ? new File(dir, "run-" + day + ".log")
-                                : new File(dir, "run-" + day + "-" + (i - 1) + ".log");
-            if (src.exists()) src.renameTo(dst);
-        }
+    public static void rotate(File dir, String prefix, String day, int maxSeg) {
+        try {
+            if (dir == null || day == null) return;
+            int max = maxSeg < 2 ? 2 : maxSeg;
+            File oldest = new File(dir, prefix + "-" + day + "-" + (max - 1) + ".log");
+            if (oldest.exists()) oldest.delete();
+            for (int i = max - 1; i >= 1; i--) {
+                File dst = new File(dir, prefix + "-" + day + "-" + i + ".log");
+                File src = (i == 1) ? new File(dir, prefix + "-" + day + ".log")
+                                    : new File(dir, prefix + "-" + day + "-" + (i - 1) + ".log");
+                if (src.exists()) src.renameTo(dst);
+            }
+        } catch (Throwable ignored) { }
     }
 
+    // ══════════════════════════════════════════════════════════════
+    //  保留 / 清理
+    // ══════════════════════════════════════════════════════════════
+
     /**
-     * 只保留最近 {@link #MAX_KEEP_FILES} 个日志文件，删掉更旧的。
+     * 旧签名：目录里最多保留 {@link #MAX_KEEP_FILES} 个日志文件（跨前缀统一计）。
      *
      * @return 实际删掉的文件数
      */
     public static int pruneLogs(File dir) {
         try {
-            File[] fs = dir.listFiles();
-            if (fs == null) return 0;
-            List<File> logs = new ArrayList<File>();
-            for (File f : fs) {
-                if (f != null && f.isFile() && isLogFileName(f.getName())) logs.add(f);
-            }
+            List<File> logs = logFiles(dir);
             if (logs.size() <= MAX_KEEP_FILES) return 0;
-            // 按「日期升序 → 分片号升序」排：主文件（0）比 -1 更旧，-1 比 -2 更新。
-            // 绝不能直接比文件名：'-'(45) < '.'(46) 会把 -1 排到主文件前面。
-            Collections.sort(logs, new Comparator<File>() {
-                @Override public int compare(File a, File b) {
-                    int c = segmentDate(a.getName()).compareTo(segmentDate(b.getName()));
-                    if (c != 0) return c;
-                    return Integer.compare(segmentNo(a.getName()), segmentNo(b.getName()));
-                }
-            });
             int removed = 0;
             for (int i = 0; i + MAX_KEEP_FILES < logs.size(); i++) {
                 if (logs.get(i).delete()) removed++;
@@ -124,30 +166,112 @@ public final class LogRotation {
         }
     }
 
-    /** 取文件名里的日期段（run-YYYYMMDD… → YYYYMMDD）；取不到返回空串（排在最前）。 */
+    /** 按通道清理：删掉超过保留天数的日期，以及单日超出分片上限的旧分片。 */
+    public static int pruneChannel(File dir, int chan, String todayCompact) {
+        return pruneChannel(dir, LogPolicy.prefix(chan), todayCompact,
+                LogPolicy.maxSegments(chan), LogPolicy.keepDays(chan));
+    }
+
+    private static int pruneChannel(File dir, String prefix, String todayCompact,
+                                    int maxSeg, int keepDays) {
+        try {
+            if (dir == null) return 0;
+            java.time.LocalDate today = DateUtils.parseCompact(todayCompact);
+            if (today == null) today = java.time.LocalDate.now();
+            File[] fs = dir.listFiles();
+            if (fs == null) return 0;
+            // 按日期分组
+            java.util.LinkedHashMap<String, List<File>> byDay =
+                    new java.util.LinkedHashMap<String, List<File>>();
+            for (File f : fs) {
+                if (f == null || !f.isFile()) continue;
+                String n = f.getName();
+                if (!n.startsWith(prefix + "-")) continue;
+                String d = segmentDate(n);
+                if (d.length() != 8) continue;
+                List<File> l = byDay.get(d);
+                if (l == null) { l = new ArrayList<File>(); byDay.put(d, l); }
+                l.add(f);
+            }
+            int removed = 0;
+            for (java.util.Map.Entry<String, List<File>> e : byDay.entrySet()) {
+                java.time.LocalDate d = DateUtils.parseCompact(e.getKey());
+                if (d == null) continue;
+                long age = java.time.temporal.ChronoUnit.DAYS.between(d, today);
+                List<File> l = e.getValue();
+                Collections.sort(l, new Comparator<File>() {
+                    @Override public int compare(File a, File b) {
+                        return Integer.compare(segmentNo(a.getName()), segmentNo(b.getName()));
+                    }
+                });
+                if (age >= keepDays) {
+                    for (File f : l) if (f.delete()) removed++;
+                    continue;
+                }
+                // 同一天超出分片上限：删最旧的少数
+                int over = l.size() - maxSeg;
+                for (int i = 0; i < over && i < l.size(); i++) {
+                    if (l.get(i).delete()) removed++;
+                }
+            }
+            return removed;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    //  枚举
+    // ══════════════════════════════════════════════════════════════
+
+    /** 目录内全部日志文件，按「日期升序 → 分片号升序」排列（最旧在前）。 */
+    public static List<File> logFiles(File dir) {
+        List<File> logs = new ArrayList<File>();
+        try {
+            if (dir == null) return logs;
+            File[] fs = dir.listFiles();
+            if (fs == null) return logs;
+            for (File f : fs) {
+                if (f != null && f.isFile() && isLogFileName(f.getName())) logs.add(f);
+            }
+            Collections.sort(logs, new Comparator<File>() {
+                @Override public int compare(File a, File b) {
+                    int c = segmentDate(a.getName()).compareTo(segmentDate(b.getName()));
+                    if (c != 0) return c;
+                    return Integer.compare(segmentNo(a.getName()), segmentNo(b.getName()));
+                }
+            });
+        } catch (Throwable ignored) { }
+        return logs;
+    }
+
+    /** 取文件名里的 8 位日期段（任意前缀；取不到返回空串，排在最前）。 */
     static String segmentDate(String name) {
-        int a = name.indexOf("run-");
-        if (a < 0) return "";
-        int b = a + 4;
-        StringBuilder sb = new StringBuilder();
-        for (int i = b; i < name.length() && i < b + 8; i++) {
+        if (name == null) return "";
+        int dash = name.indexOf('-');
+        if (dash < 0) return "";
+        int b = dash + 1;
+        if (b + 8 > name.length()) return "";
+        StringBuilder sb = new StringBuilder(8);
+        for (int i = b; i < b + 8; i++) {
             char c = name.charAt(i);
-            sb.append(Character.isDigit(c) ? c : '_');
+            if (!Character.isDigit(c)) return "";
+            sb.append(c);
         }
         return sb.toString();
     }
 
-    /** 分片号：主文件=0，run-YYYYMMDD-N.log=N。分片号越大越新。 */
+    /** 分片号：主文件=0，{@code <prefix>-YYYYMMDD-N.log}=N。分片号越大越新。 */
     static int segmentNo(String name) {
-        int a = name.indexOf("run-");
-        if (a < 0) return 0;
-        int b = a + 4;
-        // 先确认「run-」后面紧跟 8 位日期，再确认日期后是 '-'，否则不是分片文件
+        if (name == null) return 0;
+        int dash = name.indexOf('-');
+        if (dash < 0) return 0;
+        int b = dash + 1;
         if (b + 8 > name.length()) return 0;
         for (int i = b; i < b + 8; i++) {
             if (!Character.isDigit(name.charAt(i))) return 0;
         }
-        if (name.charAt(b + 8) != '-') return 0;          // 主文件在这里结束，分片号为 0
+        if (b + 8 >= name.length() || name.charAt(b + 8) != '-') return 0;   // 主文件
         int dot = name.indexOf('.', b + 8);
         if (dot < 0) return 0;
         String tail = name.substring(b + 9, dot);
