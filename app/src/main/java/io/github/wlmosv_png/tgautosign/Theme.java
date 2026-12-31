@@ -58,6 +58,7 @@ final class Theme {
      */
     static void freeze(Context c) {
         try {
+            if (frozen && freezeDepth > 0) { freezeDepth++; return; }   // 已在冻结期：直接计数
             // ── 2026-10-07 关键修复 ──
             // 旧实现是 `frozenVal = dark(c);` —— 而 dark() 在缓存过期时会走
             //   colorProbe → sampleScreenColor → target.draw(canvas)
@@ -76,12 +77,17 @@ final class Theme {
             } else {
                 frozenVal = dark(c);               // 进程内首次：无从避免
             }
+            freezeDepth++;
             frozen = true;
         } catch (Throwable ignored) {}
     }
 
+    /** 可嵌套：只有最外层 unfreeze 才真正解冻（2026-12-31 性能：页面构建里会嵌套调用）。 */
+    private static int freezeDepth = 0;
+
     static void unfreeze() {
-        frozen = false;
+        if (freezeDepth > 0) freezeDepth--;
+        if (freezeDepth <= 0) { freezeDepth = 0; frozen = false; }
     }
     private static boolean darkCacheVal = false;
 

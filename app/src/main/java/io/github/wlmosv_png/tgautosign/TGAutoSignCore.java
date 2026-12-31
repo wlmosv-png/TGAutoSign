@@ -10617,6 +10617,8 @@ public final class TGAutoSignCore {
 
     private View targetRow(LinearLayout parent, Map<String, Object> entry, String status, String action) {
         Context c = parent.getContext();
+        final String _rowPrefix = listPassPrefix != null ? listPassPrefix : accountPrefix();
+        final String _rowToday = listPassToday != null ? listPassToday : todayStr();
         long did = entryDid(entry);
         String id = entryId(entry);
         boolean cb = KIND_CB.equals(entryKind(entry));
@@ -10630,10 +10632,11 @@ public final class TGAutoSignCore {
         //   色调之外还保留"群"的区分：群用偏品红的绿/青（见 chatTint）
         String[] etype = entryTypeOf(entry);
         boolean isChat = !"bot".equals(etype[0]);
-        final boolean _isSignedRow = todayStr().equals(prefs.getString(kLast(accountPrefix(), id), ""));
+        final boolean _isSignedRow = _rowToday.equals(prefs.getString(kLast(_rowPrefix, id), ""));
         int accent = stateAccent(c, status, _isSignedRow, isChat);
         final int accentFinal = accent;
-        final boolean blocked = isBotBlocked(did);
+        final boolean blocked = listPassBlocked != null
+                ? listPassBlocked.contains(Long.valueOf(did)) : isBotBlocked(did);
         LinearLayout wrap = new LinearLayout(c);
         wrap.setOrientation(LinearLayout.HORIZONTAL);
         wrap.setGravity(Gravity.CENTER_VERTICAL);
@@ -10694,15 +10697,20 @@ public final class TGAutoSignCore {
         //   所以这里再要求「指令文本也相同」才算疑似重复。
         try {
             boolean dup = false;
-            if (!isFrozen(accountPrefix(), id)) {
-                String myText = entryText(entry);
-                for (Map<String, Object> om : targetsSnapshot()) {
-                    String oid = entryId(om);
-                    if (oid == null || oid.equals(id)) continue;
-                    if (!samePeerDid(entryDid(om), did)) continue;
-                    String ot = entryText(om);
-                    if (ot == null || myText == null || !ot.equals(myText)) continue;
-                    dup = true; break;
+            boolean _frzRow0 = listPassFrozen != null ? listPassFrozen.contains(id) : isFrozen(_rowPrefix, id);
+            if (!_frzRow0) {
+                if (listPassDup != null) {
+                    dup = listPassDup.contains(id);
+                } else {
+                    String myText = entryText(entry);
+                    for (Map<String, Object> om : targetsSnapshot()) {
+                        String oid = entryId(om);
+                        if (oid == null || oid.equals(id)) continue;
+                        if (!samePeerDid(entryDid(om), did)) continue;
+                        String ot = entryText(om);
+                        if (ot == null || myText == null || !ot.equals(myText)) continue;
+                        dup = true; break;
+                    }
                 }
             }
             if (dup) {
@@ -10710,7 +10718,7 @@ public final class TGAutoSignCore {
                 tl.addView(badgeChip(c, " 重复?", Theme.termPink(c), false));
             }
         } catch (Throwable ignored) {}
-        if (isFrozen(accountPrefix(), id)) {
+        if (listPassFrozen != null ? listPassFrozen.contains(id) : isFrozen(_rowPrefix, id)) {
             tl.addView(new android.widget.Space(c), new LinearLayout.LayoutParams(Theme.dp(c,4), 1));
             TextView fzChip = badgeChip(c, " 冻结", Theme.termAmber(c), false);
             android.graphics.drawable.Drawable fzIc = Icons.d(c, "pause", 10f, Theme.termAmber(c));
@@ -10790,7 +10798,7 @@ public final class TGAutoSignCore {
 
         /* 完成态动态图标：冻结/排除行跳过（已双重虚化，动画纯属干扰） */
         boolean _frozenRow = false;
-        try { _frozenRow = isFrozen(accountPrefix(), id) || isBotBlocked(did); } catch (Throwable _eFr) {}
+        try { _frozenRow = (listPassFrozen != null ? listPassFrozen.contains(id) : isFrozen(_rowPrefix, id)) || blocked; } catch (Throwable _eFr) {}
 
         if (!_frozenRow && stDone) {
             final int ISZ = 14;                              // 略大，动效才看得清
@@ -10844,7 +10852,7 @@ public final class TGAutoSignCore {
                             }
                         }
                     });
-                    va.start();
+                    bindRowAnimator(st, va);
                 }
             } else {
                 // ══ 指令：环形涟漪（信号发出 → 收回）══
@@ -10866,7 +10874,7 @@ public final class TGAutoSignCore {
                             rp.setProgress((Float) a.getAnimatedValue());
                         }
                     });
-                    va.start();
+                    bindRowAnimator(st, va);
                 }
             }
         }
@@ -10885,11 +10893,11 @@ public final class TGAutoSignCore {
         // 改前直接显示 last_ 的原文（"2026-10-03"）—— 用户看不出"这是哪天"，
         // 得自己在脑子里跟今天做减法，而且失败的目标完全看不到失败次数。
         // 现在：有失败优先说失败（那才是要你关注的），否则说"上次签到 N 天前"。
-        String lastT = prefs.getString(kLast(accountPrefix(), id), "");
+        String lastT = prefs.getString(kLast(_rowPrefix, id), "");
         {
             int failN = 0;
             // 2026-10-06 P3：同上，带跨天判断。
-            try { failN = stateStore.failStreak(accountPrefix(), id); } catch (Throwable ignored) {}
+            try { failN = stateStore.failStreak(_rowPrefix, id); } catch (Throwable ignored) {}
             String tail = null;
             int tailCol = Theme.termFaint(c);
             if (failN >= 2) {
@@ -10921,7 +10929,7 @@ public final class TGAutoSignCore {
         wrap.addView(row);
         // v1.5.7：冻结 或 所在 bot 被排除 → 整行虚化（两者视觉一致）
         boolean frozenRow = false;
-        try { frozenRow = isFrozen(accountPrefix(), id); } catch (Throwable ignored2) {}
+        try { frozenRow = listPassFrozen != null ? listPassFrozen.contains(id) : isFrozen(_rowPrefix, id); } catch (Throwable ignored2) {}
         if (blocked || frozenRow) {
             wrap.setAlpha(0.45f);
         }
@@ -11024,6 +11032,14 @@ public final class TGAutoSignCore {
     /** 目标页根容器与 tab 行（供高度动态计算）。 */
     private LinearLayout listRootBoxRef;
     private LinearLayout listTabBarRef;
+
+    /** 目标列表单次渲染的上下文（2026-12-31 性能：避免逐行重复 prefs 读取与 O(n²) 重复检测）。 */
+    private java.util.List<Map<String, Object>> listPassSnap = null;
+    private String listPassPrefix = null;
+    private String listPassToday = null;
+    private java.util.Set<String> listPassFrozen = null;
+    private java.util.Set<Long> listPassBlocked = null;
+    private java.util.Set<String> listPassDup = null;
 
     /** 目标列表当前的行容器（供筛选/排序原地刷新，不重建对话框）。 */
     private LinearLayout listRowsHost;
@@ -11162,6 +11178,12 @@ public final class TGAutoSignCore {
      */
 
     private void showMainMenu(Activity act) {
+        // 2026-12-31 性能：构建整页前钉住主题值，避免 colorProbe 卡顿（可嵌套冻结）。
+        try { Theme.freeze(act); } catch (Throwable ignored) {}
+        try { showMainMenuInner(act); } finally { try { Theme.unfreeze(); } catch (Throwable ignored) {} }
+    }
+
+    private void showMainMenuInner(Activity act) {
 
         long now0 = System.currentTimeMillis();
         // ── 2026-10-09 修正 ──
@@ -11836,6 +11858,11 @@ public final class TGAutoSignCore {
     }
 
     private void showLog(final Activity act) {
+        try { Theme.freeze(act); } catch (Throwable ignored) {}
+        try { showLogInner(act); } finally { try { Theme.unfreeze(); } catch (Throwable ignored) {} }
+    }
+
+    private void showLogInner(final Activity act) {
             logCacheAt = 0L;
             loadLogPlainOnce();   // 还原上次选的「易懂/详细」档（2026-10-10）
             if (act == null) { toast("请在 TG 界面使用 /jmb"); return; }
@@ -12626,6 +12653,11 @@ public final class TGAutoSignCore {
         }
 
         private void renderLogPrepared(final LogPrepared p) {
+            try { Theme.freeze(logList != null ? logList.getContext() : appContext); } catch (Throwable ignored) {}
+            try { renderLogPreparedInner(p); } finally { try { Theme.unfreeze(); } catch (Throwable ignored) {} }
+        }
+
+        private void renderLogPreparedInner(final LogPrepared p) {
             try {
                 if (logList == null) return;
                 logList.removeAllViews();
@@ -16007,12 +16039,49 @@ public final class TGAutoSignCore {
 
     /** 目标列表里：重填行（原地刷新用，不重建对话框）。 */
     private void fillTargetRows(Activity act) {
+        try { Theme.freeze(act); } catch (Throwable ignored) {}
+        try { fillTargetRowsInner(act); } finally { try { Theme.unfreeze(); } catch (Throwable ignored) {} }
+    }
+
+    private void fillTargetRowsInner(Activity act) {
         try {
             if (listRowsHost == null) return;
             listRowsHost.removeAllViews();
-            String today = todayStr();
+            final String today = todayStr();
+            final String pfx = accountPrefix();
+            final java.util.List<Map<String, Object>> snap = sortedTargets();
+            // 单次渲染上下文：冻结/排除/疑似重复/已签 各算一次，行渲染只查表
+            final java.util.HashSet<String> frzSet = new java.util.HashSet<String>();
+            final java.util.HashSet<Long> blkSet = new java.util.HashSet<Long>();
+            final java.util.HashSet<String> dupSet = new java.util.HashSet<String>();
+            try {
+                for (Map<String, Object> m : snap) {
+                    String mid = entryId(m);
+                    long mdid = entryDid(m);
+                    try { if (isFrozen(pfx, mid)) frzSet.add(mid); } catch (Throwable ignored) {}
+                    try { if (isBotBlocked(mdid)) blkSet.add(Long.valueOf(mdid)); } catch (Throwable ignored) {}
+                }
+                // 疑似重复：同归一 did + 同指令文本 → 双向标记（只做一次 O(n²)）
+                for (int i = 0; i < snap.size(); i++) {
+                    Map<String, Object> a = snap.get(i);
+                    long da = entryDid(a); String ta = entryText(a); String ia = entryId(a);
+                    if (ta == null) continue;
+                    for (int j = i + 1; j < snap.size(); j++) {
+                        Map<String, Object> b = snap.get(j);
+                        if (!samePeerDid(da, entryDid(b))) continue;
+                        if (!ta.equals(entryText(b))) continue;
+                        dupSet.add(ia); dupSet.add(entryId(b));
+                    }
+                }
+            } catch (Throwable ignored) {}
+            listPassSnap = snap;
+            listPassPrefix = pfx;
+            listPassToday = today;
+            listPassFrozen = frzSet;
+            listPassBlocked = blkSet;
+            listPassDup = dupSet;
             int shownN = 0, filtN = 0;
-            for (Map<String, Object> m : sortedTargets()) {
+            for (Map<String, Object> m : snap) {
                 // ── 逐行独立 try（2026-10-04 修「列表少一行」）──
                 // 旧写法只有最外层一个 try：任何一行渲染时抛异常
                 // （targetRow 内部有大量反射 / prefs / 对话名查询），
@@ -16047,10 +16116,14 @@ public final class TGAutoSignCore {
             }
             // 2026-10-07 数字核对（用户报 7/6/5 递减，先量再改）
             logd("[条数核对] 目标列表：渲染 " + shownN + " 行 · 被筛选滤掉 " + filtN
-                 + " · 数据源 " + sortedTargets().size()
+                 + " · 数据源 " + snap.size()
                  + " · 内存 targets " + targetsSnapshot().size()
                  + " · 筛选=" + listFilter + " 搜索=" + (logTargetFilter == null ? "" : logTargetFilter));
         } catch (Throwable t) { noteSwallowed("fillTargetRows", t); }
+        finally {
+            listPassSnap = null; listPassPrefix = null; listPassToday = null;
+            listPassFrozen = null; listPassBlocked = null; listPassDup = null;
+        }
     }
 
     /**
@@ -16097,6 +16170,13 @@ public final class TGAutoSignCore {
     }
 
     private void showList(Activity act) {
+        // 2026-12-31 性能：构建整页前钉住主题值，避免首个 Theme.xxx() 在缓存过期时
+        //   触发 colorProbe（把整棵视图树重绘到 1×1 位图，实测 1 秒级卡顿）。
+        try { Theme.freeze(act); } catch (Throwable ignored) {}
+        try { showListInner(act); } finally { try { Theme.unfreeze(); } catch (Throwable ignored) {} }
+    }
+
+    private void showListInner(Activity act) {
         LinearLayout box = new LinearLayout(act);
         box.setOrientation(LinearLayout.VERTICAL);
         // 待确认池入口（网络学习需确认时产生）
@@ -16548,6 +16628,8 @@ public final class TGAutoSignCore {
             if (listSv == null || container == null || box == null) return;
             final int[] lastContent = new int[]{-1};
             final int[] lastAvail = new int[]{-1};
+            final int[] cachedContentH = new int[]{0};
+            final int[] cachedChildCount = new int[]{-1};
 
             Runnable apply = new Runnable() {
                 @Override public void run() {
@@ -16561,11 +16643,20 @@ public final class TGAutoSignCore {
                         int contentH = 0;
                         try {
                             View t = contentBox != null ? contentBox : listSv;
-                            int w = t.getWidth();
-                            if (w <= 0) w = act.getResources().getDisplayMetrics().widthPixels;
-                            t.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.AT_MOST),
-                                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-                            contentH = t.getMeasuredHeight();
+                            int childCnt = (t instanceof android.view.ViewGroup)
+                                    ? ((android.view.ViewGroup) t).getChildCount() : -1;
+                            // 2026-12-31 性能：三次采样里内容树没变就不再重测（UNSPECIFIED 全量测量很贵）
+                            if (cachedContentH[0] > 0 && cachedChildCount[0] == childCnt) {
+                                contentH = cachedContentH[0];
+                            } else {
+                                int w = t.getWidth();
+                                if (w <= 0) w = act.getResources().getDisplayMetrics().widthPixels;
+                                t.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.AT_MOST),
+                                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                                contentH = t.getMeasuredHeight();
+                                cachedContentH[0] = contentH;
+                                cachedChildCount[0] = childCnt;
+                            }
                         } catch (Throwable ignored) {}
                         if (contentH <= 0) return;
 
@@ -23667,11 +23758,40 @@ public final class TGAutoSignCore {
     /** 单一驱动器（列表十几行共用一个动画，避免逐行 ValueAnimator 掉帧）。 */
     private android.animation.ValueAnimator stateBarVa = null;
 
-    private void registerStateBar(View bar, int mode) {
+    private void registerStateBar(final View bar, final int mode) {
         if (bar == null) return;
         if (mode <= 0) { stateBars.remove(bar); return; }
+        // 2026-12-31 性能：只有真正挂到窗口上才启动呼吸动画；detach（关窗）即移出表，
+        //   否则动画会一直空转、列表反复开关后越积越多（卡顿 + 耗电）。
         stateBars.put(bar, Integer.valueOf(mode));
-        ensureStateBarAnim(bar.getContext());
+        bar.addOnAttachStateChangeListener(new android.view.View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {
+                try {
+                    stateBars.put(bar, Integer.valueOf(mode));
+                    ensureStateBarAnim(bar.getContext());
+                } catch (Throwable ignored) {}
+            }
+            @Override public void onViewDetachedFromWindow(View v) {
+                try { stateBars.remove(bar); } catch (Throwable ignored) {}
+            }
+        });
+        try { if (bar.isAttachedToWindow()) ensureStateBarAnim(bar.getContext()); } catch (Throwable ignored) {}
+    }
+
+    /** 行内小动画（闪电/涟漪）挂到 View 生命周期：attach 才跑、detach 即停。 */
+    private void bindRowAnimator(final View anchor, final android.animation.ValueAnimator va) {
+        if (anchor == null || va == null) return;
+        try {
+            if (anchor.isAttachedToWindow()) va.start();
+            anchor.addOnAttachStateChangeListener(new android.view.View.OnAttachStateChangeListener() {
+                @Override public void onViewAttachedToWindow(View v) {
+                    try { if (!va.isStarted()) va.start(); } catch (Throwable ignored) {}
+                }
+                @Override public void onViewDetachedFromWindow(View v) {
+                    try { va.cancel(); } catch (Throwable ignored) {}
+                }
+            });
+        } catch (Throwable ignored) {}
     }
 
     private void ensureStateBarAnim(android.content.Context c) {
@@ -23693,7 +23813,7 @@ public final class TGAutoSignCore {
                         while (it.hasNext()) {
                             java.util.Map.Entry<View, Integer> e = it.next();
                             View v = e.getKey();
-                            if (v == null || v.getParent() == null) { it.remove(); continue; }
+                            if (v == null || v.getParent() == null || !v.isAttachedToWindow()) { it.remove(); continue; }
                             if (!v.isShown()) { anyAlive = true; continue; }   // 滚出屏幕：跳过但保留
                             anyAlive = true;
                             int mode = e.getValue() == null ? 0 : e.getValue().intValue();
