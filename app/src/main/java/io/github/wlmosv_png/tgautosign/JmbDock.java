@@ -1,23 +1,32 @@
 package io.github.wlmosv_png.tgautosign;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.Context;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
+import android.graphics.Outline;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RadialGradient;
+import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
+import android.view.animation.OvershootInterpolator;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
-import android.widget.TextView;
 
 /**
- * 模块专属「控制台入口」悬浮标记（2026-12-31，第三版外观）。
+ * 模块专属「控制台入口」悬浮标记（2026-12-31，第四版外观）。
  *
  * <h3>为什么不是一条消息</h3>
  * 入口做成聊天里的 /jmb 消息有三个死结：官方版清理不干净会越积越多；
@@ -26,12 +35,13 @@ import android.widget.TextView;
  * 不产生任何消息、不 hook 宿主绘制，官方版与所有 fork 长得完全一样。
  *
  * <h3>外观</h3>
- * 三字母 {@code TGA} + 一条渐隐的强调线 + 极淡的玻璃底。没有厚重描边与实心卡片，
- * 压在聊天之上不抢内容；静止时呼吸，指针落下有回弹。
- * （字距与辉光都靠 TextView 自身的 padding 留出余量，否则最后一个字母会被裁掉。）
+ * 胶囊形终端提示符：左侧强调色 chevron「›」+ 等宽字重 TGA + 末尾闪烁光标，
+ * 半透明玻璃底、渐变细描边、顶部内高光、胶囊投影；按下回弹，静止时光标呼吸。
+ * 全部用 Canvas 自绘（逐字排布），不依赖 TextView 的 letterSpacing，
+ * 不会出现尾部字母被裁掉的问题。
  *
  * <h3>安全性</h3>
- * 普通 View 挂在 content 容器上，异常一律静默跳过；Activity 销毁随之消失（WeakReference）。
+ * 普通 View 挂在 DecorView 顶层，异常一律静默跳过；Activity 销毁随之消失（WeakReference）。
  */
 final class JmbDock {
 
@@ -103,139 +113,328 @@ final class JmbDock {
     // ─────────────────────────── 外观 ───────────────────────────
 
     private static View build(final Activity act, final Runnable onClick) {
-        // 颜色全部取自模块主题色板：换「配色方案」时这里跟着变
-        final int accent = Theme.termCyan(act);
-        final int fg = Theme.termTxt(act);
-
-        final LinearLayout box = new LinearLayout(act);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setGravity(Gravity.CENTER_HORIZONTAL);
-        box.setPadding(dp(act, 5), dp(act, 5), dp(act, 5), dp(act, 6));
-
-        // 极淡的玻璃底 + 一丝强调描边（不是实心卡片，不抢内容）
-        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{ blend(Theme.termCard(act), 0xF0), blend(Theme.termCardDeep(act), 0xF0) });
-        bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setCornerRadius(dp(act, 12));
-        bg.setStroke(Math.max(1, dp(act, 1)), blend(accent, 0x55));
-        box.setBackground(bg);
-        try { if (Build.VERSION.SDK_INT >= 21) box.setElevation(dp(act, 4)); } catch (Throwable ignored) {}
-
-        // ── 三字母 ──
-        // 注意（2026-12-31 修「只看到 TG 两个字」）：
-        //   letterSpacing 会在**每个**字符后面加间距，包括最后一个 ——
-        //   而 WRAP_CONTENT 的 TextView 量宽时不含尾部那段，于是最后一个 A 被裁掉。
-        //   修法：① 关掉 includeFontPadding；② 显式给右侧留出「字距 + 辉光」的余量；
-        //        ③ singleLine + 固定最小宽度，任何字体度量下都不会被裁。
-        final int glow = dp(act, 3);
-        final TextView tv = new TextView(act);
-        tv.setText("TGA");
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        tv.setTextColor(accent);
-        tv.setIncludeFontPadding(false);
-        tv.setGravity(Gravity.CENTER);
-        tv.setSingleLine(true);
-        // 不用 letterSpacing：它的尾随间距不计入测量宽度，最后一个字母必被裁掉（真机实测「TG/」）。
-        // 改成固定宽度 + 居中，任何字重/主题下都完整显示三个字母。
-        tv.setWidth(dp(act, 50));
-        tv.setPadding(glow, dp(act, 2), glow, dp(act, 2));
-        try {
-            if (Build.VERSION.SDK_INT >= 21) tv.setShadowLayer(glow + dp(act, 2), 0f, 0f, blend(accent, 0x66));
-        } catch (Throwable ignored) {}
-        box.addView(tv);
-
-        // ── 底部渐隐强调线（透明 → 强调色 → 透明）──
-        final View line = new View(act);
-        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(act, 30), Math.max(1, dp(act, 1)));
-        llp.topMargin = dp(act, 4);
-        try {
-            line.setBackground(new GradientDrawable(
-                    GradientDrawable.Orientation.LEFT_RIGHT,
-                    new int[]{ blend(accent, 0x00), blend(accent, 0xE0), blend(accent, 0x00) }));
-        } catch (Throwable ignored) {}
-        box.addView(line, llp);
-
-        box.setClickable(true);
-        box.setFocusable(true);
-        box.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                try {
-                    v.animate().scaleX(0.88f).scaleY(0.88f).setDuration(70)
-                            .withEndAction(new Runnable() {
-                                @Override public void run() {
-                                    try { v.animate().scaleX(1f).scaleY(1f).setDuration(130).start(); }
-                                    catch (Throwable ignored) {}
-                                }
-                            }).start();
-                } catch (Throwable ignored) {}
+        final DockView v = new DockView(act);
+        v.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
                 if (onClick != null) { try { onClick.run(); } catch (Throwable ignored) {} }
             }
         });
         // 长按：暂时收起（重进界面会回来）
-        box.setOnLongClickListener(new View.OnLongClickListener() {
-            @Override public boolean onLongClick(View v) {
+        v.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View view) {
                 try {
-                    ViewGroup p = (ViewGroup) v.getParent();
-                    if (p != null) p.removeView(v);
+                    ViewGroup p = (ViewGroup) view.getParent();
+                    if (p != null) p.removeView(view);
                 } catch (Throwable ignored) {}
                 dockRef = new java.lang.ref.WeakReference<View>(null);
                 return true;
             }
         });
-
-        // 呼吸：文字 + 强调线一起明暗，3.4 秒一轮；静止时不抢眼。
-        box.setAlpha(0.82f);
-        try {
-            final android.animation.ValueAnimator va =
-                    android.animation.ValueAnimator.ofFloat(0.66f, 1f);
-            va.setDuration(1700);
-            va.setRepeatMode(android.animation.ValueAnimator.REVERSE);
-            va.setRepeatCount(android.animation.ValueAnimator.INFINITE);
-            va.addUpdateListener(a -> {
-                try {
-                    Object o = a.getAnimatedValue();
-                    float f = o instanceof Float ? ((Float) o).floatValue() : 1f;
-                    box.setAlpha(0.66f + 0.34f * f);
-                    tv.setTextColor(blendOn(blend(accent, 0xB0), accent, f));
-                    line.setAlpha(0.35f + 0.65f * f);
-                } catch (Throwable ignored) {}
-            });
-            va.start();
-            box.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-                @Override public void onViewAttachedToWindow(View v) {}
-                @Override public void onViewDetachedFromWindow(View v) {
-                    try { va.cancel(); } catch (Throwable ignored) {}
-                }
-            });
-        } catch (Throwable ignored) {}
-
-        return box;
+        return v;
     }
 
-    /** 给颜色套上指定不透明度。 */
-    private static int blend(int color, int alpha) {
+    /**
+     * 自绘胶囊：提示符 › + TGA + 闪烁光标。
+     */
+    private static final class DockView extends View {
+
+        private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint hiPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint markPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint caretPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path clipPath = new Path();
+        private final RectF rect = new RectF();
+        private final RectF caretRect = new RectF();
+
+        private final boolean dk;
+        private final int accent;
+        private final int textColor;
+        private final float density;
+
+        private float pulse = 0.55f;      // 0..1 呼吸值
+        private boolean pressed = false;
+
+        private final Handler handler = new Handler(Looper.getMainLooper());
+        private final Runnable longPress = new Runnable() {
+            @Override public void run() {
+                if (!pressed) return;
+                pressed = false;
+                performLongClick();
+            }
+        };
+
+        private final float padL, padR, chevW, chevGap, caretGap, caretW, height;
+        private final float tracking;
+        private final float textW;
+        private final float[] charW = new float[3];
+        private final String label = "TGA";
+        private final Paint.FontMetrics baseMetrics;
+        private float baseline;
+
+        DockView(Context c) {
+            super(c);
+            density = getResources().getDisplayMetrics().density;
+            dk = Theme.dark(c);
+            accent = Theme.termCyan(c);
+            textColor = Theme.termTxt(c);
+
+            padL = dp(11);
+            padR = dp(10);
+            chevW = dp(4.5f);
+            chevGap = dp(6f);
+            caretGap = dp(5f);
+            caretW = dp(2f);
+            height = dp(30f);
+            tracking = dp(0.9f);
+
+            textPaint.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+            textPaint.setTextSize(sp(11.5f));
+            textPaint.setColor(textColor);
+            textPaint.setSubpixelText(true);
+            baseMetrics = textPaint.getFontMetrics();
+            float sum = 0f;
+            for (int i = 0; i < label.length(); i++) {
+                charW[i] = textPaint.measureText(label, i, i + 1);
+                sum += charW[i];
+            }
+            textW = sum + tracking * (label.length() - 1);
+
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStrokeWidth(Math.max(1f, dp(0.8f)));
+            hiPaint.setStyle(Paint.Style.STROKE);
+            hiPaint.setStrokeWidth(Math.max(1f, dp(0.8f)));
+
+            markPaint.setStyle(Paint.Style.STROKE);
+            markPaint.setStrokeWidth(dp(1.6f));
+            markPaint.setStrokeCap(Paint.Cap.ROUND);
+            markPaint.setStrokeJoin(Paint.Join.ROUND);
+            markPaint.setColor(accent);
+
+            caretPaint.setColor(accent);
+            caretPaint.setStyle(Paint.Style.FILL);
+
+            setClickable(true);
+            setFocusable(true);
+            setContentDescription("TGA");
+            try {
+                if (Build.VERSION.SDK_INT >= 21) {
+                    setElevation(dp(5f));
+                    setOutlineProvider(new ViewOutlineProvider() {
+                        @Override public void getOutline(View view, Outline outline) {
+                            outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(),
+                                    view.getHeight() / 2f);
+                        }
+                    });
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        private float dp(float v) { return v * density; }
+        private float sp(float v) { return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, v,
+                getResources().getDisplayMetrics()); }
+
+        @Override protected void onMeasure(int wSpec, int hSpec) {
+            int w = Math.round(padL + chevW + chevGap + textW + caretGap + caretW + padR);
+            int h = Math.round(height);
+            setMeasuredDimension(resolveSize(w, wSpec), resolveSize(h, hSpec));
+        }
+
+        @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            float th = baseMetrics.descent - baseMetrics.ascent;
+            baseline = (h - th) / 2f - baseMetrics.ascent;
+            rect.set(0f, 0f, w, h);
+            clipPath.reset();
+            clipPath.addRoundRect(rect, h / 2f, h / 2f, Path.Direction.CW);
+
+            int top, bottom;
+            if (dk) {
+                top = withAlpha(lighten(Theme.termCard(getContext()), 0.07f), 0xEA);
+                bottom = withAlpha(darken(Theme.termCardDeep(getContext()), 0.02f), 0xEA);
+            } else {
+                top = withAlpha(Color.WHITE, 0xF4);
+                bottom = withAlpha(blend(Theme.termCard(getContext()), accent, 0.06f), 0xF4);
+            }
+            bgPaint.setShader(new LinearGradient(0, 0, 0, h, top, bottom, Shader.TileMode.CLAMP));
+            borderPaint.setShader(new LinearGradient(0, 0, w, 0,
+                    withAlpha(accent, 0x5C), withAlpha(accent, 0x28), Shader.TileMode.CLAMP));
+            // 顶部内高光：中间亮、两端渐隐（玻璃感）
+            hiPaint.setShader(new LinearGradient(0, 0, w, 0,
+                    new int[]{withAlpha(0xFFFFFF, 0x00), withAlpha(0xFFFFFF, dk ? 0x34 : 0x78),
+                            withAlpha(0xFFFFFF, 0x00)},
+                    new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            final int w = getWidth();
+            final int h = getHeight();
+            final float r = h / 2f;
+
+            // 1) 胶囊底
+            rect.set(0f, 0f, w, h);
+            canvas.drawRoundRect(rect, r, r, bgPaint);
+
+            // 2) 顶部内高光（只画上半圆角内的一条细线）
+            canvas.save();
+            canvas.clipPath(clipPath);
+            float hy = dp(1.2f);
+            canvas.drawLine(r * 0.55f, hy, w - r * 0.55f, hy, hiPaint);
+            if (pressed) {
+                canvas.drawColor(withAlpha(0xFFFFFF, dk ? 0x12 : 0x20));
+            }
+            canvas.restore();
+
+            // 3) 渐变细描边（呼吸时描边略亮）
+            float bp = 0.72f + 0.28f * pulse;
+            borderPaint.setAlpha(Math.round(255 * bp));
+            rect.set(0.5f, 0.5f, w - 0.5f, h - 0.5f);
+            canvas.drawRoundRect(rect, r, r, borderPaint);
+
+            // 4) 提示符 ›
+            float cy = h / 2f;
+            float cx = padL;
+            float half = dp(2.1f);
+            float dy = dp(2.6f);
+            canvas.drawLine(cx, cy - dy, cx + half, cy, markPaint);
+            canvas.drawLine(cx + half, cy, cx, cy + dy, markPaint);
+
+            // 5) TGA（逐字排布，字距精确，不会被裁）
+            float tx = cx + chevW + chevGap;
+            for (int i = 0; i < label.length(); i++) {
+                canvas.drawText(label, i, i + 1, tx, baseline, textPaint);
+                tx += charW[i] + tracking;
+            }
+
+            // 6) 末尾闪烁光标 + 柔光
+            float caretX = w - padR - caretW;
+            float caretH = dp(10.5f);
+            float topY = cy - caretH / 2f;
+            caretRect.set(caretX, topY, caretX + caretW, topY + caretH);
+            float ca = 0.22f + 0.78f * pulse;
+            caretPaint.setColor(withAlpha(accent, Math.round(255 * ca)));
+            canvas.drawRoundRect(caretRect, caretW / 2f, caretW / 2f, caretPaint);
+
+            // 光标外一圈很淡的辉光（只在脉冲峰值时明显）
+            float gr = dp(7f);
+            glowPaint.setShader(new RadialGradient(caretX + caretW / 2f, cy, gr,
+                    new int[]{withAlpha(accent, Math.round(0x50 * pulse)), withAlpha(accent, 0x00)},
+                    new float[]{0f, 1f}, Shader.TileMode.CLAMP));
+            canvas.drawCircle(caretX + caretW / 2f, cy, gr, glowPaint);
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent ev) {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    pressed = true;
+                    animate().cancel();
+                    animate().scaleX(0.93f).scaleY(0.93f).setDuration(80).start();
+                    handler.removeCallbacks(longPress);
+                    handler.postDelayed(longPress, 620L);
+                    invalidate();
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float x = ev.getX(), y = ev.getY();
+                    boolean inside = x >= 0 && x <= getWidth() && y >= 0 && y <= getHeight();
+                    if (!inside && pressed) {
+                        pressed = false;
+                        handler.removeCallbacks(longPress);
+                        animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+                        invalidate();
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                    handler.removeCallbacks(longPress);
+                    if (pressed) {
+                        pressed = false;
+                        bounceBack();
+                        performClick();
+                    }
+                    invalidate();
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    handler.removeCallbacks(longPress);
+                    pressed = false;
+                    bounceBack();
+                    invalidate();
+                    return true;
+            }
+            return super.onTouchEvent(ev);
+        }
+
+        private void bounceBack() {
+            try {
+                animate().cancel();
+                animate().scaleX(1f).scaleY(1f).setDuration(200)
+                        .setInterpolator(new OvershootInterpolator(1.7f)).start();
+            } catch (Throwable ignored) {}
+        }
+
+        @Override public boolean performClick() {
+            return super.performClick();
+        }
+
+        private ValueAnimator pulseAnim;
+
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            try {
+                final ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
+                va.setDuration(1250);
+                va.setRepeatMode(ValueAnimator.REVERSE);
+                va.setRepeatCount(ValueAnimator.INFINITE);
+                va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                    @Override public void onAnimationUpdate(ValueAnimator a) {
+                        try {
+                            Object o = a.getAnimatedValue();
+                            pulse = o instanceof Float ? ((Float) o).floatValue() : 1f;
+                            invalidate();
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                va.start();
+                pulseAnim = va;
+            } catch (Throwable ignored) {}
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            try {
+                if (pulseAnim != null) pulseAnim.cancel();
+            } catch (Throwable ignored) {}
+            try { handler.removeCallbacksAndMessages(null); } catch (Throwable ignored) {}
+            super.onDetachedFromWindow();
+        }
+    }
+
+    // ─────────────────────────── 颜色工具 ───────────────────────────
+
+    private static int withAlpha(int color, int alpha) {
         return (color & 0x00FFFFFF) | ((alpha & 0xFF) << 24);
     }
 
-    /** 在两色之间插值（t=0 → a，t=1 → b），并保留 b 的不透明度。 */
-    private static int blendOn(int a, int b, float t) {
+    private static int blend(int a, int b, float t) {
         float k = t < 0f ? 0f : (t > 1f ? 1f : t);
         int r = (int) (Color.red(a) + (Color.red(b) - Color.red(a)) * k);
         int g = (int) (Color.green(a) + (Color.green(b) - Color.green(a)) * k);
         int bl = (int) (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * k);
-        return Color.argb(0xFF, r, g, bl);
+        return Color.rgb(r, g, bl);
     }
 
-    /** 轻量日志（只在 attach 路径调用，量极小；用于排查「入口没出现」）。 */
-    private static void log(String msg) {
-        try { android.util.Log.i("TGAutoSignModule", msg); } catch (Throwable ignored) {}
-    }
+    private static int lighten(int c, float t) { return blend(c, 0xFFFFFF, t); }
+    private static int darken(int c, float t) { return blend(c, 0x000000, t); }
 
     private static int dp(Context c, int v) {
         try {
             return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
                     c.getResources().getDisplayMetrics());
         } catch (Throwable t) { return v * 3; }
+    }
+
+    /** 轻量日志（只在 attach 路径调用，量极小；用于排查「入口没出现」）。 */
+    private static void log(String msg) {
+        try { android.util.Log.i("TGAutoSignModule", msg); } catch (Throwable ignored) {}
     }
 }
