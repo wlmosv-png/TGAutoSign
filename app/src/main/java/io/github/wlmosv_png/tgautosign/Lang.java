@@ -1045,6 +1045,9 @@ public final class Lang {
         // ── /jmb 命令入场动画（2026-12-31）──
         EN.put("命令入场动画", "Command entry animation");
         EN.put("常驻控制台入口", "Persistent console button");
+        EN.put("左下角 TGA 悬浮入口", "Bottom-left TGA floating button");
+        EN.put("开：左下角常驻 TGA 胶囊，点它打开面板（长按可临时收起）。\n关：不显示悬浮入口，用 /jmb 命令打开面板（原本方式）。",
+                "On: a TGA pill stays at the bottom-left; tap it to open the panel (long-press to hide temporarily).\nOff: no floating button; open the panel with the /jmb command (original way).");
         EN.put("TGAS 控制台", "TGAS console");
         EN.put("聊天页常驻一个「TGAS 控制台」小卡片，点它就能进面板，\n长按可临时收起。不再往聊天里留 /jmb 气泡。",
                 "Keep a small \"TGAS console\" card in the chat screen — tap to open the panel,\nlong-press to hide it for now. No more /jmb bubbles left in the chat.");

@@ -28508,6 +28508,19 @@ public final class TGAutoSignCore {
         refreshCal.run();
         card0.addView(calRow);
 
+        // ── 左下角 TGA 悬浮入口（2026-12-31，从「学习」挪到「外观」更显眼）──
+        // 关掉后不显示悬浮胶囊，回到原本方式：发 /jmb 打开面板。
+        R.jmbDockSw = swRow(act, "左下角 TGA 悬浮入口", JMB_DOCK);
+        card0.addView(R.jmbDockSw);
+        TextView dockSub = new TextView(act);
+        dockSub.setTextSize(Theme.TS_CAPTION);
+        dockSub.setTextColor(Theme.txtMuted(act));
+        dockSub.setTypeface(Theme.text());
+        dockSub.setText(Lang.tr("开：左下角常驻 TGA 胶囊，点它打开面板（长按可临时收起）。\n"
+                             + "关：不显示悬浮入口，用 /jmb 命令打开面板（原本方式）。"));
+        dockSub.setPadding(dp(4), 0, dp(4), dp(4));
+        card0.addView(dockSub);
+
         box.addView(card0);
 
     }
@@ -29181,18 +29194,6 @@ public final class TGAutoSignCore {
                              + "只有裸 /jmb 播；/jmb xxx 直接执行。"));
         fxSub.setPadding(dp(4), 0, dp(4), dp(4));
         card2.addView(fxSub);
-
-        // ── 常驻控制台入口（2026-12-31）──
-        R.jmbDockSw = swRow(act, "常驻控制台入口", JMB_DOCK);
-        card2.addView(R.jmbDockSw);
-        TextView dockSub = new TextView(act);
-        dockSub.setTextSize(Theme.TS_CAPTION);
-        dockSub.setTextColor(Theme.txtMuted(act));
-        dockSub.setTypeface(Theme.text());
-        dockSub.setText(Lang.tr("聊天页常驻一个「TGAS 控制台」小卡片，点它就能进面板，\n"
-                             + "长按可临时收起。不再往聊天里留 /jmb 气泡。"));
-        dockSub.setPadding(dp(4), 0, dp(4), dp(4));
-        card2.addView(dockSub);
 
         // ── 必学规则（2026-10-04 新增）──
         // 命中即学、跳过确认 —— 给「天天用」的 bot 用，避免每次都要确认。
