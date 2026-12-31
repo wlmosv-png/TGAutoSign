@@ -1,5 +1,151 @@
 # 更新日志
 
+## 1.7.7 (177) — 2026-12-31
+
+> 本版在 1.7.6 的自动重试链路之上，重写日志体系、刷新命令交互与界面性能、扩充文档，并对签到判定与状态做一轮跨账号一致性的实质加固：回复只记给真正关联到的目标，各账号同群不再互相串判，陈旧回调与过期证据不再污染当前状态。
+
+### 新增功能 · Added
+
+- **TGA 命令停靠条（Canvas 胶囊，全新重绘）**
+  *Redrawed the TGA command dock as a canvas capsule.*
+  停靠条去掉卡片外壳，改为 Canvas 绘制的主题感知胶囊：左侧 chevron、居中字标加闪烁光标、玻璃质感填充、渐变描边、按压回弹；命令面板按 `random_id` 台账去重，并设冷启动静默窗口；发送消息也按 `random_id` 匹配，杜绝重复开面板。
+
+- **/jmb 终端风拦截动画**
+  *Terminal-style intercept animation for commands.*
+  为 `/jmb`、`/j`、`/tgas` 增加终端风拦截动画；重发判定改为按消息日期 + rid 台账，应用启动时命令面板不再自开。
+
+- **项目发现卡片与三项目主题对话框**
+  *Project discovery card and themed three-project dialog.*
+  用本地化的「项目发现卡片」替换原来的 Star 提示；紧凑项目入口点击后展开为主题化三项目对话框。
+
+- **日志模型 v2：通道分离 + 事件码 + 统一查询**
+  *Log model v2: channel separation, event codes, unified query.*
+  日志拆分为业务 / 系统 / 诊断三个通道，各通道独立命名（`biz-/sys-/diag-`）、独立轮转与配额；新增 `LogRec`（v2 行格式 + v1 兼容解析 + 事件码字段）、`LogPolicy`（配额与落盘判定）、`LogStore`（环形 / 聚合 / 磁盘尾部读取）、`LogSay`（事件码话术表）；日志页新增通道 / 范围 / 诊断三枚筛选芯片，导出口径跟随筛选，诊断流默认关闭。
+
+- **停靠条开关归入外观分区**
+  *Dock toggle moved to Appearance.*
+  TGA 停靠条开关迁至「外观」分区，开关语义改为明确的开 / 关，保留 `/jmb` 命令兜底。
+
+- **推荐项目原始图标**
+  *Original artwork for recommended project icons.*
+  新增 `ProjectArtwork`，将 TIMChatExport / WPAForge / ScreenBox 三个推荐项目的原始 PNG 精确字节以 base64 内置进 dex——不下载、不改资源表，40dp ImageView 不染色。
+
+### 改进 · Changed
+
+- **日志降噪与配额治理**
+  *Log noise reduction and per-channel quotas.*
+  诊断流独立通道且默认关闭（连内存环形都不进），不再与业务日志共用 2MB/天配额；v1 旧文件归入 legacy 通道不污染今日统计；搜索 250ms 防抖，不再每键全量重读磁盘；面板刷新与命令清理降为 DEBUG，音效不响改为每天每账号一条。真机复位基线重启宿主 45 秒实测：从「数百行、99% 假警告」降到 19 行、4 条真警告。
+
+- **界面与渲染性能**
+  *Interface and rendering performance.*
+  目标列表与日志列表改为虚拟化，绑定快照保留、可见行绘制前错峰；页面构建期间冻结主题（嵌套安全）、目标列表查询批量化、行动画器绑定生命周期、列表内容只测量一次；停靠条脉冲 20fps + 缓存 shader + 去裁剪、单行脉冲 ticker、目标列表固定高度；对话窗口动画关闭、不变的 term 不重建、诊断关闭时跳过汇总。
+
+- **设置说明逐项对齐真实行为**
+  *Settings descriptions audited against real behavior.*
+  逐项核对每个设置项与实际实现，修正 11 处与行为不符的说明：错开间隔的真实含义、定时关闭时「打开 TG 仍可全天签」、按钮学习与需确认的三条例外、忽略导航按钮同时比对回调 data、宽松模式仍受确认/排除约束、通知区三开关的真实语义、外部通知仅用于手动连通性测试等；结论归档至 `docs/AUDIT-SETTINGS-20261231.md`。
+
+- **文档与首页刷新**
+  *Documentation and homepage refresh.*
+  README 换上 v11 功能展示与紧凑截图画廊；重写首页的调度、学习与隐私指引，修正过时表述；PRIVACY.md、SECURITY.md、FAQ.md 同步对齐；恢复下载与社区徽章并采用居中落地布局。
+
+### 修复 · Fixed
+
+**命令拦截与停靠条**
+
+- **/jmb 拦截前移到本地消息创建之前**
+  *Intercept \/jmb before local message creation.*
+  拦截点移到 `SendMessagesHelper` 载荷入口，命令不再先被 TG 本地建消息再拦截；发送前钩子生效时抑制队列重发，避免重复触发。
+
+- **不再吞掉新的 /jmb**
+  *Stop suppressing fresh \/jmb.*
+  修冷启动懒加载窗口把每条新命令都吞掉的问题；重发按消息日期 + rid 台账判定，并扫描静态 `SparseArray`，让官方客户端能清掉命令气泡。
+
+- **停靠条挂载方式修正**
+  *Dock attach fixed.*
+  停靠条改通过钩子 `thisObject` 拿到的真实 Application 挂到 `DecorView`——官方 TG 从不注册 activity 回调，旧挂载方式导致停靠条根本显示不出来；同时固定 TGA 宽度，避免第三个字母被裁，配色改为强调色主题感知。
+
+**宿主兼容性**
+
+- **/jmb 拦截不再弹发送错误气泡**
+  *Clean \/jmb interception without send-error bubble.*
+  新增 NagramX 13.4.6 宿主映射与启动崩溃守卫，拦截路径不再产生发送错误气泡。
+
+- **待确认扫描尊重「忽略今日」**
+  *Honor ignored-today in pending scan.*
+  被「忽略今日」的目标不再进入待确认扫描；混淆宿主上 `dialogId` 缺失时回退到消息字段解析。
+
+- **fork 宿主映射按精确版本分档**
+  *Scope fork host map by exact versionCode.*
+  fork 宿主的符号映射按精确 versionCode 分档，避免跨版本误命中；Nagram 崩溃守卫加闸门；发送消息字段缓存，减少重复反射。
+
+**审计与账号状态隔离**
+
+- **账号状态隔离，导入与批量恢复安全**
+  *Isolate account state and make imports and batch recovery safe.*
+  重构账号状态读写，新增 `DataFiles` 统一数据文件管理、`ConfigImport` 安全导入路径；批量任务（`BatchTask`）增加账号归属与恢复保护；PrefsStore 与 SignStateStore 的账号作用域收紧。新增 `ConfigImportTest`、`DataFilesTest` 覆盖。
+
+- **停止陈旧批量工作并校验缓存账号规则**
+  *Stop stale batch work and validate cached account rules.*
+  陈旧的批量任务不再继续执行；缓存的账号规则导入时经 `RuleMatcher` 校验，非法规则被拒绝；新增 `BatchRecoveryTest`、`RuleMatcherTest`，扩展 `check-audit-regressions.py` 门禁。
+
+**日志页**
+
+- **日志页结果与稳定性**
+  *Log page integrity and stability.*
+  恢复目标结果 / 失败的完整展示，增加多账号标签与紧凑布局；回填延后，规避 Nagram 启动崩溃；日志页管道降本，账号 2 的目标可通过标题 `@username` 自动恢复并记住身份，提示信息更清晰。
+
+**自动恢复**
+
+- **自动恢复限定到期目标**
+  *Scope automatic recovery to due targets.*
+  自动恢复只作用于已到期的目标，不再被手动旁路触发；新增 `check-auto-retry-scope.py` 静态门禁与 `AutoRetryIsolationTest` 用例钉死边界。
+
+**签到判定与状态（r28）**
+
+- **提醒证据、进度、服务端等待与跨天状态隔离**
+  *Scope reminder evidence, persist progress expiry, isolate server waits and day-bound retry state.*
+  提醒（reminder）证据限定在对应目标作用域内，不再跨目标串用；进度过期时间持久化，重启后不丢失；服务端等待状态独立隔离；重试状态按天边界隔离，跨天残留不再污染当天判定。
+
+- **陈旧回调围栏与队列归属隔离**
+  *Fence stale callbacks, isolate queue owners and preserve confirmed success.*
+  陈旧回调加围栏，过期回调不再写入当前状态；队列归属隔离，不同发送队列的回调互不干扰；已确认的成功结论被保护，不被后续无证据的回调覆盖。
+
+- **待确认重试加证据门槛**
+  *Gate pending retries on evidence, preserve budgets and reject ambiguous peer replies.*
+  待确认状态触发重试必须已有证据支撑，无证据不重试；额度预算在重试中保留不被误清；同一会话存在歧义的 peer 回复时拒绝记账，避免误判。
+
+**回复归属与跨账号一致性（r29）**
+
+- **群聊禁止引用不匹配降级**
+  *Reject group quote-mismatch fallback.*
+  群聊中 bot 引用别人消息回「签到成功」时，长消息链不再降级为会话级关联、主动标成已签；群聊一律按 `REPLY_TO_MISMATCH` 拒绝，私聊保留降级（私聊只有 bot 一个对话方）。
+
+- **多目标只记关联目标**
+  *Scope verdicts to the bound target.*
+  同一会话挂多个在等目标时收到一条回复，判定只对这条回复关联到的那个目标记账——成功、额度用尽、失败、宽松模式全部收窄，不再一条回复把整排目标都标成已签。
+
+- **去重键带账号前缀**
+  *Key dedup by account.*
+  判定去重键加入账号前缀（`SignLogic.verdictKey`），两个账号同在一个群时，同一条消息不再被先到的账号处理完后让后一个账号永远判不出，各账号分别判定。
+
+- **多候选消歧两条链统一**
+  *Align newest-gap disambiguation.*
+  「明显最新鲜的一条」的消歧逻辑抽取为 `SignLogic.newestGapWinner`，长消息链与短消息链共用同一判据，同一场景不再出现两条链两种结果。
+
+- **命中词作用域收窄**
+  *Scope hit words to the bound target.*
+  判定命中词表从「取该会话第一个目标的词表」改为「取关联到的目标的词表」，避免词表张冠李戴。
+
+### 测试 · Tests
+
+- **回归单测扩充**
+  *Regression suite expanded.*
+  `ReplyContextBindingTest` 由 44 项增至 64 项；新增 `LogV2Test` 97 项（含真机 v1 原文解析）、`LogRotationTest` 35 项、`ConfigImportTest` 58 项、`BatchRecoveryTest` 47 项、`RuleMatcherTest` 36 项、`ProjectArtworkTest` 21 项；`PendingStateTest` 累计 86 项、`AutoRetryIsolationTest` 累计 49 项、`StageTableTest` 79 项、`StateLeakTest` 149 项、`ReceiveChainTest` 48 项，全部通过。
+
+- **门禁与装机验证**
+  *Gates and install verification.*
+  完整生产门禁链全部通过：i18n、判定链、跨天、接线、孤儿键、`sent_at_` 新鲜度、写 `last_` 依据、版本四查、签名等；新增 `check-auto-retry-scope.py`，扩展 `check-audit-regressions.py`、`check-pending-state.py`、`check-wiring.py`；APK 以 4 字节对齐重打，证书指纹未变，覆盖安装后装机包与构建产物哈希一致。
+
 ## 1.7.6 (176) — 2026-12-29
 
 > 本版围绕「自动完成签到、减少人工干预」重做失败后的重试链路，并修正触发决策、发送节奏与固定时刻约束中的若干缺陷；同时新增批量群发文本与目标会话跳转。

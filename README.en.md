@@ -163,6 +163,16 @@ apksigner verify --print-certs TGAutoSign-*.apk
 
 ## 更新日志 · Changelog
 
+### v1.7.7 (177) — 2026-12-31
+
+**新增功能**: Redrawed the TGA command dock as a canvas capsule. · Terminal-style intercept animation for commands. · Project discovery card and themed three-project dialog. · Log model v2: channel separation, event codes, unified query. · Dock toggle moved to Appearance. · Original artwork for recommended project icons.
+
+**Improved**: Log noise reduction and per-channel quotas. · Interface and rendering performance. · Settings descriptions audited against real behavior. · Documentation and homepage refresh.
+
+**Fixed**: Intercept \/jmb before local message creation. · Stop suppressing fresh \/jmb. · Dock attach fixed. · Clean \/jmb interception without send-error bubble. · Honor ignored-today in pending scan. · Scope fork host map by exact versionCode. · Isolate account state and make imports and batch recovery safe. · Stop stale batch work and validate cached account rules. · Log page integrity and stability. · Scope automatic recovery to due targets. · Scope reminder evidence, persist progress expiry, isolate server waits and day-bound retry state. · Fence stale callbacks, isolate queue owners and preserve confirmed success. · Gate pending retries on evidence, preserve budgets and reject ambiguous peer replies. · Reject group quote-mismatch fallback. · Scope verdicts to the bound target. · Key dedup by account. · Align newest-gap disambiguation. · Scope hit words to the bound target.
+
+**测试**: Regression suite expanded. · Gates and install verification.
+
 ### v1.7.6 (176) — 2026-12-29
 
 **新增功能**: Added batch text messaging. · Added opening a target's chat. · Added automatic release of pending-confirmation targets after cooldown. · Added a dedicated trigger path for automatic retry.
@@ -172,22 +182,6 @@ apksigner verify --print-certs TGAutoSign-*.apk
 **Fixed**: Fixed send spacing failing after the process resumes from system freeze. · Fixed wrong account attribution for send-triggered checks. · Fixed automatic retry re-sending targets already signed today. · Fixed targets being re-marked pending right after automatic release. · Fixed missing pending timestamps preventing automatic release. · Fixed leftover pending-timestamp keys after target deletion. · Fixed batch messaging getting stuck in queued state. · Fixed duplicate queueing of the same target during the send-slot wait.
 
 **测试**: Added logic tests and source-level guards.
-
-### v1.7.5 (175) — 2026-12-15
-
-**判定体系**: Reworked sign-in reply verdict to separate sign context from success evidence. · Added reply-association context pass-through across all verdict entry points. · Added a context-release decision for reliable reply association. · Added action-completion as a success evidence class. · Clarified the boundary between acknowledgment and completion; acknowledgment is not treated as success.
-
-**安全守卫**: Preserved and reinforced failure-evidence priority. · Preserved negation, announcement, tutorial, help, and panel filtering. · Strengthened persistence safety gating.
-
-**测试与验证**: Added dedicated tests for trigger-context binding. · Completed on-device verification.
-
-**Telegram 兼容性**: Reworked internal host symbol identification to reduce reliance on a fixed package structure. · Improved the symbol cache with host build fingerprint validation. · Improved automatic retry and recovery after symbol resolution failures. · Added a timeout for host structure parsing and improved exception handling. · Improved compatibility diagnostics for locating issues caused by host version changes.
-
-**多账号管理**: Fixed incorrect account counts in some environments. · Unified the source of truth for real account slots and their statistics. · Improved detection and handling of non-contiguous account slots. · Fixed phantom account entries caused by abnormal account counts reported by the host.
-
-**签到目标与数据展示**: Fixed inconsistency between account statistics and target counts. · Improved data consistency in multi-account scenarios. · Improved account identification and diagnostic information.
-
-**稳定性与测试**: Added host compatibility regression checks. · Improved tests for account identification and candidate matching. · Added checks for safe handling in abnormal scenarios. · Integrated the above checks into the build verification pipeline.
 
 [Full changelog →](https://github.com/wlmosv-png/TGAutoSign/blob/master/CHANGELOG.md)
 
