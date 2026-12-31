@@ -574,10 +574,12 @@ public final class TGAutoSignCore {
         return false;
     }
 
+    /** 终端日志卡上次渲染的内容签名（内容没变就不重建，避免每 4 秒无意义抖动）。 */
+    private String termBodySig = null;
+
     /** 终端日志卡内容：按最近 4 行重建（面板开着时每 4 秒自动刷新一次） */
     private void renderTermBody(final LinearLayout body, final Activity act2) {
         try {
-            body.removeAllViews();
             java.util.List<LogLine> recent = new ArrayList<>();
             {
                 int cap = SHOT_MODE && SHOT_LOG_CUTOFF > 0 ? SHOT_LOG_CUTOFF : LogStore.RING_MAX;
@@ -622,6 +624,16 @@ public final class TGAutoSignCore {
                     }
                 }
             }
+            // 2026-12-31 性能：内容签名没变 → 直接返回（原来每 4 秒 removeAllViews 全量重建一次）
+            try {
+                StringBuilder _sg = new StringBuilder(logPlain ? "P|" : "D|");
+                for (LogLine _l : recent) _sg.append(_l.ts).append('|').append(_l.lv).append('|')
+                        .append(_l.msg == null ? "" : _l.msg).append('\n');
+                String sig = _sg.toString();
+                if (body.getChildCount() > 0 && sig.equals(termBodySig)) return;
+                termBodySig = sig;
+            } catch (Throwable ignored) {}
+            body.removeAllViews();
             if (recent.isEmpty()) {
                 TextView e1 = new TextView(act2); e1.setTextSize(Theme.TS_CAPTION); e1.setTypeface(Theme.text()); e1.setTextColor(Theme.termFaint(act2));
                 e1.setText(Lang.tr("（暂无动态，签到后会在这里显示）")); body.addView(e1);
@@ -10431,7 +10443,7 @@ public final class TGAutoSignCore {
             SORT_MODE = mode;
             try { android.content.SharedPreferences.Editor _e=prefs.edit(); putCfg(_e,"sort",mode); _e.commit(); } catch (Throwable ignored) {}
             refreshSortChips(act);
-            fillTargetRows(act);
+            fillTargetRowsQuick(act);
             refitTargetList(act);      // 排序后行序/行数变化 → 重算高度（2026-10-16）
         } });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
@@ -10819,40 +10831,34 @@ public final class TGAutoSignCore {
                     st.setCompoundDrawables(bolt, null, null, null);
                     st.setCompoundDrawablePadding(Theme.dp(c, 5));
 
-                    android.animation.ValueAnimator va = android.animation.ValueAnimator.ofFloat(0f, 1f);
-                    va.setDuration(1000);
-                    va.setRepeatCount(android.animation.ValueAnimator.INFINITE);
-                    va.setRepeatMode(android.animation.ValueAnimator.RESTART);
-                    va.setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f));
-                    va.addUpdateListener(new android.animation.ValueAnimator.AnimatorUpdateListener() {
-                        @Override public void onAnimationUpdate(android.animation.ValueAnimator a) {
-                            float f = (Float) a.getAnimatedValue();
-
+                    // 单驱动器：所有行的状态动效共用一个 60fps ticker（原来每行一个无限 ValueAnimator，
+                    //   37 行 = 37 个动画同跑 → 官方版明显掉帧）。这里只登记回调，attach 才生效、detach 自动移除。
+                    registerRowPulse(st, new RowPulse() {
+                        @Override public void onTick(long up) {
+                            float f = (up % 1000L) / 1000f;
                             // ── ① 白热化：快速冲到白，再缓慢退回本色 ──
                             float heat = f < 0.22f
-                                    ? (f / 0.22f)                       // 0 → 1，猛冲
-                                    : (1f - (f - 0.22f) / 0.78f);       // 1 → 0，缓退
+                                    ? (f / 0.22f)
+                                    : (1f - (f - 0.22f) / 0.78f);
                             if (heat < 0f) heat = 0f;
                             int col = blendArgb(baseCol, hotCol, heat);
                             bolt.setColorFilter(new android.graphics.PorterDuffColorFilter(
                                     col, android.graphics.PorterDuff.Mode.SRC_IN));
-
                             // ── ② 缩放：炸开瞬间最大 ──
                             float k = 0.86f + 0.40f * heat;
                             int hw = (int) (ssz * k / 2f);
                             int cx = ssz / 2, cy = ssz / 2;
                             bolt.setBounds(cx - hw, cy - hw, cx + hw, cy + hw);
                             bolt.setAlpha(255);
-
                             // ── ③ 冲击波 ──
                             if (wave != null) {
                                 wave.setProgress(f);
                                 int wsz = Theme.dp(c, ISZ + 6);
                                 wave.setBounds(0, 0, wsz, wsz);
                             }
+                            try { st.invalidate(); } catch (Throwable ignored) {}
                         }
                     });
-                    bindRowAnimator(st, va);
                 }
             } else {
                 // ══ 指令：环形涟漪（信号发出 → 收回）══
@@ -10864,17 +10870,12 @@ public final class TGAutoSignCore {
                     st.setCompoundDrawables(rp, null, null, null);
                     st.setCompoundDrawablePadding(Theme.dp(c, 5));
 
-                    android.animation.ValueAnimator va = android.animation.ValueAnimator.ofFloat(0f, 1f);
-                    va.setDuration(1900);                     // 比原先的转圈慢得多
-                    va.setRepeatCount(android.animation.ValueAnimator.INFINITE);
-                    va.setRepeatMode(android.animation.ValueAnimator.RESTART);
-                    va.setInterpolator(new android.view.animation.LinearInterpolator());
-                    va.addUpdateListener(new android.animation.ValueAnimator.AnimatorUpdateListener() {
-                        @Override public void onAnimationUpdate(android.animation.ValueAnimator a) {
-                            rp.setProgress((Float) a.getAnimatedValue());
+                    registerRowPulse(st, new RowPulse() {
+                        @Override public void onTick(long up) {
+                            rp.setProgress((up % 1900L) / 1900f);
+                            try { st.invalidate(); } catch (Throwable ignored) {}
                         }
                     });
-                    bindRowAnimator(st, va);
                 }
             }
         }
@@ -11032,6 +11033,9 @@ public final class TGAutoSignCore {
     /** 目标页根容器与 tab 行（供高度动态计算）。 */
     private LinearLayout listRootBoxRef;
     private LinearLayout listTabBarRef;
+
+    /** true = 原地刷新（筛选/搜索/排序）不播入场动画，立刻显示，避免"点一下等半秒"。 */
+    private boolean listNoStagger = false;
 
     /** 目标列表单次渲染的上下文（2026-12-31 性能：避免逐行重复 prefs 读取与 O(n²) 重复检测）。 */
     private java.util.List<Map<String, Object>> listPassSnap = null;
@@ -14387,6 +14391,8 @@ public final class TGAutoSignCore {
             android.view.Window w = dlg.getWindow();
             if (w != null) {
                 w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+                // 关闭系统窗口动画：入场动画由卡片自己做（否则两层动画叠加，官方版上会顿一下）
+                try { w.setWindowAnimations(0); } catch (Throwable ignored) {}
                 int wpx = act.getResources().getDisplayMetrics().widthPixels;
                 int wTarget = Math.min((int) (wpx * 0.92f), Theme.dp(act, 400));
                 w.setLayout(wTarget, -2);
@@ -16039,6 +16045,14 @@ public final class TGAutoSignCore {
 
     /** 目标列表里：重填行（原地刷新用，不重建对话框）。 */
     private void fillTargetRows(Activity act) {
+        listNoStagger = false;
+        try { Theme.freeze(act); } catch (Throwable ignored) {}
+        try { fillTargetRowsInner(act); } finally { try { Theme.unfreeze(); } catch (Throwable ignored) {} }
+    }
+
+    /** 原地刷新（筛选/搜索/排序）：不播 stagger 入场，行立刻可见。 */
+    private void fillTargetRowsQuick(Activity act) {
+        listNoStagger = true;
         try { Theme.freeze(act); } catch (Throwable ignored) {}
         try { fillTargetRowsInner(act); } finally { try { Theme.unfreeze(); } catch (Throwable ignored) {} }
     }
@@ -16095,7 +16109,8 @@ public final class TGAutoSignCore {
                     // 2026-10-09：目标列表也**依次落入**（用户要求）。
                     //   alwaysPlay=true —— 这是独立弹窗，不该受主面板的节流影响。
                     View _lr = targetRow(listRowsHost, m, st, "more");
-                    staggerIn(_lr, Math.min(shownN, 14) * 40, true);
+                    // 入场错峰收短：最多 10 行 × 22ms（原来 14×40=560ms，点开要等半秒才全出来）
+                    if (!listNoStagger) staggerIn(_lr, Math.min(shownN, 10) * 22, true);
                     shownN++;
                 } catch (Throwable _row) {
                     // 失败的行不静默消失，画一行降级提示 ——
@@ -16473,7 +16488,7 @@ public final class TGAutoSignCore {
                         listTab = "target";
                         rebuildTabHost(tabBody, act);
                     }
-                    fillTargetRows(act);
+                    fillTargetRowsQuick(act);
                     refitTargetList(act);      // 搜索后行数变化 → 重算高度（2026-10-16）
                     return true;
                 }
@@ -16505,7 +16520,7 @@ public final class TGAutoSignCore {
                         if (f.equals(listFilter)) return;
                         listFilter = f;
                         refreshFilterChips(act);
-                        fillTargetRows(act);
+                        fillTargetRowsQuick(act);
                         refitTargetList(act);  // 筛选后行数变化 → 重算高度（2026-10-16）
                     }
                 });
@@ -16724,7 +16739,9 @@ public final class TGAutoSignCore {
                         } catch (Throwable ignored) {}
                         if (realAvail < minOne) realAvail = minOne;
 
-                        int target = Math.min(contentH, realAvail);
+                        // 2026-12-31 样式统一：目标列表的框**恒定占满可用高度**（不再随内容/筛选伸缩），
+                        //   切换筛选、搜索、增删目标时框大小完全一致；内容少时框内留白，不塌。
+                        int target = realAvail;
                         if (target < minOne) target = minOne;
 
                         android.view.ViewGroup.LayoutParams lp = listSv.getLayoutParams();
@@ -20625,6 +20642,10 @@ public final class TGAutoSignCore {
             long now = System.currentTimeMillis();
             if (now - _diagSummaryAt < 60000L) return;
             _diagSummaryAt = now;
+            // 诊断日志关着时 summary 构造出来也会被丢弃 —— 直接不算（官方版每 60 秒少一次无谓开销）
+            boolean diagOn = false;
+            try { diagOn = prefs.getBoolean(KEY_DIAG_LOG, false); } catch (Throwable ignored) {}
+            if (!diagOn) return;
             Diag.flushSummary();
         } catch (Throwable ignored) {}
     }
@@ -23778,19 +23799,61 @@ public final class TGAutoSignCore {
         try { if (bar.isAttachedToWindow()) ensureStateBarAnim(bar.getContext()); } catch (Throwable ignored) {}
     }
 
-    /** 行内小动画（闪电/涟漪）挂到 View 生命周期：attach 才跑、detach 即停。 */
-    private void bindRowAnimator(final View anchor, final android.animation.ValueAnimator va) {
-        if (anchor == null || va == null) return;
+    /** 行内状态动效回调（由单一 ticker 驱动）。 */
+    private interface RowPulse { void onTick(long uptimeMs); }
+
+    /** 挂在窗口上的行动效登记表（View 为键；detach 自动移除）。 */
+    private final java.util.WeakHashMap<View, RowPulse> rowPulses =
+            new java.util.WeakHashMap<View, RowPulse>();
+    private android.animation.ValueAnimator rowPulseVa = null;
+
+    /** 行内小动画（闪电/涟漪）挂到 View 生命周期：attach 才登记、detach 即移除。 */
+    private void registerRowPulse(final View anchor, final RowPulse p) {
+        if (anchor == null || p == null) return;
+        rowPulses.put(anchor, p);
+        anchor.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {
+                try {
+                    rowPulses.put(anchor, p);
+                    ensureRowPulseAnim(anchor.getContext());
+                } catch (Throwable ignored) {}
+            }
+            @Override public void onViewDetachedFromWindow(View v) {
+                try { rowPulses.remove(anchor); } catch (Throwable ignored) {}
+            }
+        });
+        try { if (anchor.isAttachedToWindow()) ensureRowPulseAnim(anchor.getContext()); } catch (Throwable ignored) {}
+    }
+
+    private void ensureRowPulseAnim(Context c) {
         try {
-            if (anchor.isAttachedToWindow()) va.start();
-            anchor.addOnAttachStateChangeListener(new android.view.View.OnAttachStateChangeListener() {
-                @Override public void onViewAttachedToWindow(View v) {
-                    try { if (!va.isStarted()) va.start(); } catch (Throwable ignored) {}
-                }
-                @Override public void onViewDetachedFromWindow(View v) {
-                    try { va.cancel(); } catch (Throwable ignored) {}
+            if (rowPulseVa != null && rowPulseVa.isRunning()) return;
+            if (rowPulses.isEmpty()) return;
+            rowPulseVa = android.animation.ValueAnimator.ofFloat(0f, 1f);
+            rowPulseVa.setDuration(1000);
+            rowPulseVa.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            rowPulseVa.setInterpolator(new android.view.animation.LinearInterpolator());
+            rowPulseVa.addUpdateListener(new android.animation.ValueAnimator.AnimatorUpdateListener() {
+                @Override public void onAnimationUpdate(android.animation.ValueAnimator a) {
+                    try {
+                        long up = android.os.SystemClock.uptimeMillis();
+                        java.util.Iterator<java.util.Map.Entry<View, RowPulse>> it =
+                                rowPulses.entrySet().iterator();
+                        boolean any = false;
+                        while (it.hasNext()) {
+                            java.util.Map.Entry<View, RowPulse> e = it.next();
+                            View v = e.getKey();
+                            RowPulse p = e.getValue();
+                            if (v == null || p == null || !v.isAttachedToWindow()) { it.remove(); continue; }
+                            any = true;
+                            if (!v.isShown()) continue;
+                            try { p.onTick(up); } catch (Throwable ignored) {}
+                        }
+                        if (!any) { a.cancel(); rowPulseVa = null; }
+                    } catch (Throwable ignored) {}
                 }
             });
+            rowPulseVa.start();
         } catch (Throwable ignored) {}
     }
 

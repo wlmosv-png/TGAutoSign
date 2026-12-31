@@ -145,6 +145,7 @@ final class JmbDock {
         private final Paint markPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint caretPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pressedPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path clipPath = new Path();
         private final RectF rect = new RectF();
         private final RectF caretRect = new RectF();
@@ -156,6 +157,35 @@ final class JmbDock {
 
         private float pulse = 0.55f;      // 0..1 呼吸值
         private boolean pressed = false;
+        // 2026-12-31 性能：光标呼吸不再用常驻 ValueAnimator（60fps 全屏重绘），
+        //   改为 20fps 轻量 tick（50ms 一次），且仅在可见时运行；官方版常驻悬浮条不再拖慢宿主。
+        private boolean pulseOn = false;
+        private long pulseT0 = 0L;
+        private final Runnable pulseTick = new Runnable() {
+            @Override public void run() {
+                if (!pulseOn) return;
+                try {
+                    long el = (android.os.SystemClock.uptimeMillis() - pulseT0) % 2500L;
+                    float t = el / 1250f;
+                    pulse = t <= 1f ? t : (2f - t);
+                    invalidate();
+                    handler.postDelayed(this, 50L);
+                } catch (Throwable ignored) {}
+            }
+        };
+
+        private void startPulse() {
+            if (pulseOn) return;
+            pulseOn = true;
+            pulseT0 = android.os.SystemClock.uptimeMillis();
+            handler.removeCallbacks(pulseTick);
+            handler.postDelayed(pulseTick, 50L);
+        }
+
+        private void stopPulse() {
+            pulseOn = false;
+            handler.removeCallbacks(pulseTick);
+        }
 
         private final Handler handler = new Handler(Looper.getMainLooper());
         private final Runnable longPress = new Runnable() {
@@ -266,6 +296,16 @@ final class JmbDock {
                     new int[]{withAlpha(0xFFFFFF, 0x00), withAlpha(0xFFFFFF, dk ? 0x34 : 0x78),
                             withAlpha(0xFFFFFF, 0x00)},
                     new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
+            // 光标柔光：shader 只建一次（原实现每帧 new RadialGradient，很贵），亮度用 paint.alpha 调
+            try {
+                float cx = w - padR - caretW / 2f;
+                float cy = h / 2f;
+                float gr = dp(7f);
+                glowPaint.setShader(new RadialGradient(cx, cy, gr,
+                        new int[]{withAlpha(accent, 0x50), withAlpha(accent, 0x00)},
+                        new float[]{0f, 1f}, Shader.TileMode.CLAMP));
+            } catch (Throwable ignored) {}
+            pressedPaint.setColor(withAlpha(0xFFFFFF, dk ? 0x12 : 0x20));
         }
 
         @Override protected void onDraw(Canvas canvas) {
@@ -277,15 +317,12 @@ final class JmbDock {
             rect.set(0f, 0f, w, h);
             canvas.drawRoundRect(rect, r, r, bgPaint);
 
-            // 2) 顶部内高光（只画上半圆角内的一条细线）
-            canvas.save();
-            canvas.clipPath(clipPath);
+            // 2) 顶部内高光 + 按压反馈（不再 save/clipPath/restore —— 都在胶囊内部，无需裁剪）
             float hy = dp(1.2f);
             canvas.drawLine(r * 0.55f, hy, w - r * 0.55f, hy, hiPaint);
             if (pressed) {
-                canvas.drawColor(withAlpha(0xFFFFFF, dk ? 0x12 : 0x20));
+                canvas.drawRoundRect(rect, r, r, pressedPaint);
             }
-            canvas.restore();
 
             // 3) 渐变细描边（呼吸时描边略亮）
             float bp = 0.72f + 0.28f * pulse;
@@ -317,11 +354,9 @@ final class JmbDock {
             caretPaint.setColor(withAlpha(accent, Math.round(255 * ca)));
             canvas.drawRoundRect(caretRect, caretW / 2f, caretW / 2f, caretPaint);
 
-            // 光标外一圈很淡的辉光（只在脉冲峰值时明显）
+            // 光标外一圈很淡的辉光（shader 已缓存，仅调 paint alpha）
             float gr = dp(7f);
-            glowPaint.setShader(new RadialGradient(caretX + caretW / 2f, cy, gr,
-                    new int[]{withAlpha(accent, Math.round(0x50 * pulse)), withAlpha(accent, 0x00)},
-                    new float[]{0f, 1f}, Shader.TileMode.CLAMP));
+            glowPaint.setAlpha(Math.max(0, Math.min(255, Math.round(255 * pulse))));
             canvas.drawCircle(caretX + caretW / 2f, cy, gr, glowPaint);
         }
 
@@ -377,33 +412,29 @@ final class JmbDock {
             return super.performClick();
         }
 
-        private ValueAnimator pulseAnim;
-
         @Override protected void onAttachedToWindow() {
             super.onAttachedToWindow();
+            try { if (isShown()) startPulse(); } catch (Throwable ignored) {}
+        }
+
+        @Override protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
             try {
-                final ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
-                va.setDuration(1250);
-                va.setRepeatMode(ValueAnimator.REVERSE);
-                va.setRepeatCount(ValueAnimator.INFINITE);
-                va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
-                    @Override public void onAnimationUpdate(ValueAnimator a) {
-                        try {
-                            Object o = a.getAnimatedValue();
-                            pulse = o instanceof Float ? ((Float) o).floatValue() : 1f;
-                            invalidate();
-                        } catch (Throwable ignored) {}
-                    }
-                });
-                va.start();
-                pulseAnim = va;
+                if (visibility == VISIBLE && isAttachedToWindow()) startPulse();
+                else stopPulse();
+            } catch (Throwable ignored) {}
+        }
+
+        @Override protected void onVisibilityChanged(View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
+            try {
+                if (visibility == VISIBLE && isAttachedToWindow()) startPulse();
+                else stopPulse();
             } catch (Throwable ignored) {}
         }
 
         @Override protected void onDetachedFromWindow() {
-            try {
-                if (pulseAnim != null) pulseAnim.cancel();
-            } catch (Throwable ignored) {}
+            stopPulse();
             try { handler.removeCallbacksAndMessages(null); } catch (Throwable ignored) {}
             super.onDetachedFromWindow();
         }
