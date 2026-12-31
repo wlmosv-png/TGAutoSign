@@ -26476,8 +26476,22 @@ public final class TGAutoSignCore {
                         return rm;
                     }
                 }
-                // reply_to 指向的不是我们发的消息（可能是别人引用了别的消息）：
-                // 继续往下走降级判据，而不是直接放弃。
+                // reply_to 指向的不是我们发的消息（可能是别人引用了别的消息）。
+                //
+                // ── 本轮：群聊一律不许降级 ──
+                // 旧实现在这里「继续往下走降级判据」，于是：
+                //   群里 A 发了「签到」→ bot 回「签到成功」并引用 A 那条 →
+                //   我们自己那条仍在等的目标（同群、同一个 bot、同一时间窗）被关联上
+                //   → 假成功 + 写 last_ → 当天不再补签。
+                // 短链 judgeReplyByPeer 早已禁止这种降级，两条链口径不一致本身就是隐患。
+                // 现在统一走 SignLogic.quoteMismatchFallback：群聊不降级、私聊保留
+                //（私聊只有 bot 一个对话方，引用历史消息不影响归属）。
+                if (!SignLogic.quoteMismatchFallback(group)) {
+                    rm.target = null;
+                    rm.method = "REPLY_TO_MISMATCH";
+                    rm.candidateCount = 0;
+                    return rm;
+                }
             }
 
             // ② BOT_DID：发送者是 bot，按 bot id 精确选目标
@@ -26617,15 +26631,19 @@ public final class TGAutoSignCore {
                 //   60 秒阈值能区分"先后两次签到"，同时不会在"两条目标同一轮
                 //   被并发触发"时乱认（那种情况仍判 AMBIGUOUS）。
                 final long DISAMBIG_MIN_GAP_MS = 60000L;
-                int newestIdx = -1;
+                // 判据下沉到 SignLogic.newestGapWinner（纯逻辑 + 单测），
+                // 短链 judgeReplyByPeer 用的是同一个函数 —— 同一条消息走哪条锚点结论都一样。
+                long[] candSentArr = new long[candSent2.size()];
+                for (int ci = 0; ci < candSentArr.length; ci++) candSentArr[ci] = candSent2.get(ci).longValue();
+                int newestIdx = SignLogic.newestGapWinner(candSentArr, DISAMBIG_MIN_GAP_MS);
                 long best = 0L, second = 0L;
-                for (int ci = 0; ci < candSent2.size(); ci++) {
-                    long v = candSent2.get(ci).longValue();
-                    if (v > best) { second = best; best = v; newestIdx = ci; }
+                for (int ci = 0; ci < candSentArr.length; ci++) {
+                    long v = candSentArr[ci];
+                    if (v > best) { second = best; best = v; }
                     else if (v > second) { second = v; }
                 }
                 Map<String, Object> newestTarget = null;
-                if (newestIdx >= 0 && best - second >= DISAMBIG_MIN_GAP_MS) {
+                if (newestIdx >= 0) {
                     // 重扫一遍取对应条目（candSent2 只存了时间，没存引用）
                     int n = 0;
                     for (Map<String, Object> m : list) {
@@ -27392,6 +27410,7 @@ public final class TGAutoSignCore {
             }
             int hitAcc = -1; String hitPrefix = null; Map<String, Object> hitTarget = null;
             boolean hitByReplyTo = false;
+            boolean hitByNewest = false;
             // ── 精确优先：引用回复按 msg_id_ 对上「我们发出的那条」──
             if (replyToId > 0) {
                 for (int slot : accountSlots()) {
@@ -27423,6 +27442,13 @@ public final class TGAutoSignCore {
             if (hitTarget == null) {
                 int cand = 0;
                 Map<String, Object> only = null; String onlyPfx = null; int onlyAcc = -1;
+                // 多候选时与长消息链同一判据（SignLogic.newestGapWinner）：
+                //   同一条 bot 回复无论从哪个锚点进来，结论必须一致；
+                //   旧实现是长链认「明显最新鲜」、短链一律不猜 —— 同一个场景两条链两种结果。
+                java.util.List<Map<String, Object>> candTargets = new java.util.ArrayList<Map<String, Object>>();
+                java.util.List<String> candPfxs = new java.util.ArrayList<String>();
+                java.util.List<Integer> candAccs = new java.util.ArrayList<Integer>();
+                java.util.List<Long> candSent = new java.util.ArrayList<Long>();
                 for (int slot : accountSlots()) {
                     String pfx = accountPrefix(slot);
                     java.util.List<Map<String, Object>> l = new java.util.ArrayList<Map<String, Object>>();
@@ -27433,15 +27459,36 @@ public final class TGAutoSignCore {
                         if (!(isSentPendingFresh(pfx, id) || isPendingFresh(pfx, id))) continue;
                         cand++;
                         only = m; onlyPfx = pfx; onlyAcc = slot;
+                        candTargets.add(m); candPfxs.add(pfx); candAccs.add(Integer.valueOf(slot));
+                        // 只取「今天仍在途」的发送时刻：isOptimisticToday 带日期语义
+                        // （opt_ 只在当天有效），跨天残留不会被当成今天发的。
+                        long _sent = 0L;
+                        if (stateStore.isOptimisticToday(pfx, id)) {
+                            _sent = prefs.getLong(pfx + "sent_at_" + id, 0L);
+                        }
+                        candSent.add(Long.valueOf(_sent));
                     }
                 }
                 if (cand == 1) {
                     hitTarget = only; hitPrefix = onlyPfx; hitAcc = onlyAcc;
                 } else if (cand > 1) {
-                    jlog("[" + source + "] 会话 " + peerUid + " 有 " + cand
-                         + " 个在等结论的目标且这条不是引用回复 → 不猜，等更明确的信号"
-                         + (replyToId > 0 ? "（reply_to=" + replyToId + " 未匹配上）" : ""));
-                    return 0;
+                    final long DISAMBIG_MIN_GAP_MS = 60000L;
+                    long[] arr = new long[candSent.size()];
+                    for (int ci = 0; ci < arr.length; ci++) arr[ci] = candSent.get(ci).longValue();
+                    int win = SignLogic.newestGapWinner(arr, DISAMBIG_MIN_GAP_MS);
+                    if (win >= 0 && win < candTargets.size()) {
+                        hitTarget = candTargets.get(win);
+                        hitPrefix = candPfxs.get(win);
+                        hitAcc = candAccs.get(win).intValue();
+                        hitByNewest = true;
+                        jlog("[" + source + "] 会话 " + peerUid + " 有 " + cand
+                             + " 个在等结论的目标 → 取明显最新鲜的一条 " + entryId(hitTarget));
+                    } else {
+                        jlog("[" + source + "] 会话 " + peerUid + " 有 " + cand
+                             + " 个在等结论的目标且这条不是引用回复 → 不猜，等更明确的信号"
+                             + (replyToId > 0 ? "（reply_to=" + replyToId + " 未匹配上）" : ""));
+                        return 0;
+                    }
                 }
             }
             if (hitTarget == null) return 0;
@@ -27463,6 +27510,7 @@ public final class TGAutoSignCore {
             jlog("[" + source + "] 命中在等的目标 " + entryId(_tg) + " @" + accountLabel(_acc)
                  + " 正文=" + clip(_txt, 60) + (_isMedia ? "（媒体）" : ""));
             final int _bindMethod = hitByReplyTo ? SignLogic.BIND_REPLY_TO
+                    : hitByNewest ? SignLogic.BIND_PEER_TTL_NEWEST
                     : (peerUid > 0L ? SignLogic.BIND_BOT_DID : SignLogic.BIND_PEER_TTL);
             final boolean _taskInFlight = isSentPendingFresh(_pfx, entryId(_tg));
             mainHandler.post(new Runnable() { @Override public void run() {
@@ -28146,7 +28194,10 @@ public final class TGAutoSignCore {
             // 同一条回复只判一次（TG 多源重复投递，实测重复 2~4 次）
             Object midObj = getFieldValSafe(msg, "id");
             int midForDedup = midObj instanceof Number ? ((Number) midObj).intValue() : 0;
-            if (verdictDup("reply:" + did + ":" + midForDedup + ":" + replyText.hashCode())) {
+            // 去重键带账号：两个账号同时在同一个群里时，同一条群消息（同样的 did+mid）
+            // 原本会被先到的账号判掉并写入去重表 → 后一个账号的目标一整天都等不到这条回复。
+            // 账号维度缺失是跨账号串扰的典型形态（SignLogic.verdictKey 带单测）。
+            if (verdictDup(SignLogic.verdictKey(_rtPrefix, did, midForDedup, replyText))) {
                 logd("[回复判定] 重复投递，跳过（mid=" + midForDedup + "）");
                 continue;   // 跳过本条重复，批内后续继续判
             }
@@ -28154,6 +28205,11 @@ public final class TGAutoSignCore {
             final long fFromUid = fromUid;
             final boolean fIsGroupPeer = isGroupPeer;
             final String _rmMethod = rm.method;
+            // 关联到的目标 id（rm.target 为空的分支上面已 continue，这里必有值）。
+            // 判定与记账一律以它为准：同一会话挂多个目标时，
+            // 旧实现按「该会话所有在途目标」逐个写 last_/失败 →
+            // bot 的一条回复把整排目标同时标成已签（假成功），一条失败又把别的目标退避。
+            final String _boundTargetId = rm.target != null ? entryId(rm.target) : null;
             mainHandler.post(() -> {
                 try {
                     // 用 hook 实例锁定的账号；拿不到（旧调用点）才回退全局值
@@ -28194,6 +28250,15 @@ public final class TGAutoSignCore {
                             } catch (Throwable ignored) {}
                         }
                     } catch (Throwable ignored) {}
+                    // 判定 / 记账的目标集合：只认这条回复关联到的那一个目标。
+                    // （_boundTargetId 为空只可能来自旧调用点，退回该会话全部目标。）
+                    final java.util.List<Map<String, Object>> chatTargets =
+                            new ArrayList<Map<String, Object>>();
+                    for (Map<String, Object> _m : judgeTargets) {
+                        if (entryDid(_m) != did) continue;
+                        if (_boundTargetId != null && !_boundTargetId.equals(entryId(_m))) continue;
+                        chatTargets.add(_m);
+                    }
                     // 「已签过/重复」必须先判且同样标记已签：
                     // 否则 last_ 不写 → 日历不绿 → 心跳每 90 秒再发一次（死循环）
                     // 判定逻辑已抽到 SignLogic（纯逻辑、有单测）：返回 {判定码, 命中词}
@@ -28206,7 +28271,7 @@ public final class TGAutoSignCore {
                         // 看不出是这个原因。现在落到归类 judge_off，界面显式标注。
                         logd("【回复判定】自动判定已关闭，本次回复只记录不判定: " + clip(replyText, 50)
                              + "（如需自动判成败，去 设置 → 判定机器人回复 → 打开「自动判定成功 / 失败」）");
-                        for (Map<String, Object> m : judgeTargets) {
+                        for (Map<String, Object> m : chatTargets) {
                             if (entryDid(m) != did) continue;
                             markResultCode(prefix, entryId(m), SignLogic.R_JUDGE_OFF);
                         }
@@ -28220,7 +28285,7 @@ public final class TGAutoSignCore {
                     // 进度语永远只是中间态，任何模式下都不产生结论。
                     if (SignLogic.looksLikeProgress(replyText)) {
                         String only = null;
-                        for (Map<String,Object> target : judgeTargets) {
+                        for (Map<String,Object> target : chatTargets) {
                             if (entryDid(target) != did || !isSentPendingFresh(prefix,entryId(target))) continue;
                             if (only != null) return; // ambiguous peer: no attribution
                             only = entryId(target);
@@ -28249,7 +28314,7 @@ public final class TGAutoSignCore {
                         Object[] lvd = SignLogic.verdictDetail(replyText, null, SignLogic.WORDS_NONE, looseFail);
                         if (((Integer) lvd[0]).intValue() == SignLogic.V_FAILED) {
                             String lhit = String.valueOf(lvd[1]);
-                            for (Map<String, Object> m : judgeTargets) {
+                            for (Map<String, Object> m : chatTargets) {
                                 if (entryDid(m) != did) continue;
                                 String lid = entryId(m);
                                 long lSent = prefs.getLong(prefix + "sent_at_" + lid, 0L);
@@ -28282,7 +28347,7 @@ public final class TGAutoSignCore {
                         if (((Integer) lvd[0]).intValue() == SignLogic.V_SIGNED) {
                             String lhit2 = String.valueOf(lvd[1]);
                             int lz2 = 0;
-                            for (Map<String, Object> m : judgeTargets) {
+                            for (Map<String, Object> m : chatTargets) {
                                 if (entryDid(m) != did) continue;
                                 String lid = entryId(m);
                                 prefs.edit().putInt(kRetry(prefix, lid), 0)
@@ -28303,7 +28368,7 @@ public final class TGAutoSignCore {
                         // 与失败分支对齐：sent_at_ 在 PENDING_TTL 窗口内才算"在等这次签到"。
                         int lz = 0;
                         long lnow = System.currentTimeMillis();
-                        for (Map<String, Object> m : judgeTargets) {
+                        for (Map<String, Object> m : chatTargets) {
                             if (entryDid(m) != did) continue;
                             String lid = entryId(m);
                             long lSent = prefs.getLong(prefix + "sent_at_" + lid, 0L);
@@ -28326,7 +28391,7 @@ public final class TGAutoSignCore {
                     //   仅保留 extraOk/extraFail（全局用户词）用于日志标注「（你的自定义词）」。
                     String[] extraOk = null, extraFail = null;
                     Map<String, Object> hitEntry = null;
-                    for (Map<String, Object> m : judgeTargets) {
+                    for (Map<String, Object> m : chatTargets) {
                         if (entryDid(m) != did) continue;
                         hitEntry = m;
                         break;
@@ -28417,7 +28482,7 @@ public final class TGAutoSignCore {
                         int marked = 0;
                         java.util.List<Map<String, Object>> inflight = new java.util.ArrayList<Map<String, Object>>();
                         java.util.List<Map<String, Object>> others = new java.util.ArrayList<Map<String, Object>>();
-                        for (Map<String, Object> m : judgeTargets) {
+                        for (Map<String, Object> m : chatTargets) {
                             if (entryDid(m) != did) continue;
                             String _cid = entryId(m);
                             if (isSentPendingFresh(prefix, _cid) || isPendingFresh(prefix, _cid)) inflight.add(m);
@@ -28489,7 +28554,7 @@ public final class TGAutoSignCore {
                            处置：写 kLast（标已签）+ 清重试/发送痕迹，当天安静收工。
                            界面归类码沿用 R_EXHAUSTED，但状态文案显示为「今日已签」
                            并附注"额度用完"，用户一眼能看出是怎么回事。 */
-                        for (Map<String, Object> m : judgeTargets) {
+                        for (Map<String, Object> m : chatTargets) {
                             if (entryDid(m) != did) continue;
                             String id = entryId(m);
                             prefs.edit()
@@ -28512,7 +28577,7 @@ public final class TGAutoSignCore {
 
                     if (verdict == SignLogic.V_FAILED) {
                         // 撤销该 bot 最近 30 分钟内发过签到请求的条目（多指令时只动刚发的那条）
-                        for (Map<String, Object> m : judgeTargets) {
+                        for (Map<String, Object> m : chatTargets) {
                             if (entryDid(m) != did) continue;
                             String id = entryId(m);
                             // 2026-11-01：已签不翻转（否则第二条营销消息就会把成功结论撤掉）
@@ -28571,7 +28636,7 @@ public final class TGAutoSignCore {
                         } else {
                         boolean asOk = "loose".equals(_fb);
                         int marked = 0;
-                        for (Map<String, Object> m : judgeTargets) {
+                        for (Map<String, Object> m : chatTargets) {
                             if (entryDid(m) != did) continue;
                             String id = entryId(m);
                             if (asOk) {
@@ -28626,7 +28691,7 @@ public final class TGAutoSignCore {
                        前者 3 分钟就收工，后者才等 10 分钟。
                        此前只有"就地对答"路径写这个键，回复判定路径漏了，
                        于是所有判不出的回复都被当成"静默"，白等 10 分钟、多发 10 条。 */
-                    for (Map<String, Object> m : judgeTargets) {
+                    for (Map<String, Object> m : chatTargets) {
                         if (entryDid(m) != did) continue;
                         try {
                             prefs.edit().putString(Keys.answered(prefix, entryId(m)), todayStr()).commit();
@@ -28649,7 +28714,7 @@ public final class TGAutoSignCore {
                             logd("【回复判定】" + did + " 群聊非 bot 消息，不入未识别池: " + clip(replyText, 30));
                         }
                         // 2026-11-12 P0：与短消息链同口径 —— 不得无条件升级（两链必须一致）。
-                        for (Map<String, Object> m : judgeTargets) {
+                        for (Map<String, Object> m : chatTargets) {
                             if (entryDid(m) != did) continue;
                             String _mid = entryId(m);
                             boolean _mfresh = isSentPendingFresh(prefix, _mid);
@@ -28674,7 +28739,7 @@ public final class TGAutoSignCore {
                         // 不改变任何判定：只是让事实可查。
                         try {
                             boolean _inflightHit = false;
-                            for (Map<String, Object> _mi : judgeTargets) {
+                            for (Map<String, Object> _mi : chatTargets) {
                                 if (entryDid(_mi) != did) continue;
                                 String _miid = entryId(_mi);
                                 if (isSentPendingFresh(prefix, _miid) || isPendingFresh(prefix, _miid)) {
@@ -28715,7 +28780,7 @@ public final class TGAutoSignCore {
                             logd("【回复判定】" + did + " 群聊非 bot 消息，不入未识别池: " + clip(replyText, 30));
                         }
                         if (_senderIsBot && replyText.length() >= 2 && replyText.length() <= 1000) {
-                            for (Map<String, Object> m : judgeTargets) {
+                            for (Map<String, Object> m : chatTargets) {
                                 if (entryDid(m) != did) continue;
                                 String rid = entryId(m);
                                 // 2026-10-06 重构（问题 2）：从「只留最后一条」改为「保留最近 N 条」。
@@ -28746,7 +28811,7 @@ public final class TGAutoSignCore {
                         // 超时路径可能已先把归类写成 no_reply（bot 回得比超时晚几秒），
                         // 而回复到达时没人去改它 —— 用户看到「bot 未回复」但日志里明明有回复。
                         // 此刻事实是「bot 回了、判不出」，归类必须跟着改。
-                        for (Map<String, Object> m : judgeTargets) {
+                        for (Map<String, Object> m : chatTargets) {
                             if (entryDid(m) != did) continue;
                             String cid = entryId(m);
                             int curRc = resultCodeOf(prefix, cid);

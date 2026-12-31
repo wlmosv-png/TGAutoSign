@@ -119,6 +119,32 @@ public final class ReplyContextBindingTest {
         SignLogic.StageResult sr = SignLogic.decideByStage(in("操作成功", SignLogic.BIND_REPLY_TO, true, SignLogic.GRADE_CORR));
         eq("hitword.操作成功命中词", sr.hitWord, "操作成功");
 
+        // ── r29：引用回复未命中时的降级口径（两条接收链统一）──
+        eq("quote.group禁止降级", SignLogic.quoteMismatchFallback(true), false);
+        eq("quote.private允许降级", SignLogic.quoteMismatchFallback(false), true);
+
+        // ── r29：多候选「明显最新鲜」消歧（长短链共用同一纯函数）──
+        eq("gap.单候选即命中", SignLogic.newestGapWinner(new long[]{1000L}, 60000L), 0);
+        eq("gap.两条相隔60秒取最新", SignLogic.newestGapWinner(new long[]{1000L, 61000L}, 60000L), 1);
+        eq("gap.两条相隔59秒不猜", SignLogic.newestGapWinner(new long[]{1000L, 60000L}, 60000L), -1);
+        eq("gap.并发同一时刻不猜", SignLogic.newestGapWinner(new long[]{5000L, 5000L}, 60000L), -1);
+        eq("gap.三条取唯一最新", SignLogic.newestGapWinner(new long[]{1000L, 50000L, 200000L}, 60000L), 2);
+        eq("gap.空数组不猜", SignLogic.newestGapWinner(new long[0], 60000L), -1);
+        eq("gap.null不猜", SignLogic.newestGapWinner(null, 60000L), -1);
+        eq("gap.零时间戳不猜", SignLogic.newestGapWinner(new long[]{0L, 0L}, 60000L), -1);
+        eq("gap.零时间戳次新不构成差距", SignLogic.newestGapWinner(new long[]{1000L, 0L}, 60000L), -1);
+        eq("gap.最新为0且多条不猜", SignLogic.newestGapWinner(new long[]{0L, 0L, 0L}, 60000L), -1);
+
+        // ── r29：判定去重键必须带账号（跨账号同群同消息不再互相吃掉）──
+        String k1 = SignLogic.verdictKey("acc0_", -100123L, 88, "签到成功");
+        String k2 = SignLogic.verdictKey("acc1_", -100123L, 88, "签到成功");
+        eq("dedup.同账号同消息同键", k1.equals(SignLogic.verdictKey("acc0_", -100123L, 88, "签到成功")), true);
+        eq("dedup.不同账号不同键", k1.equals(k2), false);
+        eq("dedup.不同消息不同键", k1.equals(SignLogic.verdictKey("acc0_", -100123L, 89, "签到成功")), false);
+        eq("dedup.不同会话不同键", k1.equals(SignLogic.verdictKey("acc0_", -100456L, 88, "签到成功")), false);
+        eq("dedup.不同文本不同键", k1.equals(SignLogic.verdictKey("acc0_", -100123L, 88, "签到失败")), false);
+        eq("dedup.null文本安全", SignLogic.verdictKey(null, -100123L, 88, null).length() > 0, true);
+
         System.out.println("ReplyContextBindingTest: 通过 " + pass + " 项，失败 " + fail + " 项");
         if (fail != 0) { System.out.println("FAIL"); System.exit(1); }
         System.out.println("ALL OK");

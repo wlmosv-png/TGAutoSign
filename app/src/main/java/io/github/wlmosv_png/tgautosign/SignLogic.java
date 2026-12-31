@@ -3745,6 +3745,57 @@ public final class SignLogic {
         return replyTo <= 0 || (sentId > 0 && replyTo == sentId);
     }
 
+    /**
+     * 引用回复**没对上**我们发出的那条消息时，是否允许退回到「会话级」关联。
+     *
+     * 为什么群聊必须禁止（两条接收链口径统一）：
+     *   群里 bot 回「签到成功」时，reply_to 常常指向**别人**发出的那条指令。
+     *   一旦允许降级，这条回复会被算到我们那个仍在等的目标头上 ——
+     *   同群多人签到（或群里有人手动签到）就是妥妥的假成功，而且会写 last_，
+     *   当天不再补签。宁可漏判（进待确认，用户一眼能看到），也不误记账。
+     *   长消息链原本允许降级，短链（judgeReplyByPeer）已禁止 —— 现在统一到这里。
+     *
+     * 私聊为什么保留：私聊只有唯一的对话方（bot 本人），它引用历史菜单/旧结果
+     *   不影响归属；若一并禁止，「bot 引用自己的上一条消息回结果」的老机器人
+     *   会永远判不出。
+     */
+    public static boolean quoteMismatchFallback(boolean group) {
+        return !group;
+    }
+
+    /**
+     * 多候选消歧：若「最新候选」比「次新候选」至少新 minGapMs，返回它的下标；否则 -1（不猜）。
+     *
+     * 用于「同一会话挂了多个已发出、等结论的目标」时决定该把这条回复算给谁。
+     * 判据保守：两次签到之间的间隔通常以分钟计，只有明显错开时才敢认；
+     * 并发触发（同一轮两条几乎同时发出）仍是 0 差 → 不猜 → 交给用户确认。
+     */
+    public static int newestGapWinner(long[] sentAt, long minGapMs) {
+        if (sentAt == null || sentAt.length == 0) return -1;
+        int idx = -1;
+        long best = 0L, second = 0L;
+        for (int i = 0; i < sentAt.length; i++) {
+            long v = sentAt[i];
+            if (v > best) { second = best; best = v; idx = i; }
+            else if (v > second) { second = v; }
+        }
+        if (idx < 0 || best <= 0L) return -1;
+        if (sentAt.length == 1) return idx;
+        return (best - second >= minGapMs) ? idx : -1;
+    }
+
+    /**
+     * 判定去重键。**必须带账号前缀**。
+     *
+     * 事故形态：两个账号同时在同一个群里时，同一条群消息（同样的 dialogId + msgId）
+     * 会被先到的那个账号判掉并写入去重表 → 后一个账号的目标这一天永远等不到这条回复
+     * （表现为「账号2 明明 bot 回了却判不出」）。加入 prefix 后两个账号各判各的。
+     */
+    public static String verdictKey(String prefix, long did, int mid, String text) {
+        return (prefix == null ? "" : prefix) + did + ":" + mid + ":"
+                + (text == null ? 0 : text.hashCode());
+    }
+
     public static boolean pendingAutoRetryDue(long pendingAtMs, long nowMs, int attempts,
                                                int retryToday, int retryLimit) {
         return pendingAutoRetryDue(pendingAtMs, nowMs, attempts, retryToday, retryLimit, 0L);
