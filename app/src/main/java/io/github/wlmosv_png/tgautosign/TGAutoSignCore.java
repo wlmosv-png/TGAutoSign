@@ -2414,6 +2414,13 @@ public final class TGAutoSignCore {
 
     public void start() {
         migrateLegacyKeys();
+        // 启动后清掉发送队列里遗留的命令消息（根治「打开 TG 自己弹面板」）
+        try {
+            mainHandler.postDelayed(new Runnable() { @Override public void run() { cleanStaleCommandQueue(); } },
+                    4000L);
+            mainHandler.postDelayed(new Runnable() { @Override public void run() { cleanStaleCommandQueue(); } },
+                    15000L);
+        } catch (Throwable ignored) {}
         // 待确认池的账号化迁移：必须放在任何读取待确认池的代码之前。
         // 幂等（迁完即删旧键），失败只记日志、不阻断启动。
         try { migratePendingConfirmPool(); } catch (Throwable t) { noteSwallowed("start-pending-migrate", t); }
@@ -13357,6 +13364,95 @@ public final class TGAutoSignCore {
     /** 上次真正打开主菜单的时刻（命令级去抖用）。 */
     private volatile long lastMainMenuAt = 0L;
 
+    /**
+     * 同步取「本次要发的这条命令消息」在发送队列里的 date（秒）；取不到返回 0。
+     *
+     * 用途：拦截瞬间判断它是**用户当场发的**（date≈现在）还是 **TG 重发的历史遗留**
+     * （date 是很久以前）。后者不该再弹面板。
+     * 只在命令路径调用（每分钟最多几次），同步扫描成本可忽略。
+     */
+    private long peekSendingMsgDate(Object connObj, Object req, long rid) {
+        try {
+            Object peer = getFieldValSafe(req, "peer");
+            if (peer == null) return 0L;
+            int acc = accountOfConnection(connObj);
+            if (acc < 0) acc = currentAccount();
+            long dialogId = peerDialogId(peer, acc);
+            Class<?> sc = HostSymbols.mapClass("org.telegram.messenger.SendMessagesHelper");
+            if (sc == null) return 0L;
+            java.lang.reflect.Method gi = HostSymbols.method(sc, "getInstance",
+                    new Class<?>[]{int.class}, Boolean.TRUE);
+            if (gi == null) return 0L;
+            gi.setAccessible(true);
+            Object smh = gi.invoke(null, Integer.valueOf(acc));
+            if (smh == null) return 0L;
+            Object msg = findSendingMessage(smh, dialogId, rid);
+            if (msg == null) return 0L;
+            Object dv = getFieldValSafe(msg, "date");
+            return dv instanceof Number ? ((Number) dv).longValue() : 0L;
+        } catch (Throwable t) { return 0L; }
+    }
+
+    /**
+     * 启动后清理「发送队列里遗留的命令消息」（2026-12-31，根治「打开 TG 自己弹面板」）。
+     *
+     * <h3>为什么这才是根治</h3>
+     * TG 会把发不出去的本地消息长期留在 sendingMessages 里，联网/冷启动时重发。
+     * 只要队列里还躺着历史 /jmb，每次启动就会再走一遍拦截 → 面板自己弹出来。
+     * 与其在拦截点一次次判断「这条是不是历史」，不如**把源头清掉**：
+     * 启动几秒后扫一遍队列，凡是文本是 /jmb、/j、/tgas 的本地待发消息直接摘除
+     * （不弹面板、不提示，用户完全无感）。
+     *
+     * 只删「文本恰好是入口命令」的本地消息（id&lt;0），不碰任何真实聊天记录。
+     */
+    private void cleanStaleCommandQueue() {
+        try {
+            Class<?> sc = HostSymbols.mapClass("org.telegram.messenger.SendMessagesHelper");
+            if (sc == null) return;
+            java.lang.reflect.Method gi = HostSymbols.method(sc, "getInstance",
+                    new Class<?>[]{int.class}, Boolean.TRUE);
+            if (gi == null) return;
+            gi.setAccessible(true);
+            int removed = 0;
+            for (int acc : accountSlots()) {
+                Object smh;
+                try { smh = gi.invoke(null, Integer.valueOf(acc)); } catch (Throwable t) { continue; }
+                if (smh == null) continue;
+                Class<?> msgCls = null;
+                try { msgCls = Class.forName("org.telegram.tgnet.TLRPC$Message", false, cl); }
+                catch (Throwable ignored) {}
+                for (java.lang.reflect.Field f : sendingArrayFields(smh.getClass())) {
+                    Object arrObj = f.get(java.lang.reflect.Modifier.isStatic(f.getModifiers()) ? null : smh);
+                    if (!(arrObj instanceof android.util.SparseArray)) continue;
+                    android.util.SparseArray<?> arr = (android.util.SparseArray<?>) arrObj;
+                    java.util.List<Integer> drop = new java.util.ArrayList<Integer>();
+                    int n = arr.size();
+                    for (int i = 0; i < n; i++) {
+                        Object v = arr.valueAt(i);
+                        if (v == null) continue;
+                        if (msgCls != null && !msgCls.isInstance(v)) continue;
+                        Object idv = getFieldValSafe(v, "id");
+                        if (!(idv instanceof Number) || ((Number) idv).intValue() >= 0) continue;
+                        Object txt = getFieldValSafe(v, "message");
+                        if (txt == null) continue;
+                        if (!isBareEntryCommand(String.valueOf(txt))) continue;
+                        drop.add(Integer.valueOf(((Number) idv).intValue()));
+                    }
+                    for (Integer id : drop) {
+                        try {
+                            arr.remove(id.intValue());
+                            removed++;
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
+            if (removed > 0) jlog(3, "[命令] 启动清理：移除 " + removed + " 条遗留的命令消息（不再重发、不再弹面板）");
+        } catch (Throwable t) { noteSwallowed("cleanStaleCommandQueue", t); }
+    }
+
+    /** 最近一次清理时那条待发消息的 date（秒）；-1 = 本轮没取到。 */
+    private volatile long lastPurgeMsgDateSec = -1L;
+
     /** 主菜单对话框句柄（2026-12-31：用于「已在显示就不重复弹」）。 */
     private volatile Object mainMenuDlg = null;
 
@@ -21810,6 +21906,11 @@ public final class TGAutoSignCore {
                         }
                     }
                     if (mid == 0) { diagCmd("找不到正在发送的消息（该对话无 pending） did=" + fDid); return; }
+                    // 记下这条消息的创建时刻：调用方据此区分「用户刚发」与「历史重发」
+                    try {
+                        Object dv = getFieldValSafe(msgObj, "date");
+                        if (dv instanceof Number) lastPurgeMsgDateSec = ((Number) dv).longValue();
+                    } catch (Throwable ignored) {}
                     java.util.ArrayList<Integer> ids = new java.util.ArrayList<Integer>();
                     ids.add(Integer.valueOf(mid));
                     java.util.ArrayList<Long> peers = new java.util.ArrayList<Long>();
@@ -21946,7 +22047,8 @@ public final class TGAutoSignCore {
         java.util.List<java.lang.reflect.Field> out = new java.util.ArrayList<java.lang.reflect.Field>();
         try {
             for (java.lang.reflect.Field f : cls.getDeclaredFields()) {
-                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                // 官方版把 sendingMessages 放在**静态**字段里（实测 13.4.6：静态 L + 实例 b/c/d/e），
+                // 早期只扫实例字段 → 官方版恒「找不到正在发送的消息」。这里两种都扫。
                 if (!android.util.SparseArray.class.isAssignableFrom(f.getType())) continue;
                 try { f.setAccessible(true); } catch (Throwable ignored) {}
                 out.add(f);
@@ -21973,7 +22075,7 @@ public final class TGAutoSignCore {
         try { msgCls = Class.forName("org.telegram.tgnet.TLRPC$Message", false, cl); } catch (Throwable ignored) {}
         try {
             for (java.lang.reflect.Field f : sendingArrayFields(smh.getClass())) {
-                Object arrObj = f.get(smh);
+                Object arrObj = f.get(java.lang.reflect.Modifier.isStatic(f.getModifiers()) ? null : smh);
                 if (!(arrObj instanceof android.util.SparseArray)) continue;
                 android.util.SparseArray<?> arr = (android.util.SparseArray<?>) arrObj;
                 int n = arr.size();
@@ -22476,24 +22578,31 @@ public final class TGAutoSignCore {
     private static final String K_RID_SET = "jmb_cmd_rids";
     private static final int RID_KEEP = 64;
 
-    /** 冷启动静默窗口（毫秒）：这段时间内拦截到的命令只拦不发面板。 */
-    private static final long COLD_START_QUIET_MS = 20_000L;
-    /** 本进程启动时刻（首次拦截时初始化，等价于模块加载时间）。 */
-    private volatile long procStartAt = 0L;
-
-    /** 这条命令是不是「历史遗留的重发」→ 只拦不发面板。 */
-    private boolean shouldSuppressCommandPanel(long rid) {
-        long now = System.currentTimeMillis();
-        if (procStartAt == 0L) procStartAt = now;
-        // ② 冷启动窗口：打开 App 的头 20 秒不开面板（多封/重启都会落在这里）
-        if (now - procStartAt < COLD_START_QUIET_MS) {
-            jlog(3, "[命令] 冷启动 " + ((now - procStartAt) / 1000L) + "s 内，只拦截不弹面板");
-            return true;
-        }
-        // ① rid 账本：同一条消息的重发
+    /**
+     * 这条命令是不是「历史遗留的重发」→ 只拦不发面板。
+     *
+     * 判据只有两条，都不看时间窗口（时间窗口会把用户刚发的命令也吞掉，
+     * 实测「发 /jmb 直接消失、面板不弹」就是那个 bug）：
+     *   <ul>
+     *   <li>rid 已在账本里 → 同一条消息的重发；</li>
+     *   <li>队列里对应消息的 date 早于 2 分钟 → 历史遗留（TG 缓存的未发送消息）；</li>
+     *   </ul>
+     * 用户当场输入的命令：rid 新、date 是刚刚 → **一定开面板**。
+     *
+     * @param rid        本条命令的 random_id（0 = 取不到）
+     * @param msgDateSec 发送队列里那条消息的 date（秒；0 = 取不到）
+     */
+    private boolean shouldSuppressCommandPanel(long rid, long msgDateSec) {
         if (rid != 0L && handledRids().contains(Long.valueOf(rid))) {
             jlog(3, "[命令] 同一条消息的重发，只拦截不弹面板 rid=" + rid);
             return true;
+        }
+        if (msgDateSec > 0L) {
+            long ageMs = System.currentTimeMillis() - msgDateSec * 1000L;
+            if (ageMs > 120_000L) {
+                jlog(3, "[命令] 历史遗留的待发命令（" + (ageMs / 60000L) + " 分钟前），只拦截不弹面板");
+                return true;
+            }
         }
         return false;
     }
@@ -25058,11 +25167,15 @@ public final class TGAutoSignCore {
                         //   表现为「消息跑到列表最顶部 + 收藏夹加载变慢 + 删掉即好」
                         //   （用户反馈）。这里在拦截的同时把那条 pending 删掉。
                         try { purgePendingCommand(req0, connObj, rid); } catch (Throwable ignored) {}
-                        final boolean suppress = shouldSuppressCommandPanel(rid);
-                        // 无论这次开不开面板，都把 rid 记账：这样同一条消息后续再重发，
-                        // 一定走「同一条消息的重发」分支，绝不会在静默窗口过后又弹一次。
+                        // 判定前**同步**看一眼发送队列里这条消息的创建时刻：
+                        //   历史重发（几分钟~几天前的本地消息）不该再弹面板；
+                        //   用户当场输入的消息 date 就是刚刚，一定弹。
+                        final long msgDate = peekSendingMsgDate(connObj, req0, rid);
+                        final boolean suppress = shouldSuppressCommandPanel(rid, msgDate);
+                        // 无论这次开不开面板，都把 rid 记账：同一条消息后续再重发，
+                        // 一定走「同一条消息的重发」分支，不会再弹一次。
                         markCommandPanelOpened(rid);
-                        if (suppress) return true;   // 历史重发 / 冷启动窗口：只拦不发面板
+                        if (suppress) return true;   // 历史重发：只拦不发面板
                         // 2026-12-31：先播一段「通道拦截」动画再进控制台。
                         //   动画是纯视觉覆盖层（JmbFx），失败/关闭开关时直接进控制台，绝不挡命令。
                         dispatchCommandWithFx(ms0);

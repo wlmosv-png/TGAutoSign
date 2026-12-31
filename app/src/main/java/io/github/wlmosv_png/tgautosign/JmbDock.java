@@ -3,6 +3,8 @@ package io.github.wlmosv_png.tgautosign;
 import android.app.Activity;
 import android.content.Context;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -15,37 +17,29 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
- * 模块专属「控制台入口」悬浮按钮（2026-12-31）。
+ * 模块专属「控制台入口」悬浮标记（2026-12-31，第三版外观）。
  *
- * <h3>为什么不再是「一条消息」</h3>
- * 以前的入口是拦截后留在聊天里的那条 /jmb 消息：
- * <ul>
- *   <li>官方版清理不干净 → 每发一次就多一个「发送错误」气泡，越积越多；</li>
- *   <li>想美化它就得 hook 聊天渲染（ChatMessageCell / sendStateDrawable），
- *       而官方版和各 fork 的类名、绘制方法都不一样 —— 不可能做到「所有版本一致」；</li>
- *   <li>它是聊天记录的一部分，会占位、会被同步、会被清记录带走。</li>
- * </ul>
- * 现在改成模块自己画的悬浮入口：不产生任何消息、不 hook 宿主绘制、
- * 所有客户端（官方 / Nagram / NagramX / extera / Turrit …）长得完全一样。
+ * <h3>为什么不是一条消息</h3>
+ * 入口做成聊天里的 /jmb 消息有三个死结：官方版清理不干净会越积越多；
+ * 想美化就得 hook 各客户端的聊天渲染（类名/绘制方法全不同，做不到一致）；
+ * 而且它会被同步、被清记录带走。改成模块自绘的悬浮标记：
+ * 不产生任何消息、不 hook 宿主绘制，官方版与所有 fork 长得完全一样。
+ *
+ * <h3>外观</h3>
+ * 三字母 {@code TGA} + 一条渐隐的强调线 + 极淡的玻璃底。没有厚重描边与实心卡片，
+ * 压在聊天之上不抢内容；静止时呼吸，指针落下有回弹。
  *
  * <h3>安全性</h3>
- * <ul>
- *   <li>只是一个普通 View，挂在宿主 Activity 的 content 容器上；</li>
- *   <li>任何异常都静默跳过，绝不影响宿主与命令；</li>
- *   <li>Activity 销毁时随窗口一起消失，不持有强引用（WeakReference）。</li>
- * </ul>
+ * 普通 View 挂在 content 容器上，异常一律静默跳过；Activity 销毁随之消失（WeakReference）。
  */
 final class JmbDock {
 
     private JmbDock() {}
 
-    /** 当前挂着的入口（同一时刻最多一个）。 */
     private static java.lang.ref.WeakReference<View> dockRef =
             new java.lang.ref.WeakReference<View>(null);
     private static java.lang.ref.WeakReference<Activity> hostRef =
             new java.lang.ref.WeakReference<Activity>(null);
-
-    private static final int TAG_ID = 0x7A1B0C01;
 
     /** 是否已经挂在指定 Activity 上（避免每次 resume 都重建）。 */
     static boolean isAttachedTo(Activity act) {
@@ -66,10 +60,10 @@ final class JmbDock {
     }
 
     /**
-     * 把入口挂到 Activity 上（幂等）。
+     * 把标记挂到 Activity 上（幂等）。
      *
      * @param act     宿主 Activity
-     * @param onClick 点一下要做什么（打开控制台）
+     * @param onClick 点一下做什么（打开控制台）
      */
     static void attach(final Activity act, final Runnable onClick) {
         try {
@@ -81,13 +75,11 @@ final class JmbDock {
             detach();
 
             final View dock = build(act, onClick);
-            int bottom = dp(act, 96);      // 底部 tab 上沿 + 一点留白
-            int left = dp(act, 16);
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.gravity = Gravity.BOTTOM | Gravity.START;
-            lp.bottomMargin = bottom;
-            lp.leftMargin = left;
+            lp.bottomMargin = dp(act, 96);     // 底部 tab 上沿留白
+            lp.leftMargin = dp(act, 16);
             root.addView(dock, lp);
             dockRef = new java.lang.ref.WeakReference<View>(dock);
             hostRef = new java.lang.ref.WeakReference<Activity>(act);
@@ -96,42 +88,54 @@ final class JmbDock {
 
     // ─────────────────────────── 外观 ───────────────────────────
 
-    /**
-     * 悬浮入口本体：**只有 TGA 三个字母**，无边框、无底色块。
-     *
-     * 设计取舍（2026-12-31 第三版）：
-     *   · 去掉圆角卡片/描边 —— 那看起来像「另一个界面元素」，压在聊天上很脏；
-     *   · 用等宽字体 + 字距 + 极淡的青色辉光做「印记感」，静止时 alpha 呼吸，
-     *     一眼能看见但不抢内容；
-     *   · 触摸区域就是这三个字母本身（外加 8dp 内边距），四周不拦截任何手势；
-     *   · 键盘弹出时被输入法覆盖属于预期（不跟随键盘上移，避免挡输入框）。
-     */
     private static View build(final Activity act, final Runnable onClick) {
-        // 颜色跟随模块主题色板：用户换「配色方案」时这里一起变
+        // 颜色全部取自模块主题色板：换「配色方案」时这里跟着变
         final int accent = Theme.termCyan(act);
-        final int faint = Theme.termMuted(act);
+        final int fg = Theme.termTxt(act);
 
+        final LinearLayout box = new LinearLayout(act);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        box.setPadding(dp(act, 11), dp(act, 6), dp(act, 11), dp(act, 7));
+
+        // 极淡的玻璃底 + 一丝强调描边（不是实心卡片，不抢内容）
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(dp(act, 11));
+        bg.setColor(blend(Theme.termCardDeep(act), 0xD8));      // 深底，84% 不透明
+        bg.setStroke(Math.max(1, dp(act, 1)), blend(accent, 0x3A));  // 描边只有 23%
+        box.setBackground(bg);
+
+        // ── 三字母 ──
         final TextView tv = new TextView(act);
         tv.setText("TGA");
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        tv.setTextColor(accent);
+        tv.setTextColor(fg);
         tv.setIncludeFontPadding(false);
-        tv.setPadding(dp(act, 10), dp(act, 9), dp(act, 10), dp(act, 9));
-        try {
-            if (Build.VERSION.SDK_INT >= 21) {
-                tv.setLetterSpacing(0.22f);
-                tv.setShadowLayer(dp(act, 6), 0f, 0f, accent);   // 柔和辉光
-            }
-        } catch (Throwable ignored) {}
         tv.setGravity(Gravity.CENTER);
+        try {
+            if (Build.VERSION.SDK_INT >= 21) tv.setLetterSpacing(0.30f);
+        } catch (Throwable ignored) {}
+        box.addView(tv);
 
-        tv.setClickable(true);
-        tv.setFocusable(true);
-        tv.setOnClickListener(new View.OnClickListener() {
+        // ── 底部渐隐强调线（透明 → 强调色 → 透明）──
+        final View line = new View(act);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(act, 26), Math.max(1, dp(act, 1)));
+        llp.topMargin = dp(act, 4);
+        try {
+            line.setBackground(new GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    new int[]{ blend(accent, 0x00), blend(accent, 0xE0), blend(accent, 0x00) }));
+        } catch (Throwable ignored) {}
+        box.addView(line, llp);
+
+        box.setClickable(true);
+        box.setFocusable(true);
+        box.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try {
-                    v.animate().scaleX(0.86f).scaleY(0.86f).alpha(1f).setDuration(70)
+                    v.animate().scaleX(0.88f).scaleY(0.88f).setDuration(70)
                             .withEndAction(new Runnable() {
                                 @Override public void run() {
                                     try { v.animate().scaleX(1f).scaleY(1f).setDuration(130).start(); }
@@ -142,8 +146,8 @@ final class JmbDock {
                 if (onClick != null) { try { onClick.run(); } catch (Throwable ignored) {} }
             }
         });
-        // 长按：暂时收起（重进聊天页会回来）
-        tv.setOnLongClickListener(new View.OnLongClickListener() {
+        // 长按：暂时收起（重进界面会回来）
+        box.setOnLongClickListener(new View.OnLongClickListener() {
             @Override public boolean onLongClick(View v) {
                 try {
                     ViewGroup p = (ViewGroup) v.getParent();
@@ -154,11 +158,11 @@ final class JmbDock {
             }
         });
 
-        // 呼吸：0.72 ↔ 1.0，3 秒一轮。静止时略透明，不喧宾夺主。
-        tv.setAlpha(0.72f);
+        // 呼吸：文字 + 强调线一起明暗，3.4 秒一轮；静止时不抢眼。
+        box.setAlpha(0.82f);
         try {
             final android.animation.ValueAnimator va =
-                    android.animation.ValueAnimator.ofFloat(0.62f, 1f);
+                    android.animation.ValueAnimator.ofFloat(0.66f, 1f);
             va.setDuration(1700);
             va.setRepeatMode(android.animation.ValueAnimator.REVERSE);
             va.setRepeatCount(android.animation.ValueAnimator.INFINITE);
@@ -166,15 +170,13 @@ final class JmbDock {
                 try {
                     Object o = a.getAnimatedValue();
                     float f = o instanceof Float ? ((Float) o).floatValue() : 1f;
-                    tv.setAlpha(f);
-                    // 辉光随亮度一起呼吸：fv 越大，阴影半径越大
-                    if (Build.VERSION.SDK_INT >= 21) {
-                        tv.setShadowLayer(dp(act, 4) + f * dp(act, 5), 0f, 0f, accent);
-                    }
+                    box.setAlpha(0.66f + 0.34f * f);
+                    tv.setTextColor(blendOn(fg, accent, f));      // 呼吸时轻微染上强调色
+                    line.setAlpha(0.35f + 0.65f * f);
                 } catch (Throwable ignored) {}
             });
             va.start();
-            tv.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            box.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
                 @Override public void onViewAttachedToWindow(View v) {}
                 @Override public void onViewDetachedFromWindow(View v) {
                     try { va.cancel(); } catch (Throwable ignored) {}
@@ -182,9 +184,21 @@ final class JmbDock {
             });
         } catch (Throwable ignored) {}
 
-        // 提示色（未用到的 faint 保留在配色里，供后续细化）
-        if (faint == 0) tv.setTextColor(accent);
-        return tv;
+        return box;
+    }
+
+    /** 给颜色套上指定不透明度。 */
+    private static int blend(int color, int alpha) {
+        return (color & 0x00FFFFFF) | ((alpha & 0xFF) << 24);
+    }
+
+    /** 在两色之间插值（t=0 → a，t=1 → b），并保留 b 的不透明度。 */
+    private static int blendOn(int a, int b, float t) {
+        float k = t < 0f ? 0f : (t > 1f ? 1f : t);
+        int r = (int) (Color.red(a) + (Color.red(b) - Color.red(a)) * k);
+        int g = (int) (Color.green(a) + (Color.green(b) - Color.green(a)) * k);
+        int bl = (int) (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * k);
+        return Color.argb(0xFF, r, g, bl);
     }
 
     private static int dp(Context c, int v) {
