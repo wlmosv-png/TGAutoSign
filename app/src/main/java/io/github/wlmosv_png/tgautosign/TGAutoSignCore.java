@@ -2416,10 +2416,12 @@ public final class TGAutoSignCore {
         migrateLegacyKeys();
         // 启动后清掉发送队列里遗留的命令消息（根治「打开 TG 自己弹面板」）
         try {
-            mainHandler.postDelayed(new Runnable() { @Override public void run() { cleanStaleCommandQueue(); } },
-                    4000L);
-            mainHandler.postDelayed(new Runnable() { @Override public void run() { cleanStaleCommandQueue(); } },
-                    15000L);
+            // 2026-12-31：TG 冷启动后 ~1 秒就会重发队列里的遗留消息，4 秒才扫已经晚了；
+            // 这里再加 0.5s / 1.5s 两次，尽量在重发前把遗留命令消息摘掉。
+            long[] delays = {500L, 1500L, 4000L, 15000L};
+            for (final long d : delays) {
+                mainHandler.postDelayed(new Runnable() { @Override public void run() { cleanStaleCommandQueue(); } }, d);
+            }
         } catch (Throwable ignored) {}
         // 待确认池的账号化迁移：必须放在任何读取待确认池的代码之前。
         // 幂等（迁完即删旧键），失败只记日志、不阻断启动。
@@ -22647,6 +22649,50 @@ public final class TGAutoSignCore {
         return out;
     }
 
+    /** 发送入口预拦截的防抖时间戳（同一次发送可能有多路调用）。 */
+    private volatile long lastPreSendAt = 0L;
+    private volatile String lastPreSendText = "";
+    /** 发送前拦截是否已成功安装（entry 层在 hook 成功后置 true）。
+     *  为 true 时：用户当场输入的命令在发送前就被处理掉，网络层还能见到的命令一律是队列重发。 */
+    public volatile boolean preSendHookActive = false;
+
+    /** 给 hook 层用：这段文本是不是入口命令（/jmb /tgas /j 及其 @bot 形态）。 */
+    public boolean isEntryCommandText(String text) {
+        try {
+            if (text == null) return false;
+            String t = text.trim();
+            return t.length() > 0 && t.length() <= 64 && isJmbCommand(t);
+        } catch (Throwable ignored) { return false; }
+    }
+
+    /**
+     * 发送前的命令拦截（2026-12-31）。
+     *
+     * 由 {@code SendMessagesHelper} 的「(String,*)→void」发送入口调用。
+     * 返回 true 表示**已经处理掉**：调用方必须直接返回，不要真的去发。
+     *
+     * 为什么放在这里而不是网络层：网络层拦截时消息早已被插进聊天，只能事后删；
+     * 群/频道里经常删不干净，残留一个「已发送」气泡 —— 用户看到的就是「群里没拦住」。
+     * 在这里拦住，消息从头到尾都没被创建，任何会话类型都干净。
+     */
+    public boolean handleCommandBeforeSend(String text) {
+        try {
+            if (text == null) return false;
+            final String t = text.trim();
+            if (t.length() == 0 || t.length() > 64) return false;
+            if (!isJmbCommand(t)) return false;
+            long now = System.currentTimeMillis();
+            // 同一次发送可能被静态入口 / Params 入口各调一次：同文本 400ms 内只处理一次；
+            // 文本不同（用户连发两条不同命令）不受影响。
+            if (now - lastPreSendAt < 400L && t.equals(lastPreSendText)) return true;
+            lastPreSendAt = now;
+            lastPreSendText = t;
+            jlog(3, "[命令] 发送前拦截: " + t);
+            dispatchCommandWithFx(t);
+            return true;
+        } catch (Throwable e) { return false; }
+    }
+
     /**
      * 拦截到 /jmb 后的统一出口（2026-12-31）。
      *
@@ -25252,7 +25298,13 @@ public final class TGAutoSignCore {
                         //   历史重发（几分钟~几天前的本地消息）不该再弹面板；
                         //   用户当场输入的消息 date 就是刚刚，一定弹。
                         final long msgDate = peekSendingMsgDate(connObj, req0, rid);
-                        final boolean suppress = shouldSuppressCommandPanel(rid, msgDate);
+                        // 发送前拦截生效时，用户当场发的命令根本走不到网络层；
+                        // 这里还能见到的 /jmb 只可能是 TG 队列里的重发（冷启动/联网自动重发）。
+                        final boolean suppress = preSendHookActive
+                                || shouldSuppressCommandPanel(rid, msgDate);
+                        if (preSendHookActive) {
+                            jlog(3, "[命令] 队列重发（发送前拦截已生效），只拦截不弹面板 rid=" + rid);
+                        }
                         // 无论这次开不开面板，都把 rid 记账：同一条消息后续再重发，
                         // 一定走「同一条消息的重发」分支，不会再弹一次。
                         markCommandPanelOpened(rid);

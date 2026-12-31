@@ -279,6 +279,7 @@ public final class TGAutoSignEntry extends XposedModule {
         hookBotButtonEnterView();
         hookBotButtonCell();
         hookSendRequest();
+        hookSendMessageText();
         hookChatActivityOnResume();
         hookProcessUpdate();
         hookDidReceiveNewMessages();
@@ -657,6 +658,217 @@ public final class TGAutoSignEntry extends XposedModule {
                 if (rt == long.class || rt == Long.class) {
                     return Long.valueOf(FAKE_REQ_ID.incrementAndGet());
                 }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /**
+     * 发送入口预拦截（2026-12-31，修「群里发 /jmb 不准确拦截」）。
+     *
+     * <h3>为什么要在这一层再挂一次</h3>
+     * 之前只挂网络层 {@code ConnectionsManager.sendRequest}：请求被拦下后，界面上那条
+     * 本地消息已经被插进聊天了，只能事后删。私聊删得干净，**群/频道里删不掉**
+     * （实测：群聊里 /jmb 会以「已发送」留在聊天和会话预览里），用户看到的就是「群里没拦住」。
+     *
+     * <h3>做法（官方 13.4.6 / NagramX 13.4.6 实测结构）</h3>
+     * 在 {@code SendMessagesHelper} 上按结构找真正的发送入口，命中就**根本不让它进入发送流程** ——
+     * 不插本地消息、不排队、不发网络请求，任何会话类型都不会留下气泡：
+     * <ul>
+     *   <li>静态入口：{@code sendMessage(CharSequence, ...)}（官方 h4a.Z / NagramX e6b.Z，
+     *       参数里有 CharSequence 和 long，返回 void）—— 纯文本消息走这里；</li>
+     *   <li>备用入口：参数为 SendMessageParams（{@code SendMessagesHelper} 的非静态内部类）的实例方法
+     *       （官方 h4a.K(t3a) / NagramX e6b.L(q5b)）—— 其它 UI 路径走这里。</li>
+     * </ul>
+     * 参数对象里的文本字段名在混淆宿主上各不相同（f / a / message…），这里**遍历 String 字段**找命令，
+     * 不依赖具体字段名。
+     *
+     * 网络层那条拦截保留做兜底（老版本/结构匹配不到/队列重发时仍然有效）。
+     */
+    private void hookSendMessageText() {
+        try {
+            final Class<?> sc = loadClass("org.telegram.messenger.SendMessagesHelper");
+            int hooked = 0;
+            // ① 静态文本入口 sendMessage(CharSequence, ...)
+            //    先严格匹配：CharSequence 在第 0/1 位（官方 h4a.Z / NagramX e6b.Z 都是第 1 位）；
+            //    严格匹配不到再放宽到「任意含 CharSequence + long 的静态 void 方法」。
+            for (int pass = 0; pass < 2 && hooked == 0; pass++) {
+                for (Method m : sc.getDeclaredMethods()) {
+                    if (m.getReturnType() != void.class) continue;
+                    if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                    Class<?>[] ps = m.getParameterTypes();
+                    if (ps.length < 4) continue;
+                    int textIndex = -1;
+                    boolean hasLong = false;
+                    for (int i = 0; i < ps.length; i++) {
+                        if (textIndex < 0 && (ps[i] == CharSequence.class || ps[i] == String.class)) textIndex = i;
+                        if (ps[i] == long.class || ps[i] == Long.class) hasLong = true;
+                    }
+                    if (textIndex < 0 || !hasLong) continue;
+                    if (pass == 0 && textIndex > 1) continue;
+                    final int ti = textIndex;
+                    String key = "sendTextStatic#" + m.toGenericString();
+                    synchronized (HOOKED_METHODS) {
+                        if (HOOKED_METHODS.contains(key)) continue;
+                        HOOKED_METHODS.add(key);
+                    }
+                    try {
+                        m.setAccessible(true);
+                        hook(m)
+                                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                .intercept(chain -> {
+                                    try {
+                                        Object a = chain.getArg(ti);
+                                        if (a != null) {
+                                            String t = String.valueOf(a);
+                                            if (CORE.handleCommandBeforeSend(t)) {
+                                                logInfo("[命令] 发送前已拦截（静态入口），不创建消息：" + t);
+                                                return null;
+                                            }
+                                        }
+                                    } catch (Throwable ignored) {}
+                                    return chain.proceed();
+                                });
+                        hooked++;
+                        logInfo("hooked SendMessagesHelper 文本入口 " + m.toGenericString());
+                    } catch (Throwable ignored) {}
+                }
+            }
+            // ② 备用：SendMessageParams 入口（参数是 SendMessagesHelper 的内部类 / 带文本字段的包装对象）
+            for (Method m : sc.getDeclaredMethods()) {
+                if (m.getReturnType() != void.class) continue;
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length != 1) continue;
+                final Class<?> pc = ps[0];
+                if (pc.isPrimitive() || pc == String.class || pc == CharSequence.class) continue;
+                if (!looksLikeSendParams(pc, sc)) continue;
+                String key = "sendTextParams#" + m.toGenericString();
+                synchronized (HOOKED_METHODS) {
+                    if (HOOKED_METHODS.contains(key)) continue;
+                    HOOKED_METHODS.add(key);
+                }
+                try {
+                    m.setAccessible(true);
+                    hook(m)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                try {
+                                    String t = commandTextOfParams(chain.getArg(0));
+                                    if (t != null && CORE.handleCommandBeforeSend(t)) {
+                                        logInfo("[命令] 发送前已拦截（Params 入口），不创建消息：" + t);
+                                        return null;
+                                    }
+                                } catch (Throwable ignored) {}
+                                return chain.proceed();
+                            });
+                    hooked++;
+                    logInfo("hooked SendMessagesHelper Params 入口 " + m.toGenericString());
+                } catch (Throwable ignored) {}
+            }
+            // ③ 真正创建本地消息并发送的总入口 q0(SendPayload)：
+            //    官方 13.4.6 = h4a.q0(f4a)，NagramX 13.4.6 = e6b.q0(c6b)。
+            //    参数类特征：≥2 个 String 字段 + TLRPC$MessageMedia 字段（f4a: a/b/M/q + c）。
+            //    纯文本发送（ChatActivity → f4a.b → q0）不经过静态 Z / K，必须在这一层拦，
+            //    否则本地消息已被插进聊天，群聊里删不掉。
+            for (Method m : sc.getDeclaredMethods()) {
+                if (m.getReturnType() != void.class) continue;
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length != 1) continue;
+                final Class<?> pc = ps[0];
+                if (!looksLikeSendPayload(pc)) continue;
+                String key = "sendTextPayload#" + m.toGenericString();
+                synchronized (HOOKED_METHODS) {
+                    if (HOOKED_METHODS.contains(key)) continue;
+                    HOOKED_METHODS.add(key);
+                }
+                try {
+                    m.setAccessible(true);
+                    hook(m)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                try {
+                                    String t = commandTextOfParams(chain.getArg(0));
+                                    if (t != null && CORE.handleCommandBeforeSend(t)) {
+                                        logInfo("[命令] 发送前已拦截（载荷入口），不创建消息：" + t);
+                                        return null;
+                                    }
+                                } catch (Throwable ignored) {}
+                                return chain.proceed();
+                            });
+                    hooked++;
+                    logInfo("hooked SendMessagesHelper 载荷入口 " + m.toGenericString());
+                } catch (Throwable ignored) {}
+            }
+            if (hooked > 0) {
+                CORE.preSendHookActive = true;
+                logInfo("发送前拦截已启用（" + hooked + " 个入口）");
+            } else {
+                logInfo("发送入口结构匹配未命中（该宿主走网络层兜底）");
+            }
+            try {
+                Diag.hookTarget("C_pre", "SendMessagesHelper.sendMessage", true, hooked > 0, hooked,
+                        hooked > 0 ? "sendMessage" : "-");
+                Diag.hookInstall("C_pre", "SendMessagesHelper.sendMessage", hooked > 0,
+                        hooked > 0 ? null : "结构未命中");
+            } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            logInfo("hookSendMessageText 跳过: " + t);
+        }
+    }
+
+    /** 参数类是否像 SendMessageParams：SendMessagesHelper 的内部类（持有外部引用），
+     *  或同时具备 ≥2 个文本字段 + InputMedia 字段 + long/byte，且不是 MessageObject（含 TLRPC$Message 字段）。 */
+    private static boolean looksLikeSendParams(Class<?> pc, Class<?> helper) {
+        try {
+            int strings = 0;
+            boolean hasLong = false, hasByte = false, hasOuter = false, hasInputMedia = false, hasMsg = false;
+            for (java.lang.reflect.Field f : pc.getDeclaredFields()) {
+                Class<?> ft = f.getType();
+                if (ft == helper) hasOuter = true;
+                else if (ft == String.class || ft == CharSequence.class) strings++;
+                else if (ft == long.class) hasLong = true;
+                else if (ft == byte.class) hasByte = true;
+                else if (ft.getName().equals("org.telegram.tgnet.TLRPC$Message")) hasMsg = true;
+                else if (ft.getName().equals("org.telegram.tgnet.TLRPC$InputMedia")) hasInputMedia = true;
+            }
+            if (hasMsg) return false;
+            return hasOuter || (strings >= 2 && hasInputMedia && hasByte && hasLong);
+        } catch (Throwable ignored) { return false; }
+    }
+
+    /** 参数类是否像发送载荷（q0 的 f4a/c6b）：≥2 个 String 字段 + TLRPC$MessageMedia 字段 + TL_photo 字段。 */
+    private static boolean looksLikeSendPayload(Class<?> pc) {
+        try {
+            int strings = 0;
+            boolean hasMedia = false, hasPhoto = false, hasMsg = false;
+            for (java.lang.reflect.Field f : pc.getDeclaredFields()) {
+                Class<?> ft = f.getType();
+                String fn = ft.getName();
+                if (ft == String.class || ft == CharSequence.class) strings++;
+                else if (fn.equals("org.telegram.tgnet.TLRPC$MessageMedia")) hasMedia = true;
+                else if (fn.equals("org.telegram.tgnet.TLRPC$TL_photo")) hasPhoto = true;
+                else if (fn.equals("org.telegram.tgnet.TLRPC$Message")) hasMsg = true;
+            }
+            return strings >= 2 && hasMedia && hasPhoto && !hasMsg;
+        } catch (Throwable ignored) { return false; }
+    }
+
+    /** 在发送参数对象的所有 String/CharSequence 字段里找「入口命令」，找不到返回 null。 */
+    private static String commandTextOfParams(Object params) {
+        if (params == null) return null;
+        try {
+            for (java.lang.reflect.Field f : params.getClass().getDeclaredFields()) {
+                Class<?> ft = f.getType();
+                if (ft != String.class && ft != CharSequence.class) continue;
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(params);
+                    if (v == null) continue;
+                    String t = String.valueOf(v).trim();
+                    if (CORE.isEntryCommandText(t)) return t;
+                } catch (Throwable ignored) {}
             }
         } catch (Throwable ignored) {}
         return null;
