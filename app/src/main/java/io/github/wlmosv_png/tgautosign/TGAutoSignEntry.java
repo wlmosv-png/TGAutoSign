@@ -95,6 +95,18 @@ public final class TGAutoSignEntry extends XposedModule {
                             } catch (Throwable t) {
                                 logError("initBusiness failed", t);
                             }
+                            // 2026-12-31：Application.attach(Context) 的**实参是 base context**（ContextImpl），
+                            //   不是 Application 本身；真正的 Application 是 this（被 hook 的对象）。
+                            //   官方版靠 context instanceof Application 永远拿不到 → Activity 监听没注册
+                            //   → 悬浮入口从不出现。这里用 getThisObject() 拿到真身。
+                            try {
+                                Object self = chain.getThisObject();
+                                if (self instanceof Application && CORE != null) {
+                                    CORE.attachApplication((Application) self);
+                                }
+                            } catch (Throwable t) {
+                                logInfo("[dock] attachApplication failed: " + t);
+                            }
                         }
                         return result;
                     });
@@ -168,6 +180,12 @@ public final class TGAutoSignEntry extends XposedModule {
         //   旧版靠 ProxyRotationController.initInternal 补空集合；13.4.6 该类已被改名/合并。
         //   这里在 attach 阶段（早于 onCreate）按「静态 CopyOnWriteArraySet 字段」结构补一个空集合。
         ensureNagramActiveAccounts();
+        // 2026-12-31：把真正的 Application 交给 Core 注册 Activity 监听。
+        //   initBusiness 的 context 来自 hook 的 Application.attach 实参 —— 它就是 Application，
+        //   而官方版的 getApplicationContext() 返回 ContextImpl（拿不到 Application），
+        //   靠这里传最可靠。悬浮入口（TGA）依赖它知道自己挂在哪个 Activity 上。
+        try { if (context instanceof Application) CORE.attachApplication((Application) context); }
+        catch (Throwable t) { logInfo("[dock] attachApplication failed: " + t); }
         CORE.start();
         installBusinessHooks();
         // 2026-12-01（13.4 事故根治）：自愈是**后台线程**，它跑完时 hook 早就装过了。

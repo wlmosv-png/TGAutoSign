@@ -28,6 +28,7 @@ import android.widget.TextView;
  * <h3>外观</h3>
  * 三字母 {@code TGA} + 一条渐隐的强调线 + 极淡的玻璃底。没有厚重描边与实心卡片，
  * 压在聊天之上不抢内容；静止时呼吸，指针落下有回弹。
+ * （字距与辉光都靠 TextView 自身的 padding 留出余量，否则最后一个字母会被裁掉。）
  *
  * <h3>安全性</h3>
  * 普通 View 挂在 content 容器上，异常一律静默跳过；Activity 销毁随之消失（WeakReference）。
@@ -67,11 +68,20 @@ final class JmbDock {
      */
     static void attach(final Activity act, final Runnable onClick) {
         try {
-            if (act == null || act.isFinishing()) return;
-            if (Build.VERSION.SDK_INT >= 17 && act.isDestroyed()) return;
+            if (act == null) { log("[dock] skip: act=null"); return; }
+            if (act.isFinishing()) { log("[dock] skip: finishing"); return; }
+            if (Build.VERSION.SDK_INT >= 17 && act.isDestroyed()) { log("[dock] skip: destroyed"); return; }
             if (isAttachedTo(act)) return;
-            ViewGroup root = act.findViewById(android.R.id.content);
-            if (root == null) return;
+            // 挂到 **DecorView** 顶层：官方版/各 fork 的 content 会被自己的 fragment 容器、
+            // 浮动面板继续覆盖，挂 content 上常常被盖住（实测官方版看不见）。
+            // DecorView 是所有窗口内容的最终容器，加为最后一个子 View 一定在最上层。
+            ViewGroup root = null;
+            try {
+                View decor = act.getWindow() != null ? act.getWindow().getDecorView() : null;
+                if (decor instanceof ViewGroup) root = (ViewGroup) decor;
+            } catch (Throwable ignored) {}
+            if (root == null) root = act.findViewById(android.R.id.content);
+            if (root == null) { log("[dock] skip: content root=null on " + act.getClass().getName()); return; }
             detach();
 
             final View dock = build(act, onClick);
@@ -83,7 +93,11 @@ final class JmbDock {
             root.addView(dock, lp);
             dockRef = new java.lang.ref.WeakReference<View>(dock);
             hostRef = new java.lang.ref.WeakReference<Activity>(act);
-        } catch (Throwable ignored) {}
+            log("[dock] attached to " + act.getClass().getSimpleName()
+                    + " root=" + root.getClass().getSimpleName());
+        } catch (Throwable t) {
+            log("[dock] attach failed: " + t);
+        }
     }
 
     // ─────────────────────────── 外观 ───────────────────────────
@@ -96,32 +110,44 @@ final class JmbDock {
         final LinearLayout box = new LinearLayout(act);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER_HORIZONTAL);
-        box.setPadding(dp(act, 11), dp(act, 6), dp(act, 11), dp(act, 7));
+        box.setPadding(dp(act, 5), dp(act, 5), dp(act, 5), dp(act, 6));
 
         // 极淡的玻璃底 + 一丝强调描边（不是实心卡片，不抢内容）
-        GradientDrawable bg = new GradientDrawable();
+        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{ blend(Theme.termCard(act), 0xF0), blend(Theme.termCardDeep(act), 0xF0) });
         bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setCornerRadius(dp(act, 11));
-        bg.setColor(blend(Theme.termCardDeep(act), 0xD8));      // 深底，84% 不透明
-        bg.setStroke(Math.max(1, dp(act, 1)), blend(accent, 0x3A));  // 描边只有 23%
+        bg.setCornerRadius(dp(act, 12));
+        bg.setStroke(Math.max(1, dp(act, 1)), blend(accent, 0x55));
         box.setBackground(bg);
+        try { if (Build.VERSION.SDK_INT >= 21) box.setElevation(dp(act, 4)); } catch (Throwable ignored) {}
 
         // ── 三字母 ──
+        // 注意（2026-12-31 修「只看到 TG 两个字」）：
+        //   letterSpacing 会在**每个**字符后面加间距，包括最后一个 ——
+        //   而 WRAP_CONTENT 的 TextView 量宽时不含尾部那段，于是最后一个 A 被裁掉。
+        //   修法：① 关掉 includeFontPadding；② 显式给右侧留出「字距 + 辉光」的余量；
+        //        ③ singleLine + 固定最小宽度，任何字体度量下都不会被裁。
+        final int glow = dp(act, 3);
         final TextView tv = new TextView(act);
         tv.setText("TGA");
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        tv.setTextColor(fg);
+        tv.setTextColor(accent);
         tv.setIncludeFontPadding(false);
         tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        // 不用 letterSpacing：它的尾随间距不计入测量宽度，最后一个字母必被裁掉（真机实测「TG/」）。
+        // 改成固定宽度 + 居中，任何字重/主题下都完整显示三个字母。
+        tv.setWidth(dp(act, 50));
+        tv.setPadding(glow, dp(act, 2), glow, dp(act, 2));
         try {
-            if (Build.VERSION.SDK_INT >= 21) tv.setLetterSpacing(0.30f);
+            if (Build.VERSION.SDK_INT >= 21) tv.setShadowLayer(glow + dp(act, 2), 0f, 0f, blend(accent, 0x66));
         } catch (Throwable ignored) {}
         box.addView(tv);
 
         // ── 底部渐隐强调线（透明 → 强调色 → 透明）──
         final View line = new View(act);
-        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(act, 26), Math.max(1, dp(act, 1)));
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(act, 30), Math.max(1, dp(act, 1)));
         llp.topMargin = dp(act, 4);
         try {
             line.setBackground(new GradientDrawable(
@@ -171,7 +197,7 @@ final class JmbDock {
                     Object o = a.getAnimatedValue();
                     float f = o instanceof Float ? ((Float) o).floatValue() : 1f;
                     box.setAlpha(0.66f + 0.34f * f);
-                    tv.setTextColor(blendOn(fg, accent, f));      // 呼吸时轻微染上强调色
+                    tv.setTextColor(blendOn(blend(accent, 0xB0), accent, f));
                     line.setAlpha(0.35f + 0.65f * f);
                 } catch (Throwable ignored) {}
             });
@@ -199,6 +225,11 @@ final class JmbDock {
         int g = (int) (Color.green(a) + (Color.green(b) - Color.green(a)) * k);
         int bl = (int) (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * k);
         return Color.argb(0xFF, r, g, bl);
+    }
+
+    /** 轻量日志（只在 attach 路径调用，量极小；用于排查「入口没出现」）。 */
+    private static void log(String msg) {
+        try { android.util.Log.i("TGAutoSignModule", msg); } catch (Throwable ignored) {}
     }
 
     private static int dp(Context c, int v) {

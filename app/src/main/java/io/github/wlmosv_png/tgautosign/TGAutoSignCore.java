@@ -22536,6 +22536,8 @@ public final class TGAutoSignCore {
      * 越积越多的 /jmb 气泡；外观由模块自绘，所有客户端完全一致。
      */
     private void attachDock(final Activity act) {
+        try { android.util.Log.i("TGAutoSignModule", "[dock] attachDock JMB_DOCK=" + JMB_DOCK
+                + " act=" + (act == null ? "null" : act.getClass().getSimpleName())); } catch (Throwable ignored) {}
         if (!JMB_DOCK || act == null) return;
         try {
             if (JmbDock.isAttachedTo(act)) return;
@@ -22549,7 +22551,10 @@ public final class TGAutoSignCore {
                     } catch (Throwable ignored) {}
                 }
             });
-        } catch (Throwable t) { noteSwallowed("attachDock", t); }
+        } catch (Throwable t) {
+            try { android.util.Log.i("TGAutoSignModule", "[dock] attachDock 失败: " + t); } catch (Throwable ignored) {}
+            noteSwallowed("attachDock", t);
+        }
     }
 
     /** 是否显示「TGAS 控制台」悬浮入口（默认开）。 */
@@ -23141,11 +23146,87 @@ public final class TGAutoSignCore {
 
     // ---------------- 宿主 Activity 记录（兜底：任何 Activity resume 都记） ----------------
 
+    /**
+     * 拿到真正的 Application 实例。
+     *
+     * 2026-12-31 修（官方版从未注册 Activity 监听、悬浮入口因此从不出现）：
+     *   官方 Telegram 的 {@code getApplicationContext()} 返回的是 {@code android.app.ContextImpl}，
+     *   不是 Application 子类 → 旧的 {@code appContext instanceof Application} 判定恒为 false →
+     *   直接 return，ActivityLifecycleCallbacks 一次都没注册上。
+     *   这里退回 {@code ActivityThread.currentApplication()}（反射，任何 ROM 都可用）。
+     */
+    private static Application realApplication(Context ctx) {
+        try {
+            if (ctx instanceof Application) return (Application) ctx;
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app instanceof Application) return (Application) app;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /**
+     * 由模块入口调用：传入**真正的** Application，注册 Activity 生命周期监听。
+     *
+     * 为什么必须由外部传：官方 Telegram 的 {@code getApplicationContext()} 返回
+     * {@code android.app.ContextImpl}（不是 Application），而冷启动早期
+     * {@code ActivityThread.currentApplication()} 也是 null —— 两条路都拿不到。
+     * 而 {@code Application.attach(Context)} 的实参**就是** Application 实例，
+     * 从这里传进来最可靠，且对官方版与所有 fork 一致。
+     */
+    public void attachApplication(Application app) {
+        if (app == null) return;
+        try {
+            app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+                @Override public void onActivityResumed(Activity activity) {
+                    lastActivity = activity;
+                    attachDock(activity);
+                }
+                @Override public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
+                    lastActivity = activity;
+                    attachDock(activity);
+                }
+                @Override public void onActivityPaused(Activity activity) {}
+                @Override public void onActivityStarted(Activity activity) {}
+                @Override public void onActivityStopped(Activity activity) {}
+                @Override public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
+                @Override public void onActivityDestroyed(Activity activity) {
+                    if (lastActivity == activity) lastActivity = null;
+                }
+            });
+            activityListenerRegistered = true;
+            try { android.util.Log.i("TGAutoSignModule", "[dock] ActivityLifecycle registered via Application"); }
+            catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            try { android.util.Log.i("TGAutoSignModule", "[dock] register failed: " + t); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Activity 监听是否已注册（避免重复注册）。 */
+    private volatile boolean activityListenerRegistered = false;
+
+    /** 注册 Activity 监听的重试计数（拿不到 Application 时用）。 */
+    private int activityListenerRetries = 0;
+
     private void registerActivityListener() {
         try {
-            if (!(appContext instanceof Application)) return;
+            if (activityListenerRegistered) return;
+            final Application app = realApplication(appContext);
+            try { android.util.Log.i("TGAutoSignModule", "[dock] registerActivityListener ctx="
+                    + appContext.getClass().getName() + " app=" + (app == null ? "null" : app.getClass().getName())); }
+            catch (Throwable ignored) {}
+            // 冷启动早期 ActivityThread.currentApplication() 还是 null（attach 阶段），
+            // 这里退避重试几次，直到拿到真正的 Application。
+            if (app == null) {
+                if (activityListenerRetries++ < 20) {
+                    mainHandler.postDelayed(new Runnable() { @Override public void run() { registerActivityListener(); } }, 500L);
+                }
+                return;
+            }
             mainHandler.postDelayed(new Runnable() { @Override public void run() { attachDock(lastActivity); } }, 1200L);
-            ((Application) appContext).registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+            app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
                 @Override public void onActivityResumed(Activity activity) {
                     lastActivity = activity;
                     attachDock(activity);
