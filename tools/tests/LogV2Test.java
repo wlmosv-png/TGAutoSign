@@ -46,6 +46,8 @@ public final class LogV2Test {
         channelFiles();
         loadRecentNewestFirst();
         logSayTable();
+        noiseLineFilter();
+        perTargetEvents();
 
         System.out.println();
         System.out.println("LogV2Test: 通过 " + passed + " 项，失败 " + failed.size() + " 项");
@@ -296,6 +298,72 @@ public final class LogV2Test {
         int missing = 0;
         for (String e : all) if (LogSay.human(e) == null) missing++;
         eq("除 EV_UI 外全部有中文话术", 0, missing);
+    }
+
+    // ── 11. 内部机制行不进易懂档（用户截图反馈：启动日志刷屏）──
+    static void noiseLineFilter() {
+        // 用户截图里那三条 + 启动横幅其他行
+        String[] noise = {
+            "宿主符号：映射表无 versionCode=74211 档 → 交给运行时结构自愈",
+            "宿主符号：已从磁盘恢复 9 个符号（免扫描）",
+            "宿主适配: 已适配（运行时自愈（映射表无 versionCode=74211 档）） · MC=✓",
+            "注入: 已知客户端 · 模块 io.github.wlmosv_png.tgautosign",
+            "=== TGAutoSign v1.7.7 (177) 已加载 ===",
+            "账号: 账号1(acc0_) 目标: 37 · 槽位:[0, 3]",
+            "使用: 在任意聊天输入 /jmb 打开管理界面",
+            "[槽位] 真实槽位（getCurrentUser 判定）=[0, 3]",
+            "[面板] 更新 uid=-1003715730485 msg=850199 回调按钮=3",
+            "[命令清理] 开始 did=-1004476076932 acc=0",
+            "  [probe] ELEM hook=A1 arg=0 type=TL_updateChannelWebPage listSize=1",
+            "hook表: id | target | class | method | overloads",
+            "=== 启动补签 ===",
+        };
+        for (String t : noise) {
+            check("内部机制不上易懂档: " + t.substring(0, Math.min(22, t.length())),
+                    LogSay.isNoiseLine(t));
+        }
+        // 用户真正要看的行**不能**被误判
+        String[] keep = {
+            "签到成功",
+            "【回复判定】-100123 命中「签到成功」→ 计入已签（锚点B）",
+            "签到失败，详见详细日志",
+            "[定时] 错过补签 X（原计划 07:19）约 4 分钟后触发",
+            "[收藏夹] 账号账号1 摘要不发送（收藏夹开关=false 通知总开关=true）",
+            "[音效] 不响：静音/勿打扰；且通知音量为 0",
+            "设置更新: 关键词=签到",
+        };
+        for (String t : keep) {
+            check("用户可见行不被误判: " + t.substring(0, Math.min(22, t.length())),
+                    !LogSay.isNoiseLine(t));
+        }
+        check("null 安全", !LogSay.isNoiseLine(null));
+        check("空串安全", !LogSay.isNoiseLine("   "));
+    }
+
+    // ── 12. 按目标的事件必须带目标名（用户：「起码得知道今天签到过的目标」）──
+    static void perTargetEvents() {
+        String[] per = {LogSay.EV_SIGN_OK, LogSay.EV_SIGN_FAIL, LogSay.EV_SKIP,
+                LogSay.EV_JUDGE_UNKNOWN, LogSay.EV_RETRY, LogSay.EV_GIVEUP,
+                LogSay.EV_LEARN_BTN, LogSay.EV_LEARN_PENDING, LogSay.EV_MISS_BACK,
+                LogSay.EV_TARGET_ADD, LogSay.EV_FREEZE};
+        for (String e : per) {
+            check("按目标事件: " + e, LogSay.isPerTarget(e));
+        }
+        String[] global = {LogSay.EV_BOOT, LogSay.EV_CFG_SAVE, LogSay.EV_DIGEST,
+                LogSay.EV_BACKUP, LogSay.EV_UI, null};
+        for (String e : global) {
+            check("全局事件不要求目标名: " + e, !LogSay.isPerTarget(e));
+        }
+        // 启动横幅必须有话术，否则易懂档整条消失（用户就看不到版本适配了）
+        check("EV_BOOT 有中文话术", LogSay.human(LogSay.EV_BOOT) != null);
+        check("EV_BOOT 有图标", LogSay.icon(LogSay.EV_BOOT) != null);
+
+        // v2 行里 tgt 字段要能往返 —— 签到成功带目标名靠它
+        LogRec r = new LogRec(1767157376482L, LogRec.LV_OK, LogRec.CH_BIZ,
+                "acc1", "某签到群", LogSay.EV_SIGN_OK, "id=abc", "签到成功 · 某签到群");
+        LogRec p = LogRec.parse(r.flat());
+        eq("tgt 往返（目标名）", "某签到群", p.tgt);
+        eq("ctx 含目标名", "acc1/某签到群", p.ctx());
     }
 
     // ════════════════ 工具 ════════════════

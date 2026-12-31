@@ -87,6 +87,65 @@ public final class LogSay {
     }
 
     /**
+     * 该事件是否「按目标」发生（易懂档必须带上目标名）。
+     *
+     * <p>判据：签到、判定、跳过、重试、放弃、学习 —— 这些都是「谁」的问题；
+     * 反之启动、设置保存、备份属于全局事件，不需要目标名。
+     */
+    public static boolean isPerTarget(String evt) {
+        if (evt == null) return false;
+        switch (evt) {
+            case EV_SIGN_SEND:
+            case EV_SIGN_OK:
+            case EV_SIGN_FAIL:
+            case EV_SKIP:
+            case EV_JUDGE_UNKNOWN:
+            case EV_JUDGE_OFF:
+            case EV_RETRY:
+            case EV_GIVEUP:
+            case EV_LEARN_BTN:
+            case EV_LEARN_NET:
+            case EV_LEARN_PENDING:
+            case EV_MISS_BACK:
+            case EV_TARGET_ADD:
+            case EV_TARGET_DEL:
+            case EV_FREEZE:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * 这一行是否属于「内部机制」——易懂档永不显示。
+     *
+     * <p>为什么要有它：v1 靠「以 [ 开头」这一条结构性判据挡内部日志，
+     * 但启动横幅写的是「宿主符号：…」「宿主适配: …」「注入: …」这类**无方括号**的句子，
+     * 于是全被兜底分支翻译成「清洗后原文」摆到易懂档最上方
+     * —— 用户截图：一屏全是 {@code versionCode=74211 档}。
+     *
+     * <p>判据只认**确定无语义的机器串**，不猜（猜会误伤「签到失败」这类用户要看的行）。
+     * 需要看这些细节时切「详细」档。
+     */
+    public static boolean isNoiseLine(String s) {
+        if (s == null) return false;
+        String t = s.trim();
+        if (t.length() == 0) return false;
+        String[] pfx = {
+            "宿主符号", "宿主适配", "宿主:", "注入:", "=== TGAutoSign", "账号:", "使用:",
+            "主题判定",
+            "[槽位]", "[链路]", "[日志适配]", "[日志尺寸]", "[面板]", "[命令清理]", "[系统]",
+            // 注意：本方法先 trim()，所以前缀里**不能**带缩进（曾因此漏挡 probe 摘要行）
+            "hook表:", "hook ", "update类型", "丢弃原因", "限频抑制", "[probe]",
+            "=== 启动补签", "[更新] 冷却", "TGAutoSignLog",
+        };
+        for (String p : pfx) {
+            if (t.startsWith(p)) return true;
+        }
+        return false;
+    }
+
+    /**
      * 事件码 → 语义档（决定易懂档配色）。
      *
      * @return ok / warn / err / info（未知按 info）

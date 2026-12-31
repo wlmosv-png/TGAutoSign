@@ -240,6 +240,26 @@ public final class TGAutoSignCore {
         int times() { return rec.n; }
     }
 
+    /** 日志页一行渲染所需的全部内容（在 IO 线程算好，主线程只建 View）。 */
+    private static final class LogRowVM {
+        final LogLine line;
+        final String icon;
+        final String plainText;   // 易懂档文案；详细档为 null
+        final String sem;         // 易懂档语义；详细档为 null
+        final int fold;           // 折叠次数（>1 时附加 xN）
+        LogRowVM(LogLine l, String icon, String plainText, String sem, int fold) {
+            this.line = l; this.icon = icon; this.plainText = plainText;
+            this.sem = sem; this.fold = fold;
+        }
+    }
+
+    /** 一次筛选/统计/翻译的结果。 */
+    private static final class LogPrepared {
+        List<LogRowVM> rows = new ArrayList<LogRowVM>();
+        int cBiz, cSys, cDiag, cLegacy, errs, warns;
+        long oldestTs = 0L;
+    }
+
     /** 运行日志的唯一存储层（内存环形 + 待落盘 + 聚合 + 磁盘读取）。 */
     private final LogStore LOGS = new LogStore();
     /** 诊断日志开关（设置页/日志页可切）：开 = evt2 / probe / hook 表落盘。 */
@@ -271,6 +291,15 @@ public final class TGAutoSignCore {
     private final Runnable logSearchTask = new Runnable() {
         @Override public void run() { refreshLog(); }
     };
+    /** 日志页读盘缓存（2026-12-31）：搜索/切通道不再每次读全量文件。 */
+    private volatile long logCacheAt = 0L;
+    private volatile long logCacheSince = -1L;
+    private volatile int logCacheMax = 0;
+    private volatile List<LogLine> logCache = null;
+    /** 跨账号目标名映射缓存（did→名、账号|id→名），3 秒 TTL。 */
+    private volatile long nameMapAt = 0L;
+    private volatile java.util.Map<Long, String> didNameAll = null;
+    private volatile java.util.Map<String, String> idNameAll = null;
     // 日志上下文：账号 / 轮次 / 链路，统一由 jlog 自动带上，便于筛选与归因
     private volatile String ctxAcc = "";
     private volatile int ctxRound = 0;
@@ -558,7 +587,10 @@ public final class TGAutoSignCore {
                     // 导出图：从尾部往前挑真正有内容的行（跳过启动/机制噪声），
                     // 这样即使最近几行是启动信息，图上也会显示靠前的签到动态。
                     for (int i = end - 1; i >= 0 && recent.size() < 4; i--) {
-                        LogLine cand = new LogLine(tail.get(i));
+                        LogRec rr = tail.get(i);
+                        if (isBackfillRec(rr)) continue;
+                        if (rr.chan != LogRec.CH_LEGACY && rr.lv == LV_DEBUG) continue;
+                        LogLine cand = new LogLine(rr);
                         if (isShotHiddenLog(cand.msg)) continue;
                         recent.add(0, cand);
                     }
@@ -575,7 +607,10 @@ public final class TGAutoSignCore {
                         // 用户看到的就是文案，文案相同即为重复。
                         java.util.LinkedHashSet<String> seenText = new java.util.LinkedHashSet<String>();
                         for (int i = end - 1; i >= 0 && recent.size() < 4; i--) {
-                            LogLine cand = new LogLine(tail.get(i));
+                            LogRec rr = tail.get(i);
+                            if (isBackfillRec(rr)) continue;   // 回填不是实时事件，不占首页 4 行
+                            if (rr.chan != LogRec.CH_LEGACY && rr.lv == LV_DEBUG) continue;
+                            LogLine cand = new LogLine(rr);
                             String[] pp = plainParts(cand);
                             if (pp == null) continue;
                             if (!seenText.add(pp[1])) continue;      // 同文案已有更近的一条
@@ -599,7 +634,7 @@ public final class TGAutoSignCore {
                 String icName = null;
                 String sem = null;
                 if (logPlain) {
-                    String[] pp = plainLogParts(l.msg);
+                    String[] pp = plainParts(l);
                     if (pp == null) continue;
                     icName = pp[0];
                     text = pp[1];
@@ -2543,22 +2578,48 @@ public final class TGAutoSignCore {
         registerNetworkReceiver();
         registerActivityListener();
         mainHandler.postDelayed(() -> {
-            try { jlog("=== 启动补签 ==="); timerHook("启动"); } catch (Throwable ignored) {}
+            try { logd("=== 启动补签 ==="); timerHook("启动"); } catch (Throwable ignored) {}
         }, 10000L);
         schedulePoll();
         scheduleTickLoop();   // 心跳常驻：正常签到与补签都靠它兜底
         mainHandler.postDelayed(new Runnable(){ @Override public void run(){ try { syncNow(); } catch (Throwable ignored) {} } }, 12000L);
-        jlogForce("=== TGAutoSign v" + UpdateChecker.VERSION_NAME + " (" + UpdateChecker.VERSION_CODE + ") 已加载 ===");
+        // ── 启动横幅（2026-12-31 最终形态）──
+        //
+        // v1 每次拉起宿主打 8 行（版本/宿主/注入/适配/符号/映射档/账号/用法），
+        // 其中大多是「每次都一样」的机器串 → 用户反馈「刷屏」。
+        // 现在：
+        //   · **1 行可读横幅**（业务通道，易懂档直接显示）：
+        //       「模块已加载 · 官方版 13.4.6 · 已适配 · v1.7.7(177)」
+        //     用户打开 TG 第一眼就能确认「模块在、版本对、适配正常」；
+        //   · 注入方式 / 符号层明细 / 模糊映射细节全部 DEBUG：默认不落盘，
+        //     开「记录调试日志」后完整可见（排障够用，日常不吵）。
         String _hostPkg158 = safePkg();
-        jlogForce("宿主: " + hostLabel(_hostPkg158) + " [" + _hostPkg158 + "] " + hostVersion(_hostPkg158)
-            + " · " + hostAbi() + " · Android " + android.os.Build.VERSION.RELEASE
-            + " (SDK " + android.os.Build.VERSION.SDK_INT + ")");
-        jlogForce("注入: " + injectHow(_hostPkg158) + " · 模块 " + MODULE_PKG);
-        // 2026-11-08：白名单只代表「允许尝试适配」；这里报**实际解析结果**，
-        //   不兼容就明说，避免出现「已加载但核心功能全废」的假成功。
-        jlogForce("宿主适配: " + Hosts.adaptationStatus(false) + " · " + HostSymbols.summaryLine());
+        String _symLine = HostSymbols.summaryLine();
+        final boolean _hostOk = Hosts.isAdapted() && HostSymbols.hostAdapted();
+        logevt(_hostOk ? LV_INFO : LV_WARN, LogRec.CH_BIZ, LogSay.EV_BOOT,
+                "vc=" + UpdateChecker.VERSION_CODE + " host=" + _hostPkg158
+                        + " adapt=" + (_hostOk ? "ok" : "partial"),
+                "模块已加载 · " + hostLabel(_hostPkg158) + " " + hostVersion(_hostPkg158)
+                        + " · " + (_hostOk ? "已适配" : "未完全适配（功能受限）")
+                        + " · v" + UpdateChecker.VERSION_NAME + "(" + UpdateChecker.VERSION_CODE + ")");
+        logd("=== TGAutoSign v" + UpdateChecker.VERSION_NAME + " (" + UpdateChecker.VERSION_CODE + ") 已加载 ===");
+        logd("宿主: " + hostLabel(_hostPkg158) + " [" + _hostPkg158 + "] " + hostVersion(_hostPkg158)
+                + " · " + hostAbi() + " · Android " + android.os.Build.VERSION.RELEASE
+                + " (SDK " + android.os.Build.VERSION.SDK_INT + ")");
+        logd("注入: " + injectHow(_hostPkg158) + " · 模块 " + MODULE_PKG);
+        logd("宿主适配: " + Hosts.adaptationStatus(false) + " · " + _symLine);
         if (HostSymbols.isMapped()) {
-            for (String _sl : HostSymbols.symbolLog()) jlogForce(_sl);
+            for (String _sl : HostSymbols.symbolLog()) logd(_sl);
+        }
+        // 适配能力**变化**时才在业务通道追一条（换宿主版本、首次自愈成功等）
+        boolean _symChanged = true;
+        try { _symChanged = !_symLine.equals(prefs.getString("jmb_boot_sym", "")); } catch (Throwable ignored) {}
+        if (_symChanged) {
+            String _short = _symLine;
+            int _bar = _short.indexOf(" · MC=");
+            if (_bar > 0) _short = _short.substring(0, _bar);
+            logevt(LV_INFO, LogRec.CH_BIZ, LogSay.EV_BOOT, "sym=changed", "宿主适配更新 · " + _short);
+            try { prefs.edit().putString("jmb_boot_sym", _symLine).apply(); } catch (Throwable ignored) {}
         }
         if (!Hosts.isAdapted()) {
             jlogForce("[警告] 宿主版本未适配：会话列表 / Peer 解析 / 账号识别 / 回复判定已停用，"
@@ -2569,10 +2630,39 @@ public final class TGAutoSignCore {
         // 而账号1 其实不是当前账号）。改为按当前账号现场统计。
         int _bootAcc = currentAccount();
         int _bootCnt = acctTargetCount(_bootAcc);
-        jlogForce("账号: " + accountLabel(_bootAcc) + "(acc" + _bootAcc + "_) 目标: " + _bootCnt
-                  + " · 槽位:" + java.util.Arrays.toString(accountSlots())
-            + " 按钮学习: " + (AUTO_LEARN ? "开" : "关") + " 网络学习: " + (AUTO_LEARN_NET ? "开" : "关"));
-        jlogForce("使用: 在任意聊天输入 /jmb 打开管理界面");
+        // 账号 / 用法：同一行，且只在账号或目标数变化时落盘（换号、加目标时才有信息量）
+        String _accLine = "账号: " + accountLabel(_bootAcc) + "(acc" + _bootAcc + "_) 目标: " + _bootCnt
+                + " · 槽位:" + java.util.Arrays.toString(accountSlots())
+                + " 按钮学习: " + (AUTO_LEARN ? "开" : "关") + " 网络学习: " + (AUTO_LEARN_NET ? "开" : "关");
+        final String _accFp = _accLine;
+        boolean _accChanged = true;
+        try { _accChanged = !_accFp.equals(prefs.getString("jmb_boot_acc", "")); } catch (Throwable ignored) {}
+        if (_accChanged) {
+            logevt(LV_INFO, LogRec.CH_SYS, LogSay.EV_BOOT, "acc=" + _bootAcc + " n=" + _bootCnt, _accLine);
+            try { prefs.edit().putString("jmb_boot_acc", _accFp).apply(); } catch (Throwable ignored) {}
+        } else {
+            logd(_accLine);
+        }
+        logd("使用: 在任意聊天输入 /jmb 打开管理界面");
+        // 2026-12-31：把「今天已经签上的目标」补成业务日志。
+        //
+        // 用户诉求原话：「我起码得知道今天签到过的目标的日志吧」。
+        // 逐条记录从本版本才开始积累，此前签的目标在日志里是空白 —— 用户会以为日志坏了。
+        // 这里按 day 去重回填一次：时间取当日计划时刻（没有计划就取当前），
+        // 文案明确标注「回填」，不伪装成实时事件。
+        // 2026-12-31：回填必须**延后到宿主 Application 初始化完成之后**再跑。
+        //   真机事故（Nagram 启动闪退）：start() 在 attach 早期执行，这里若直接调
+        //   entryDisplayName() → 反射 MessagesController，会触发宿主类的静态初始化；
+        //   此时基类 Context 还没挂上 → 宿主类静态初始化抛 ExceptionInInitializerError，
+        //   该类在本进程被标记为失败，随后宿主自己的 ApplicationLoader.onCreate 用它会
+        //   NoClassDefFoundError 闪退。现在延后 12 秒、放 IO 线程，且只用 prefs 里的名字。
+        mainHandler.postDelayed(new Runnable() { @Override public void run() {
+            try {
+                LOG_IO.execute(new Runnable() { @Override public void run() {
+                    try { backfillTodaySignLog(); } catch (Throwable ignored) {}
+                } });
+            } catch (Throwable ignored) {}
+        } }, 12000L);
         logFlush();   // 强制落盘（jlogForce 已绕过采样）
 
 
@@ -2637,7 +2727,11 @@ public final class TGAutoSignCore {
         try {
             UpdateChecker.checkAsync(appContext, false, mainHandler, r -> {
                 if (r == null) return;
-                if (r.networkError) { logw("检查更新未成功: " + r.message); return; }
+                if (r.networkError) {
+                    // 每天一条：离线/被墙是常态，每次启动都报 WARN 只会淹掉真问题。
+                    logOnceDay("update_net_fail:" + todayStr(), LV_WARN, "检查更新未成功: " + r.message);
+                    return;
+                }
                 lastUpdate = r;
                 if (r.newer) {
                     logs("发现新版本 v" + r.version + "（当前 v" + UpdateChecker.VERSION_NAME + "）");
@@ -2941,7 +3035,7 @@ public final class TGAutoSignCore {
                 String sig = java.util.Arrays.toString(real);
                 if (!sig.equals(lastSlotSig)) {
                     lastSlotSig = sig;
-                    jlog("[槽位] 真实槽位（getCurrentUser 判定）=" + sig);
+                    logd("[槽位] 真实槽位（getCurrentUser 判定）=" + sig);
                 }
                 return real;
             }
@@ -3523,8 +3617,8 @@ public final class TGAutoSignCore {
                 // 2026-10-27：这条以前是 logd（默认不落盘）→ 用户"签到没声音"时完全查不到原因。
                 // 2026-12-31 v2：心跳每轮都会走到这里，改成「同账号同原因每天一条」，
                 //   否则一天几十条同样的 WARN 把真正的警告淹没。
-                logOnce("sound_skip:" + day + ":" + account + ":" + (silent ? "silent" : "win"),
-                        LV_WARN, "[音效] 不响：" + (silent ? "静音/勿打扰" : "时段 " + SoundGate.fmtHM(nowMin) + " 之外")
+                logOnceDay("sound_skip:" + day + ":" + account + ":" + (silent ? "silent" : "win"),
+                        LV_INFO, "[音效] 不响：" + (silent ? "静音/勿打扰" : "时段 " + SoundGate.fmtHM(nowMin) + " 之外")
                      + (SignSound.notificationVolumeZero(appContext) ? "；且通知音量为 0" : ""));
                 return;
             }
@@ -3621,8 +3715,9 @@ public final class TGAutoSignCore {
             // 通知总开关 NOTIFY_ON 仍是上游闸门，产品语义不变。
             if (!canSendSavedSummaryFor(acc)) {
                 // 同上：账号级开关值变化时留痕，供真机验收核对「读到的是谁的值」。
-                logOnce("savedmsg_off:" + todayStr() + ":" + acc + ":" + savedMsgOnFor(acc),
-                        LV_WARN, "[收藏夹] 账号" + accountLabel(acc) + " 摘要不发送（收藏夹开关="
+                // 2026-12-31 第二轮：这是用户自己的开关选择，不是异常 → INFO（原来堆成 WARN）
+                logOnceDay("savedmsg_off:" + todayStr() + ":" + acc + ":" + savedMsgOnFor(acc),
+                        LV_INFO, "[收藏夹] 账号" + accountLabel(acc) + " 摘要不发送（收藏夹开关="
                         + savedMsgOnFor(acc) + " 通知总开关=" + NOTIFY_ON + "）");
                 return;
             }
@@ -3705,13 +3800,35 @@ public final class TGAutoSignCore {
     }
 
     /** 兼容入口：老代码的纯文本日志。级别上限为 OK —— 警告/错误必须显式用 logw/loge。 */
-    void jlog(String msg) { jlog(guessLevelLegacy(msg), LogRec.CH_SYS, null, null, msg); }
+    void jlog(String msg) { jlog(guessLevelLegacy(msg), LogRec.CH_SYS, null, null, "", msg); }
 
-        void logd(String msg) { jlog(LV_DEBUG, LogRec.CH_SYS, null, null, msg); }
+        void logd(String msg) { jlog(LV_DEBUG, LogRec.CH_SYS, null, null, "", msg); }
 
         /** 事件码版：易懂档按事件码出话术，不再猜字符串（用户可感知路径优先用它）。 */
         void logevt(int lv, int chan, String evt, String kv, String msg) {
-            jlog(lv, chan, evt, kv, msg);
+            jlog(lv, chan, evt, kv, "", msg);
+        }
+
+        /**
+         * 带目标的版本：记录这件事发生在哪个目标上。
+         *
+         * <p>为什么必须有：用户打开日志最想知道的是「**今天哪些目标签上了**」，
+         * 只写「签到成功」而不说是哪个目标，等于什么都没说。
+         */
+        void logevtT(int lv, int chan, String evt, String kv, String tgt, String msg) {
+            jlog(lv, chan, evt, kv, tgt, msg);
+        }
+
+        /** 带目标 + 显式账号（跨账号/后台任务用）。 */
+        void logevtA(int lv, int chan, String evt, String kv, String accLabel, String tgt, String msg) {
+            jlogA(lv, chan, evt, kv, accLabel, tgt, msg);
+        }
+
+        /** 带目标 + 从目标前缀（acc3_）推出所属账号（多账号归属正确）。 */
+        void logevtTA(int lv, int chan, String evt, String kv, String prefix, String tgt, String msg) {
+            String al = "";
+            try { al = accountLabel(accountOfPrefix(prefix)); } catch (Throwable ignored) {}
+            jlogA(lv, chan, evt, kv, al, tgt, msg);
         }
         /** 强制落盘：绕过 INFO 采样（采样 5 秒窗口会把同批启动行丢掉），启动/诊断信息必须用它 */
         void jlogForce(String msg) {
@@ -3759,11 +3876,11 @@ public final class TGAutoSignCore {
             } catch (Throwable ignored) {}
         }
 
-        void logs(String msg) { jlog(LV_OK, LogRec.CH_SYS, null, null, msg); }
-        void logw(String msg) { jlog(LV_WARN, LogRec.CH_SYS, null, null, msg); }
-        void loge(String msg) { jlog(LV_ERR, LogRec.CH_SYS, null, null, msg); }
+        void logs(String msg) { jlog(LV_OK, LogRec.CH_SYS, null, null, "", msg); }
+        void logw(String msg) { jlog(LV_WARN, LogRec.CH_SYS, null, null, "", msg); }
+        void loge(String msg) { jlog(LV_ERR, LogRec.CH_SYS, null, null, "", msg); }
 
-        void jlog(int lv, String msg) { jlog(lv, LogRec.CH_SYS, null, null, msg); }
+        void jlog(int lv, String msg) { jlog(lv, LogRec.CH_SYS, null, null, "", msg); }
 
         /**
          * 唯一的写入点（日志模型 v2）。
@@ -3776,9 +3893,19 @@ public final class TGAutoSignCore {
          * @param kv   结构化字段串（k=v k=v），null 表示无
          */
         void jlog(int lv, int chan, String evt, String kv, String msg) {
+            jlog(lv, chan, evt, kv, "", msg);
+        }
+
+        void jlog(int lv, int chan, String evt, String kv, String tgt, String msg) {
+            jlogA(lv, chan, evt, kv, ctxAcc, tgt, msg);
+        }
+
+        /** 显式指定账号标签的写入点（跨账号操作时不能用全局 ctxAcc）。 */
+        void jlogA(int lv, int chan, String evt, String kv, String accLabel, String tgt, String msg) {
             try {
                 long now = System.currentTimeMillis();
-                LogRec r = new LogRec(now, lv, chan, ctxAcc, "", evt, kv, String.valueOf(msg));
+                String al = (accLabel == null || accLabel.length() == 0) ? ctxAcc : accLabel;
+                LogRec r = new LogRec(now, lv, chan, al, tgt, evt, kv, String.valueOf(msg));
                 boolean debugOn = false, diagOn = false;
                 try { debugOn = prefs.getBoolean("jmb_log_debug_disk", false); } catch (Throwable ignored) {}
                 try { diagOn = prefs.getBoolean(KEY_DIAG_LOG, false); } catch (Throwable ignored) {}
@@ -3816,7 +3943,26 @@ public final class TGAutoSignCore {
             } catch (Throwable ignored) {}
         }
 
-        /** 当前上下文串：账号|轮次|链路（没有的不带）。 */
+        /**
+         * 跨进程「每天一条」。
+         *
+         * <p>为什么需要：{@link #logOnce} 的去重表是**进程内**的，TG 每次重启就重置，
+         * 于是「收藏夹摘要不发送」「音效不响」这类状态行每次开面板都重新出现一遍
+         * （真机实测：一天里同一句话出现十几次）。
+         * 现在把 key 的日期写进 prefs，跨重启也只在当天第一次记录。
+         */
+        void logOnceDay(String key, int lv, String msg) {
+            try {
+                if (key == null) { jlog(lv, LogRec.CH_SYS, null, null, "", msg); return; }
+                String pk = "jmb_ond_" + Integer.toHexString(key.hashCode());
+                String day = DateUtils.today();
+                if (day.equals(prefs.getString(pk, ""))) return;
+                prefs.edit().putString(pk, day).apply();
+                jlog(lv, LogRec.CH_SYS, null, null, "", msg);
+            } catch (Throwable ignored) {}
+        }
+
+        /** 是否应该落盘（规则见调用点注释与 guessLevel 文档）。 */
         private String ctxTag() {
             try {
                 StringBuilder sb = new StringBuilder();
@@ -3879,9 +4025,11 @@ public final class TGAutoSignCore {
                 List<LogLine> merged = new ArrayList<LogLine>();
                 List<LogRec> disk = LogStore.loadRecent(logDir(), sinceMs, cap);
                 for (LogRec r : disk) {
+                    if (isStaleBackfill(r)) continue;
                     if (seen.add(r.flat())) merged.add(new LogLine(r));
                 }
                 for (LogRec r : mem) {
+                    if (isStaleBackfill(r)) continue;
                     if (seen.add(r.flat())) merged.add(new LogLine(r));
                 }
                 // 时间正序（磁盘与内存两段各自有序，合并不一定整体有序）
@@ -7436,6 +7584,21 @@ public final class TGAutoSignCore {
         try { backfillEntryTitle(prefix, id); } catch (Throwable ignored) {}
         // 签到中心实时状态：标记为「已签」
         try { roundMark(prefix, id, RS_SIGNED, "签到成功"); } catch (Throwable ignored) {}
+        // ── 2026-12-31 第五轮：每个目标签上都要在「业务」通道留一条**带名字**的记录 ──
+        // 用户原话：「我起码得知道今天签到过的目标的日志吧」。
+        // markSigned 是所有成功路径（判定同意、按钮、一键签、对账补记）的唯一写入口，
+        // 在这里记一条，易懂档就能直接出「群名 · 签到成功」。
+        // 同目标当天只记一次（重复调用不刷屏）。
+        try {
+            final String _sk = "sign_ok:" + DateUtils.today() + ":" + prefix + ":" + id;
+            if (ONCE_SEEN.add(_sk)) {
+                String nm = nameById(prefix, id);
+                String why = (reason == null || reason.length() == 0) ? "机器人回复已确认" : reason;
+                logevtTA(LV_OK, LogRec.CH_BIZ, LogSay.EV_SIGN_OK,
+                        "id=" + id + " acc=" + accountOfPrefix(prefix) + " why=" + why, prefix, nm,
+                        "签到成功 · " + nm + "（" + why + "）");
+            }
+        } catch (Throwable ignored) {}
         // 2026-10-25：签到音效 —— 每个目标签成功都会走到这里，但闸门保证一天只响一次
         try { maybePlaySignSound(accountOfPrefix(prefix), SoundGate.KIND_FIRST_SIGN); }
         catch (Throwable ignored) {}
@@ -7450,6 +7613,40 @@ public final class TGAutoSignCore {
      */
     private void markResultCode(String prefix, String id, int result) {
         try { stateStore.markResult(prefix, id, result); } catch (Throwable _e) { noteSwallowed("markResultCode", _e); }
+        // 业务日志：每个目标今天的非成功结论留一条（带目标名 + 原因 + 账号），
+        // 同目标同归类每天只记一次；后续重试不刷屏。
+        if (result != SignLogic.R_SIGNED) {
+            try {
+                final String _rk = "reslog:" + todayStr() + ":" + prefix + ":" + id + ":" + result;
+                if (ONCE_SEEN.add(_rk)) {
+                    String _nm = nameById(prefix, id);
+                    String _evt; int _lv; String _msg;
+                    switch (result) {
+                        case SignLogic.R_FAILED:
+                            _evt = LogSay.EV_SIGN_FAIL; _lv = LV_ERR;
+                            _msg = "签到失败 · " + _nm; break;
+                        case SignLogic.R_BTN_STALE:
+                            _evt = LogSay.EV_RETRY; _lv = LV_WARN;
+                            _msg = "按钮失效 · " + _nm + "（稍后重试）"; break;
+                        case SignLogic.R_NO_REPLY:
+                            _evt = LogSay.EV_RETRY; _lv = LV_WARN;
+                            _msg = "机器人没回复 · " + _nm + "（稍后重试）"; break;
+                        case SignLogic.R_JUDGE_OFF:
+                            _evt = LogSay.EV_JUDGE_OFF; _lv = LV_WARN;
+                            _msg = "自动判定已关闭 · " + _nm; break;
+                        case SignLogic.R_EXHAUSTED:
+                            _evt = LogSay.EV_GIVEUP; _lv = LV_WARN;
+                            _msg = "今日次数已用尽 · " + _nm; break;
+                        default:
+                            _evt = LogSay.EV_JUDGE_UNKNOWN; _lv = LV_WARN;
+                            _msg = "回复看不懂 · " + _nm + "（待处理）"; break;
+                    }
+                    logevtTA(_lv, LogRec.CH_BIZ, _evt,
+                            "id=" + id + " acc=" + accountOfPrefix(prefix) + " rc=" + result,
+                            prefix, _nm, _msg);
+                }
+            } catch (Throwable ignored) {}
+        }
         // 签到中心实时状态：把「归类码」翻译成界面能显示的状态与原因
         try {
             switch (result) {
@@ -7581,7 +7778,7 @@ public final class TGAutoSignCore {
         try {
             stateStore.markChainHealthy();
             // 2026-11-29：留一行证据，否则「到底标记成功没有」只能靠猜。
-            jlog("[链路] 已标记今日观察链路健康（" + todayStr() + "）");
+            logd("[链路] 已标记今日观察链路健康（" + todayStr() + "）");
         } catch (Throwable ignored) {}
     }
 
@@ -8389,7 +8586,7 @@ public final class TGAutoSignCore {
                                     // 宽松模式 + 尚无结论：发出即算成功（用户明确选用该档）。
                                     // 2026-10-30：按本账号读（原直读单实例字段，换号即串）。
                                     if (looseOn(fPrefix)) {
-                                        markSigned(fPrefix, fId);
+                                        markSigned(fPrefix, fId, "宽松模式·指令已发出");
                                         logw("宽松模式：指令已发出且 bot 无结论 -> 按已签处理（" + fId + "）");
                                         noteResult(fAccount, true);
                                         return null;
@@ -8649,7 +8846,7 @@ public final class TGAutoSignCore {
                                     int _v = _vd.verdict;
                                     String _hit = _vd.hitWord;
                                     if (_v == SignLogic.V_SIGNED) {
-                                        markSigned(fPrefix, fId);
+                                        markSigned(fPrefix, fId, "就地对答命中「" + _hit + "」");
                                         logs("【就地对答】" + fId + " 返回命中「" + _hit + "」→ 计入已签: " + clip(ans, 40));
                                         noteResult(fAccount, true);
                                     } else if (_v == SignLogic.V_FAILED) {
@@ -9538,9 +9735,18 @@ public final class TGAutoSignCore {
 
                 if (cur >= RETRY_LIMIT) {   // 已达上限：不再排重试，明确标注今日放弃
                     prefs.edit().putLong(kRetryAt(prefix, id), 0L).apply();
-                    logw(why + "：" + targetTitle(entryDid(entry)) + " · " + accountLabel(account)
+                    String _nm0 = targetTitle(entryDid(entry));
+                    logw(why + "：" + _nm0 + " · " + accountLabel(account)
                             + " · 今日已试 " + cur + " 次达上限，今日不再重试"
                             + (seen > 2 ? "（同类记录已折叠 " + (seen - 2) + " 条）" : ""));
+                    try {
+                        final String _gk = "softgive:" + todayStr() + ":" + prefix + ":" + id;
+                        if (ONCE_SEEN.add(_gk)) {
+                            logevtTA(LV_WARN, LogRec.CH_BIZ, LogSay.EV_GIVEUP,
+                                    "id=" + id + " acc=" + account + " n=" + cur, prefix, _nm0,
+                                    "今日不再重试 · " + _nm0);
+                        }
+                    } catch (Throwable ignored) {}
                     return;
                 }
                 long wait = backoffDelay(cur);
@@ -9550,8 +9756,21 @@ public final class TGAutoSignCore {
                         .apply();
                 prefs.edit().putInt(dkey, seen + 1).putString(dkey + "_d", todayStr()).apply();
                 if (seen < 2) {
-                    logw(why + "：" + targetTitle(entryDid(entry)) + " · " + accountLabel(account)
+                    String _nm0 = targetTitle(entryDid(entry));
+                    logw(why + "：" + _nm0 + " · " + accountLabel(account)
                             + " · 第 " + (cur + 1) + "/" + RETRY_LIMIT + " 次，" + (wait / 60000L) + " 分钟后再试");
+                    try {
+                        final String _sk0 = "softfail:" + todayStr() + ":" + prefix + ":" + id;
+                        if (ONCE_SEEN.add(_sk0)) {
+                            String _sw = why == null ? "失败" : why;
+                            if (_sw.contains("取不到")) _sw = "拿不到会话";
+                            else if (_sw.contains("面板") || _sw.contains("按钮")) _sw = "按钮失效";
+                            if (_sw.length() > 24) _sw = _sw.substring(0, 24) + "…";
+                            logevtTA(LV_WARN, LogRec.CH_BIZ, LogSay.EV_RETRY,
+                                    "id=" + id + " acc=" + account + " n=" + (cur + 1), prefix, _nm0,
+                                    "没签上 · " + _nm0 + "（" + _sw + "，稍后重试）");
+                        }
+                    } catch (Throwable ignored) {}
                 } else {
                     logd("（已折叠）" + why + " · " + targetTitle(entryDid(entry))
                             + " · 第 " + (cur + 1) + "/" + RETRY_LIMIT + " 次");
@@ -10949,7 +11168,7 @@ public final class TGAutoSignCore {
             String sig = Theme.lastHow + "/" + dk;
             if (!sig.equals(lastThemeSig)) {
                 lastThemeSig = sig;
-                jlog("[主题] 来源=" + Theme.lastHow + " dark=" + dk + " color=#" + Integer.toHexString(Theme.lastColor) + " 模式=" + THEME_MODE);
+                logd("[主题] 来源=" + Theme.lastHow + " dark=" + dk + " color=#" + Integer.toHexString(Theme.lastColor) + " 模式=" + THEME_MODE);
             }
         } catch (Throwable ignored) {}
         String today = todayStr();
@@ -11546,6 +11765,7 @@ public final class TGAutoSignCore {
     }
 
     private void showLog(final Activity act) {
+            logCacheAt = 0L;
             loadLogPlainOnce();   // 还原上次选的「易懂/详细」档（2026-10-10）
             if (act == null) { toast("请在 TG 界面使用 /jmb"); return; }
             LinearLayout root = new LinearLayout(act);
@@ -11780,7 +12000,7 @@ public final class TGAutoSignCore {
             // 现在回到**显式高度**（构建时先给预估值，随后 fitLogScroll 实测纠正）。
             root.addView(sv, new LinearLayout.LayoutParams(-1, _estH));
             // 诊断：把实际设定的高度写进 run 日志（jlogForce 保证不被降噪）
-            try { jlogForce("[日志尺寸] svH=" + _estH + " 屏高=" + _scrH2
+            try { logd("[日志尺寸] svH=" + _estH + " 屏高=" + _scrH2
                     + " cap=" + dlgBodyMaxHForBuild(act)); } catch (Throwable ignored) {}
 
             // 底部工具条：只留「加载更多」（看最新由芯片「回到最新」负责）
@@ -11797,16 +12017,35 @@ public final class TGAutoSignCore {
             root.addView(tools);
             logMoreBtn = moreBtn;
 
-            TextView legend = new TextView(act);
-            legend.setTextSize(Theme.TS_CAPTION);
-            legend.setTextColor(Theme.termMuted(act));
-            legend.setTypeface(android.graphics.Typeface.MONOSPACE);
-            String lvTag = logFilter == LV_ERR ? "只看错误" : (logFilter == LV_WARN ? "只看重要" : "全部级别");
-            String tgTag = logTarget.length() == 0 ? "全部目标" : "目标:" + logTarget;
-            legend.setText(Lang.tf("最新在最上 ｜ 现在看：{0} · {1} ｜ 红=错误 黄=警告 绿=成功 灰=普通 暗灰=调试 ｜ 长按行复制", lvTag, tgTag));
-            root.addView(legend);
 
-            showDialog(act, "运行日志", root, "关闭");
+
+            Object _dlg = showDialog(act, "运行日志", root, "关闭");
+            // ── 2026-12-31：根治底部「加载更多」被压扁/裁半 ──
+            //   CapBox 给子节点 AT_MOST(maxH)，root 是 WRAP_CONTENT 的 LinearLayout：
+            //   子节点总高 > maxH 时 root 被钳高，最底下的按钮留在视口外被裁掉一截
+            //   （用户截图：按钮只剩一条细缝）。这里把 root 高度钉死为 maxH，
+            //   把日志 ScrollView 改成 height=0 + weight=1：按钮先拿足自身高度，
+            //   剩下的全归日志区，永远不会被挤/裁。
+            try {
+                if (lastCapBox != null && _dlg != null
+                        && lastCapBox.getChildCount() > 0 && lastCapBox.getChildAt(0) == root) {
+                    int _maxH = lastCapBox.getMaxH();
+                    if (_maxH > 0) {
+                        android.view.ViewGroup.LayoutParams _rlp = root.getLayoutParams();
+                        if (_rlp instanceof android.widget.FrameLayout.LayoutParams) {
+                            _rlp.height = _maxH;
+                            root.setLayoutParams(_rlp);
+                        }
+                        android.view.ViewGroup.LayoutParams _slp = sv.getLayoutParams();
+                        if (_slp instanceof LinearLayout.LayoutParams) {
+                            LinearLayout.LayoutParams _llp = (LinearLayout.LayoutParams) _slp;
+                            _llp.height = 0;
+                            _llp.weight = 1f;
+                            sv.setLayoutParams(_llp);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
             logLimit = 200;   // 首屏 200 条（2026-10-03 由 400 下调）
             logRendered = 0;  // 重置分页游标（每次打开都从首屏开始）
             refreshLog();     // ← 先填内容
@@ -11909,7 +12148,7 @@ public final class TGAutoSignCore {
             return diagLogOn() ? Lang.tr("诊断日志：开") : Lang.tr("诊断日志：关");
         }
 
-        private List<LogLine> logViewCache = new ArrayList<LogLine>();
+        private List<LogRowVM> logViewCache = new ArrayList<LogRowVM>();
 
         // 按真实总数更新按钮文案与可用性
         private void updateMoreBtn(int total, int shown) {
@@ -11924,10 +12163,10 @@ public final class TGAutoSignCore {
         private void appendMoreLog() {
             try {
                 if (logList == null) return;
-                List<LogLine> show = logViewCache;
+                List<LogRowVM> show = logViewCache;
                 if (show == null || logRendered >= show.size()) { updateMoreBtn(show == null ? 0 : show.size(), logRendered); return; }
                 int to = Math.min(show.size(), logRendered + logPageStep);
-                for (int i = logRendered; i < to; i++) logRowAt(logList, show.get(i));
+                for (int i = logRendered; i < to; i++) logRowVm(logList, show.get(i));
                 logRendered = to;
                 updateMoreBtn(show.size(), logRendered);
                 if (logStat != null) {
@@ -12125,9 +12364,7 @@ public final class TGAutoSignCore {
                     String fk = (pp != null && pp.length > 3) ? pp[3] : null;
                     if (fk == null) { out.add(l); continue; }
                     // D: 前缀 = 按天折叠（跨天重新计数，避免"×90"失去时间感）
-                    if (fk.length() > 2 && fk.charAt(0) == '\u0001' && fk.charAt(1) == 'D') {
-                        fk = fk.substring(2) + "@" + dayFmt.format(new java.util.Date(l.ts));
-                    }
+                    fk = foldKeyDay(fk, l.ts);
                     if (seen.contains(fk)) {
                         Integer cur = logFoldCnt.get(fk);
                         logFoldCnt.put(fk, cur == null ? 2 : cur + 1);
@@ -12145,201 +12382,355 @@ public final class TGAutoSignCore {
             } catch (Throwable t) { return show; }
         }
 
+        /** 折叠键统一：\u0001D: 前缀按天分组。 */
+        private String foldKeyDay(String fk, long ts) {
+            if (fk != null && fk.length() > 2 && fk.charAt(0) == '\u0001' && fk.charAt(1) == 'D') {
+                java.text.SimpleDateFormat dayFmt = new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                return fk.substring(2) + "@" + dayFmt.format(new java.util.Date(ts));
+            }
+            return fk;
+        }
+
         private void refreshLog() {
-            // mergedLog 会读最多 8MB×N 个日志文件并解析 2 万行 —— 以前直接在主线程跑，
-            // 日志一多打开"运行日志"就明显卡顿。丢到 IO 线程，回主线程渲染。
             if (logList == null) return;
+            final boolean plain = logPlain;
+            final int chanF = logChan;
+            final int lvF = logFilter;
+            final boolean showDbg = logShowDebug;
+            final String qq = logQuery == null ? "" : logQuery.toLowerCase(Locale.US);
+            final String tf = logTarget == null ? "" : logTarget;
+            final long since = logSinceMs();
+            final int max = logRange >= 3 ? 60000 : (logRange == 2 ? 40000 : (logRange == 1 ? 30000 : 20000));
+            final boolean diagOn = diagLogOn();
             LOG_IO.execute(new Runnable() { @Override public void run() {
-                // 2026-10-03：读入上限 20000 → 8000（修"点开日志卡一下"）。
-                // 日志页首屏只显示最近若干条，读满 2 万行纯属浪费 ——
-                // 而 renderLog 要对**读进来的每一行**跑一次易懂档翻译过滤
-                // （即使最终只显示几百行），2 万行就是 2 万次字符串扫描 + 正则。
-                // 8000 行足够覆盖"翻几屏 + 加载更多"的实际使用。
-                final List<LogLine> got = mergedLog(logSinceMs(), logRange >= 2 ? 20000 : (logRange == 1 ? 12000 : 8000));
-                mainHandler.post(new Runnable() { @Override public void run() { renderLog(got); } });
+                try {
+                    List<LogLine> all = loadLogLinesCached(since, max);
+                    final LogPrepared prep = prepareLog(all, plain, chanF, lvF, showDbg, qq, tf, since, diagOn);
+                    mainHandler.post(new Runnable() { @Override public void run() { renderLogPrepared(prep); } });
+                } catch (Throwable t) {
+                    try { loge("日志页刷新失败: " + t); } catch (Throwable ignored) {}
+                }
             } });
         }
 
-        private void renderLog(final List<LogLine> all) {
+        /** 读盘结果缓存：搜索/切档/切通道不再每次重读全量文件（5 秒内的新日志仍从内存环补齐）。 */
+        private synchronized List<LogLine> loadLogLinesCached(long since, int max) {
+            long now = System.currentTimeMillis();
+            List<LogLine> c = logCache;
+            if (c != null && logCacheSince == since && logCacheMax == max && now - logCacheAt < 5000L) {
+                // 把读盘之后新写的内存记录补进来（不重读盘）
+                try {
+                    List<LogRec> mem = LOGS.recent(LogStore.RING_MAX);
+                    if (mem.isEmpty()) return c;
+                    long last = c.isEmpty() ? 0L : c.get(c.size() - 1).ts;
+                    List<LogLine> out = null;
+                    for (LogRec r : mem) {
+                        if (r == null || r.ts < since) continue;
+                        if (r.ts <= last) continue;
+                        if (isStaleBackfill(r)) continue;
+                        if (out == null) out = new ArrayList<LogLine>(c);
+                        LogLine ln = new LogLine(r);
+                        boolean dup = false;
+                        for (int i = out.size() - 1; i >= 0 && i >= out.size() - 30; i--) {
+                            if (out.get(i).flat().equals(ln.flat())) { dup = true; break; }
+                        }
+                        if (!dup) out.add(ln);
+                    }
+                    if (out != null) {
+                        java.util.Collections.sort(out, new java.util.Comparator<LogLine>() {
+                            @Override public int compare(LogLine a, LogLine b) { return Long.compare(a.ts, b.ts); }
+                        });
+                        logCache = out;
+                        return out;
+                    }
+                    return c;
+                } catch (Throwable ignored) { return c; }
+            }
+            List<LogLine> fresh = mergedLog(since, max);
+            logCache = fresh; logCacheSince = since; logCacheMax = max; logCacheAt = now;
+            return fresh;
+        }
+
+        private LogPrepared prepareLog(List<LogLine> all, boolean plain, int chanF, int lvF,
+                                       boolean showDbg, String qq, String tf, long since, boolean diagOn) {
+            LogPrepared p = new LogPrepared();
+            List<LogLine> kept = new ArrayList<LogLine>();
+            for (LogLine l : all) {
+                if (since > 0 && l.ts < since) continue;
+                LogRec r = l.rec;
+                if (isStaleBackfill(r)) continue;
+                // 易懂档不显示 v2 的 DEBUG 机制流水（宿主符号表等）；历史通道不受影响
+                if (plain && r.chan != LogRec.CH_LEGACY && r.lv == LV_DEBUG) continue;
+                boolean legacy = r.chan == LogRec.CH_LEGACY;
+                boolean legacyNoise = legacy && isLegacyNoise(r.msg);
+                if (r.chan == LogRec.CH_DIAG && !diagOn && chanF != LogRec.CH_DIAG) continue;
+                // 统计：全范围、排除历史机制行与诊断流水
+                if (r.chan == LogRec.CH_BIZ) p.cBiz++;
+                else if (r.chan == LogRec.CH_DIAG) p.cDiag++;
+                else if (legacy) { if (!legacyNoise) p.cLegacy++; }
+                else p.cSys++;
+                String semStat = null;
+                if (legacy) {
+                    if (!legacyNoise) {
+                        String[] lp = legacyParts(l);
+                        if (lp != null && lp.length > 2) semStat = lp[2];
+                    }
+                } else if (r.chan != LogRec.CH_DIAG) {
+                    if (plain) {
+                        // 易懂档按「翻译后的语义」统计，与屏幕上的颜色/内容一致；
+                        // 否则 [打开TG] 窗口外 这种原文 WARN 会被算成警告，但界面显示的是普通状态。
+                        String[] pp0 = plainParts(l);
+                        if (pp0 != null && pp0.length > 2) semStat = pp0[2];
+                    } else if (r.lv == LV_ERR) semStat = "err";
+                    else if (r.lv == LV_WARN) semStat = "warn";
+                }
+                if ("err".equals(semStat)) p.errs++;
+                else if ("warn".equals(semStat)) p.warns++;
+                if (p.oldestTs == 0L || l.ts < p.oldestTs) p.oldestTs = l.ts;
+
+                if (chanF >= 0) {
+                    if (r.chan != chanF) continue;
+                    if (legacy && legacyNoise) continue;
+                } else {
+                    if (legacy && legacyNoise) continue;
+                    if (r.chan == LogRec.CH_DIAG && !diagOn) continue;
+                }
+                if (plain) {
+                    String[] pp = plainParts(l);
+                    if (pp == null) continue;
+                    String sem = pp.length > 2 && pp[2] != null ? pp[2] : "info";
+                    if (lvF == LV_ERR && !"err".equals(sem)) continue;
+                    if (lvF == LV_WARN && !("err".equals(sem) || "warn".equals(sem))) continue;
+                    if (qq.length() > 0) {
+                        String tx = String.valueOf(pp[1]).toLowerCase(Locale.US);
+                        String raw = String.valueOf(l.msg).toLowerCase(Locale.US);
+                        if (!tx.contains(qq) && !raw.contains(qq)) continue;
+                    }
+                    if (tf.length() > 0 && !matchesLogTarget(r, String.valueOf(pp[1]), tf)) continue;
+                    kept.add(l);
+                } else {
+                    if (!showDbg && l.lv == LV_DEBUG) continue;
+                    if (!legacy && l.lv < lvF) continue;
+                    if (qq.length() > 0) {
+                        String raw = String.valueOf(l.msg).toLowerCase(Locale.US);
+                        String kv = String.valueOf(r.kv).toLowerCase(Locale.US);
+                        if (!raw.contains(qq) && !kv.contains(qq)) continue;
+                    }
+                    if (tf.length() > 0 && !matchesLogTarget(r, l.msg, tf)) continue;
+                    kept.add(l);
+                }
+            }
+            if (plain) kept = foldShow(kept);
+            Collections.reverse(kept);
+            for (LogLine l : kept) {
+                if (plain) {
+                    String[] pp = plainParts(l);
+                    if (pp == null) continue;
+                    String fk = pp.length > 3 ? pp[3] : null;
+                    int fold = 0;
+                    if (fk != null) {
+                        String dk = foldKeyDay(fk, l.ts);
+                        Integer fc = logFoldCnt.get(dk);
+                        if (fc != null) fold = fc.intValue();
+                    }
+                    p.rows.add(new LogRowVM(l, pp[0] == null ? "" : pp[0],
+                            pp[1] == null ? "" : pp[1],
+                            pp.length > 2 && pp[2] != null ? pp[2] : "info", fold));
+                } else {
+                    p.rows.add(new LogRowVM(l, null, null, null, 0));
+                }
+            }
+            return p;
+        }
+
+        private boolean matchesLogTarget(LogRec r, String shown, String tf) {
+            try {
+                if (shown != null && shown.contains(tf)) return true;
+                if (r.msg != null && r.msg.contains(tf)) return true;
+                if (r.kv != null && r.kv.contains(tf)) return true;
+                if (r.tgt != null && r.tgt.contains(tf)) return true;
+                if (r.kv != null && r.kv.contains("uid=" + tf)) return true;
+            } catch (Throwable ignored) {}
+            return false;
+        }
+
+        private void renderLogPrepared(final LogPrepared p) {
             try {
                 if (logList == null) return;
                 logList.removeAllViews();
-                List<LogLine> show = new ArrayList<LogLine>();
-                int errs = 0, warns = 0;
-                String qq = logQuery.toLowerCase(Locale.US);
-                String tf = logTarget;
-                final long since = logSinceMs();
-                int cBiz = 0, cSys = 0, cDiag = 0, cLegacy = 0;
-                for (LogLine l : all) {
-                    if (since > 0 && l.ts < since) continue;
-                    if (l.rec.chan == LogRec.CH_BIZ) cBiz++;
-                    else if (l.rec.chan == LogRec.CH_DIAG) cDiag++;
-                    else if (l.rec.chan == LogRec.CH_LEGACY) cLegacy++;
-                    else cSys++;
-                    // 级别统计只算业务/运维：诊断流不是「问题」，历史流的级别语义是坏的
-                    if (l.rec.chan != LogRec.CH_DIAG && l.rec.chan != LogRec.CH_LEGACY) {
-                        if (l.lv == LV_ERR) errs++;
-                        else if (l.lv == LV_WARN) warns++;
-                    }
-                    if (logChan >= 0 && l.rec.chan != logChan) continue;
-                    // 易懂档：**不按级别过滤**（2026-10-03 修"首页有、日志页没有"）。
-                    // 级别是给详细档的分档工具；易懂档的过滤靠 plainLogParts 的
-                    // 翻译结果（译不出来的返回 null，已在上面跳过）。
-                    // 若再按 LV_DEBUG 丢一遍，会误伤大量"用户该知道"的行 ——
-                    // 「跳过发送（今天已签）」这类为保证落盘就写成 LV_DEBUG。
-                    // 用户显式选了「只看重要/只看错误」时，那个更高阈值仍然生效。
-                    if (logPlain) {
-                        if (logFilter > LV_DEBUG && l.lv < logFilter) continue;
-                    } else {
-                        if (!logShowDebug && l.lv == LV_DEBUG) continue;
-                        if (l.lv < logFilter) continue;
-                    }
-                    if (qq.length() > 0 && String.valueOf(l.msg).toLowerCase(Locale.US).indexOf(qq) < 0) continue;
-                    // 易懂档：译不出人话的条目直接不参与分页（2026-10-03）。
-                    // 以前只在渲染时 return，空条目照样占"已载入 N 条"的名额，
-                    // 首屏 400 条里常常一大半是看不见的，用户以为日志很少。
-                    if (logPlain && plainParts(l) == null) continue;
-                    if (tf.length() > 0) {
-                        String lm = String.valueOf(l.msg);
-                        if (lm.indexOf(tf) < 0) {
-                            boolean hit = false;
-                            try { hit = String.valueOf(l.msg).indexOf("uid=" + tf) >= 0 || String.valueOf(l.msg).indexOf(tf) >= 0; } catch (Throwable ignored) {}
-                            if (!hit) continue;
-                        }
-                    }
-                    show.add(l);
-                }
-                // 折叠：同 foldKey 的重复事件合并成一条（2026-10-03）
-                show = foldShow(show);
-                Collections.reverse(show);   // 固定「最新在上」
-                logViewCache = show;         // 供「加载更多」追加用
+                List<LogRowVM> show = p.rows;
+                logViewCache = show;
                 int n = Math.min(show.size(), logLimit);
                 logRendered = n;
-                // 按钮文案按真实剩余判断（修复「明明还有却说已全部加载」）
                 updateMoreBtn(show.size(), n);
-                for (int i = 0; i < n; i++) logRowAt(logList, show.get(i));
-                if (n == 0) emptyView(logList, show.size() == 0 ? "没有符合条件的日志" : Lang.tf("没有匹配「{0}」的日志", logQuery));
+                for (int i = 0; i < n; i++) logRowVm(logList, show.get(i));
+                if (n == 0) {
+                    String emptyMsg;
+                    if (logQuery.length() > 0) {
+                        emptyMsg = Lang.tf("没有匹配「{0}」的日志", logQuery);
+                    } else if (logPlain) {
+                        int[] _st2 = accountStats(currentAccount());
+                        String _sum = Lang.tf("今天 {0}/{1} 个目标已签", _st2[1], _st2[0]);
+                        emptyMsg = _sum + "\n" + Lang.tr("今天还没有需要你关注的动态。\n想看调度细节，点左上角切到「详细」。");
+                    } else {
+                        emptyMsg = Lang.tr("当前筛选下没有日志。\n试试把「通道」点到「全部」或把「范围」放宽。");
+                    }
+                    emptyView(logList, emptyMsg);
+                }
                 String span = "";
-                if (!all.isEmpty()) {
-                    span = " · 时间 " + new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date(all.get(0).ts))
-                            + " 起 " + all.size() + " 条";
+                if (p.oldestTs > 0L) {
+                    span = " · " + Lang.tr("起点") + " "
+                            + new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date(p.oldestTs));
                 }
                 if (logStat != null) {
-                    StringBuilder st = new StringBuilder();
-                    st.append(Lang.tf("业务 {0} · 运维 {1} · 诊断 {2}", cBiz, cSys, cDiag));
-                    if (cLegacy > 0) st.append(Lang.tf(" · 历史 {0}", cLegacy));
-                    st.append(Lang.tf(" ｜ 错误 {0} · 警告 {1}", errs, warns));
-                    st.append(span);
-                    st.append(Lang.tf(" · 已载入 {0} / 共 {1} 条", n, show.size()));
-                    if (show.size() > n) st.append(Lang.tr("（点下方按钮继续）"));
-                    logStat.setText(st.toString());
+                    android.text.SpannableStringBuilder spStat = new android.text.SpannableStringBuilder();
+                    android.content.Context _ctx = logStat.getContext();
+                    int[] _cs = Theme.levelColors(_ctx, 2);
+                    int[] _ce = Theme.levelColors(_ctx, 4);
+                    int[] _cw = Theme.levelColors(_ctx, 3);
+                    int p0 = spStat.length();
+                    spStat.append(Lang.tf("业务 {0}", p.cBiz));
+                    spStat.setSpan(new android.text.style.ForegroundColorSpan(_cs[0]), p0, spStat.length(),
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    spStat.append(Lang.tf(" · 运维 {0} · 诊断 {1}", p.cSys, p.cDiag));
+                    if (p.cLegacy > 0 && logChan == LogRec.CH_LEGACY)
+                        spStat.append(Lang.tf(" · 历史 {0}", p.cLegacy));
+                    spStat.append(" ｜ ");
+                    int p1 = spStat.length();
+                    spStat.append(Lang.tf("错误 {0}", p.errs));
+                    spStat.setSpan(new android.text.style.ForegroundColorSpan(
+                            p.errs > 0 ? _ce[0] : Theme.termMuted(_ctx)), p1, spStat.length(),
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    spStat.append(" · ");
+                    int p2 = spStat.length();
+                    spStat.append(Lang.tf("警告 {0}", p.warns));
+                    spStat.setSpan(new android.text.style.ForegroundColorSpan(
+                            p.warns > 0 ? _cw[0] : Theme.termMuted(_ctx)), p2, spStat.length(),
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    spStat.append(span);
+                    spStat.append(Lang.tf(" · 已载入 {0} / 共 {1} 条", n, show.size()));
+                    if (show.size() > n) spStat.append(Lang.tr("（点下方按钮继续）"));
+                    logStat.setText(spStat);
                 }
+                // 状态行/列表更新后可能改变上方 chrome 高度；重新量一次，保证底部「加载更多」
+                // 按钮不被挤出对话框而被压扁（用户反馈「已加载全部被压缩」）。
+                try {
+                    final android.widget.ScrollView _sv2 = logSv;
+                    if (_sv2 != null && _sv2.getParent() instanceof View && logList != null
+                            && logList.getContext() instanceof Activity) {
+                        final View _rt = (View) _sv2.getParent();
+                        final Activity _a2 = (Activity) logList.getContext();
+                        _rt.post(new Runnable() { @Override public void run() {
+                            try { fitLogScroll(_a2, _rt, _sv2, logList); } catch (Throwable ignored) {}
+                        } });
+                    }
+                } catch (Throwable ignored) {}
             } catch (Throwable t) {
                 try { loge("日志页刷新失败: " + t); } catch (Throwable ignored) {}
             }
         }
 
-        private void logRow(LinearLayout parent, final LogLine l) { logRow(parent, l, 0); }
-
-        /** 按折叠计数渲染一行（易懂档专用）。 */
-        private void logRowAt(LinearLayout parent, LogLine li) {
-            String fk = null;
-            try {
-                String[] pp = logPlain ? plainParts(li) : null;
-                fk = (pp != null && pp.length > 3) ? pp[3] : null;
-            } catch (Throwable ignored) {}
-            Integer fc = (fk == null) ? null : logFoldCnt.get(fk);
-            logRow(parent, li, fc == null ? 0 : fc.intValue());
+        /** 级别常量 → Theme.levelColors 的下标（0 信息 / 1 调试 / 2 成功 / 3 警告 / 4 错误）。 */
+        private int lvIdx(int lv) {
+            switch (lv) {
+                case LV_ERR:   return 4;
+                case LV_WARN:  return 3;
+                case LV_OK:    return 2;
+                case LV_DEBUG: return 1;
+                default:       return 0;
+            }
         }
 
-        private void logRow(LinearLayout parent, final LogLine l, int foldTimes) {
-            final Context c = parent.getContext();
-            final boolean dark = Theme.dark(c);
-            final String ts = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date(l.ts));
-            // 易懂档：翻译成一句话 + 矢量图标；内部机制条直接不渲染
-            String body;
-            String plainIcon = null;
-            String plainSem = null;
-            if (logPlain) {
-                String[] pp = plainParts(l);
-                if (pp == null) return;
-                plainIcon = pp[0];
-                body = pp[1];
-                plainSem = pp.length > 2 ? pp[2] : "info";
-                // 折叠计数：同一条内容重复 N 次时显示「×N」，比刷 N 行有用
-                if (foldTimes > 1) body = body + "  x" + foldTimes;
-            } else {
-                body = l.msg;
-            }
-            // 级别配色：亮色=深色系高对比 / 暗色=亮色系低刺眼
-            final int textCol, tsCol, barCol, rowBg;
-            // 2026-10-09 多主题：整套派生走 Theme.levelColors，不再写死色值。
-            //   等级语义映射见 Theme.levelColors 的注释。
-            final int _lv;
-            switch (plainSem != null ? -1 : l.lv) {
-                case LV_ERR:   _lv = 4; break;
-                case LV_WARN:  _lv = 3; break;
-                case LV_OK:    _lv = 2; break;
-                case LV_DEBUG: _lv = 1; break;
-                default:       _lv = 0; break;
-            }
-            int[] _lc = Theme.levelColors(c, _lv);
-            if (_lv == 0 && plainSem != null) {
-                // 易懂档：颜色取自「翻译结果的语义」，而非原始日志级别。
-                // 原因见 plainColor 注释：lv 为了保落盘会把成功标成 WARN，
-                // 直接用它上色会把「签到成功」显示成黄色警告。
-                textCol = plainColor(plainSem, c);
-                barCol  = textCol;
-                tsCol   = _lc[1];
-                rowBg   = 0x00000000;
-            } else {
-                textCol = _lc[0];
-                tsCol   = _lc[1];
-                barCol  = _lc[2];
-                rowBg   = _lc[3];
-            }
-            // 行容器：背景色 + 左侧级别色条
-            LinearLayout row = new LinearLayout(c);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            if (rowBg != 0x00000000) row.setBackgroundColor(rowBg);
-            View gutter = new View(c);
-            gutter.setBackgroundColor(barCol);
-            row.addView(gutter, new LinearLayout.LayoutParams(Theme.dp(c, 3), -1));
-            row.addView(new android.widget.Space(c), new LinearLayout.LayoutParams(Theme.dp(c, 6), 1));
-            TextView tv = new TextView(c);
-            tv.setTextSize(Theme.TS_SECOND);
-            tv.setTypeface(android.graphics.Typeface.MONOSPACE);
-            tv.setPadding(Theme.dp(c, 2), Theme.dp(c, 3), Theme.dp(c, 2), Theme.dp(c, 3));
-            // 时间戳灰 + 内容级别色：用 Spannable 拼两段
-            android.text.SpannableStringBuilder sp = new android.text.SpannableStringBuilder();
-            sp.append(ts);
-            sp.setSpan(new android.text.style.ForegroundColorSpan(tsCol), 0, sp.length(),
-                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            sp.append("  ");
-            int bodyStart = sp.length();
-            sp.append(body);
-            sp.setSpan(new android.text.style.ForegroundColorSpan(textCol), bodyStart, sp.length(),
-                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            tv.setText(sp);
-            // 易懂档：正文前挂一个矢量图标（颜色跟随级别），比 emoji 更贴主题
-            if (plainIcon != null) {
-                android.graphics.drawable.Drawable ic = Icons.d(c, plainIcon, 12f, textCol);
-                if (ic != null) {
-                    int isz = Theme.dp(c, 12);
-                    ic.setBounds(0, 0, isz, isz);
-                    tv.setCompoundDrawables(ic, null, null, null);
-                    tv.setCompoundDrawablePadding(Theme.dp(c, 4));
+        private void logRowVm(LinearLayout parent, LogRowVM vm) {
+            try {
+                final Context c = parent.getContext();
+                final LogLine l = vm.line;
+                final String ts = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date(l.ts));
+                String body;
+                String plainIcon = null;
+                String plainSem = null;
+                String chanTag = null;
+                String iconOverride = null;
+                String detailSem = null;
+                if (vm.plainText != null) {
+                    body = vm.plainText;
+                    plainIcon = vm.icon;
+                    plainSem = vm.sem;
+                    if (vm.fold > 1) body = body + "  x" + vm.fold;
+                    iconOverride = vm.icon;
+                } else {
+                    body = l.msg;
+                    if (l.rec.chan != LogRec.CH_SYS) chanTag = "[" + LogRec.CH_NAME[l.rec.chan] + "] ";
+                    if (l.rec.chan == LogRec.CH_LEGACY) {
+                        String al = recAccLabel(l.rec);
+                        if (al.length() > 0) chanTag = (chanTag == null ? "" : chanTag) + "[" + al + "] ";
+                        try { String[] lpp = plainParts(l); if (lpp != null && lpp.length > 2) detailSem = lpp[2]; }
+                        catch (Throwable ignored) {}
+                    }
                 }
-            }
-            // body 现在可能被折叠计数改写（不再是 effectively final），
-            // 匿名内部类要用它必须走 final 副本。
-            final String bodyForCopy = body;
-            tv.setOnLongClickListener(new View.OnLongClickListener() {
-                @Override public boolean onLongClick(View v) { copyToClip(bodyForCopy); return true; }
-            });
-            row.addView(tv, new LinearLayout.LayoutParams(0, -2, 1f));
-            parent.addView(row);
+                final int textCol, tsCol, barCol, rowBg;
+                final int _lv = lvIdx(plainSem != null ? LV_INFO : l.lv);
+                int[] _lc = Theme.levelColors(c, _lv);
+                if (plainSem != null) {
+                    textCol = plainColor(plainSem, c);
+                    barCol  = textCol;
+                    tsCol   = _lc[1];
+                    rowBg   = 0x00000000;
+                } else if (detailSem != null) {
+                    textCol = plainColor(detailSem, c);
+                    barCol  = textCol;
+                    tsCol   = _lc[1];
+                    rowBg   = 0x00000000;
+                } else {
+                    textCol = _lc[0];
+                    tsCol   = _lc[1];
+                    barCol  = _lc[2];
+                    rowBg   = _lc[3];
+                }
+                TextView tv = new TextView(c);
+                tv.setTextSize(Theme.TS_SECOND);
+                tv.setTypeface(android.graphics.Typeface.MONOSPACE);
+                tv.setPadding(Theme.dp(c, 8), Theme.dp(c, 4), Theme.dp(c, 4), Theme.dp(c, 4));
+                tv.setLineSpacing(Theme.dp(c, 1), 1.0f);
+                if (rowBg != 0x00000000) tv.setBackgroundColor(rowBg);
+
+                android.text.SpannableStringBuilder sp = new android.text.SpannableStringBuilder();
+                int barStart = sp.length();
+                sp.append("▍");
+                sp.setSpan(new android.text.style.ForegroundColorSpan(barCol), barStart, sp.length(),
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sp.append(" ");
+                int tsStart = sp.length();
+                sp.append(ts);
+                sp.setSpan(new android.text.style.ForegroundColorSpan(tsCol), tsStart, sp.length(),
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sp.append("  ");
+                if (chanTag != null) {
+                    int chStart = sp.length();
+                    sp.append(chanTag);
+                    sp.setSpan(new android.text.style.ForegroundColorSpan(tsCol), chStart, sp.length(),
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                int bodyStart = sp.length();
+                sp.append(body);
+                sp.setSpan(new android.text.style.ForegroundColorSpan(textCol), bodyStart, sp.length(),
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                tv.setText(sp);
+                if (iconOverride != null) {
+                    android.graphics.drawable.Drawable ic = Icons.d(c, iconOverride, 12f, textCol);
+                    if (ic != null) {
+                        int isz = Theme.dp(c, 12);
+                        ic.setBounds(0, 0, isz, isz);
+                        tv.setCompoundDrawables(ic, null, null, null);
+                        tv.setCompoundDrawablePadding(Theme.dp(c, 4));
+                    }
+                }
+                final String bodyForCopy = body;
+                tv.setOnLongClickListener(new View.OnLongClickListener() {
+                    @Override public boolean onLongClick(View v) { copyToClip(bodyForCopy); return true; }
+                });
+                parent.addView(tv, new LinearLayout.LayoutParams(-1, -2));
+            } catch (Throwable ignored) {}
         }
 
         private void copyToClip(String body) {
@@ -12383,7 +12774,8 @@ public final class TGAutoSignCore {
                     }
                 }
                 logRendered = 0;
-                logViewCache = new ArrayList<LogLine>();
+                logViewCache = new ArrayList<LogRowVM>();
+                logCacheAt = 0L;
                 jlog(LV_INFO, "运行日志已清空（删除 " + deleted + " 个文件），这条是新起的第一条");
                 toast("日志已清空");
                 refreshLog();
@@ -13122,7 +13514,7 @@ public final class TGAutoSignCore {
         boolean d = Theme.dark(ctx);
         if (!themeLogDone) {
             themeLogDone = true;
-            jlog("主题判定: dark=" + d + "（统一走 Theme.dark）");
+            logd("主题判定: dark=" + d + "（统一走 Theme.dark）");
         }
         return d;
     }
@@ -16428,7 +16820,6 @@ public final class TGAutoSignCore {
                         if (lp instanceof LinearLayout.LayoutParams) {
                             LinearLayout.LayoutParams llp = (LinearLayout.LayoutParams) lp;
                             boolean byWeight = llp.weight > 0f && llp.height == 0;
-                            // 2026-10-09 第四修：不再因「内容短」改定高 —— 恒定占满。
                             if (!byWeight && Math.abs(cur - target) >= 12) {
                                 llp.weight = 0f;
                                 llp.height = target;
@@ -16933,13 +17324,17 @@ public final class TGAutoSignCore {
         // 而每次翻译要跑 isInternalLog（约 40 个 contains）+ 若干正则。
         // 20000 行 × 4 遍 = 8 万次字符串扫描，全部发生在主线程 → 可见卡顿。
         // 日志行是**不可变文本**，翻译结果天然可缓存。
-        String[] hit = plainCache.get(m);
-        if (hit != null) return hit.length == 0 ? null : hit;   // 空数组代表"译不出"
+        synchronized (plainCache) {
+            String[] hit = plainCache.get(m);
+            if (hit != null) return hit.length == 0 ? null : hit;   // 空数组代表"译不出"
+        }
         String[] res = plainLogPartsUncached(m);
-        try {
-            if (plainCache.size() > 4000) plainCache.clear();   // 有界，防长跑涨内存
-            plainCache.put(m, res == null ? new String[0] : res);
-        } catch (Throwable ignored) {}
+        synchronized (plainCache) {
+            try {
+                if (plainCache.size() > 4000) plainCache.clear();   // 有界，防长跑涨内存
+                plainCache.put(m, res == null ? new String[0] : res);
+            } catch (Throwable ignored) {}
+        }
         return res;
     }
 
@@ -16951,17 +17346,315 @@ public final class TGAutoSignCore {
      */
     private String[] plainParts(LogLine l) {
         if (l == null) return null;
+        String ck = "\u0001R" + l.rec.flat();
+        synchronized (plainCache) {
+            String[] hit = plainCache.get(ck);
+            if (hit != null) return hit.length == 0 ? null : hit;
+        }
+        String[] res;
+        try { res = plainPartsUncached(l); } catch (Throwable t) { res = null; }
+        synchronized (plainCache) {
+            if (plainCache.size() > 4000) plainCache.clear();
+            plainCache.put(ck, res == null ? new String[0] : res);
+        }
+        return res;
+    }
+
+    /** 易懂档一行：优先事件码 → 历史行按语义 → 老式文本兜底。 */
+    private String[] plainPartsUncached(LogLine l) {
+        LogRec r = l.rec;
         try {
-            String evt = l.rec.evt;
+            String evt = r.evt;
             if (evt != null && evt.length() > 0) {
+                if (LogSay.EV_BOOT.equals(evt) && r.chan != LogRec.CH_BIZ) return null;
                 String h = LogSay.human(evt);
                 if (h == null) return null;
+                boolean _useMsg = LogSay.EV_BOOT.equals(evt)
+                        || LogSay.EV_SIGN_OK.equals(evt)
+                        || LogSay.EV_SIGN_FAIL.equals(evt)
+                        || LogSay.EV_JUDGE_UNKNOWN.equals(evt)
+                        || LogSay.EV_RETRY.equals(evt)
+                        || LogSay.EV_GIVEUP.equals(evt)
+                        || LogSay.EV_JUDGE_OFF.equals(evt);
+                String text = (_useMsg && r.msg != null && r.msg.length() > 0)
+                        ? String.valueOf(r.msg) : h;
+                if (LogSay.isPerTarget(evt)) {
+                    String who = r.tgt;
+                    String accL = recAccLabel(r);
+                    if (who == null || who.length() == 0) who = targetNameOf(r.kv, accL);
+                    if (who != null && who.length() > 0 && text.indexOf(who) < 0) {
+                        text = text + " · " + who;
+                    }
+                }
+                text = withAccTag(text, r);
                 String ic = LogSay.icon(evt);
-                String fk = "e:" + evt + "|" + l.rec.acc + "|" + l.rec.tgt;
-                return new String[]{ic == null ? "" : ic, h, LogSay.sem(evt), fk};
+                String fk = "e:" + evt + "|" + recAccLabel(r) + "|" + r.tgt + "|" + r.kv;
+                return new String[]{ic == null ? "" : ic, text, LogSay.sem(evt), fk};
+            }
+            if (r.chan == LogRec.CH_LEGACY) {
+                String[] lp = legacyParts(l);
+                if (lp == null) return null;
+                lp[1] = withAccTag(lp[1], r);
+                return lp;
+            }
+            String[] p = plainLogParts(String.valueOf(r.msg));
+            if (p == null) return null;
+            p[1] = withAccTag(p[1], r);
+            return p;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /** 多账号时在行尾标出账号（记录里的 acc 可能是 `账号2|#6|trace` 这种历史上下文）。 */
+    private String withAccTag(String text, LogRec r) {
+        try {
+            if (text == null || text.length() == 0) return text;
+            int[] slots = accountSlots();
+            if (slots == null || slots.length <= 1) return text;
+            String a = recAccLabel(r);
+            if (a.length() == 0) return text;
+            String lb = "\u3014", rb = "\u3015";
+            if (text.contains(lb + a + rb)) return text;
+            return text + "    " + lb + a + rb;
+        } catch (Throwable ignored) { return text; }
+    }
+
+    /** 从记录里取账号标签：`账号2|#3|a3_x` → `账号2`。 */
+    private static String recAccLabel(LogRec r) {
+        try {
+            if (r == null || r.acc == null) return "";
+            String a = r.acc.trim();
+            int bar = a.indexOf('|');
+            if (bar >= 0) a = a.substring(0, bar);
+            return a;
+        } catch (Throwable ignored) { return ""; }
+    }
+
+    /** 历史 v1 日志（run-*.log）里对用户有价值的行：问题、学习、设置、状态。 */
+    private String[] legacyParts(LogLine l) {
+        String raw = l.rec.msg;
+        if (raw == null) return null;
+        if (isLegacyNoise(raw)) return null;
+        String t = raw.trim();
+        String acc = recAccLabel(l.rec);
+        // 成功行由「今日已签」汇总与实时事件负责，历史里不再重复刷一遍
+        if (t.contains("标记今日已签") || t.contains("计入已签") || t.contains("记录回填")) return null;
+        if (t.contains("忽略本次超时")) return null;
+        // 取不到会话：…：<名字> · 账号N · 第 x/y 次，N 分钟后再试
+        if (t.contains("取不到") && t.contains("会话")) {
+            String nm = legacyTargetName(t, acc);
+            if (nm.length() == 0) nm = Lang.tr("某目标");
+            int[] att = matchInts(t, "第\\s*(\\d+)\\s*/\\s*(\\d+)\\s*次");
+            String text = Lang.tf("「{0}」拿不到会话，稍后重试", nm);
+            if (att != null) text += Lang.tf("（第 {0}/{1} 次）", att[0], att[1]);
+            return new String[]{"warn", text, "warn", "\u0001D:grab|" + acc + "|" + nm };
+        }
+        // 按钮过期（MESSAGE_ID_INVALID）：正在自动换新按钮重试
+        if (t.contains("按钮已过期") || t.contains("MESSAGE_ID_INVALID")) {
+            String nm = legacyTargetName(t, acc);
+            String text = nm.length() > 0
+                    ? Lang.tf("「{0}」按钮已过期，正在用新按钮重试", nm)
+                    : Lang.tr("按钮已过期，正在用新按钮重试");
+            return new String[]{"warn", text, "warn", "\u0001D:btn|" + acc + "|" + nm};
+        }
+        // 今日已重试多次仍无结论（最后一次）
+        if (t.contains("今日已发送") && t.contains("仍无结论")) {
+            String nm = legacyTargetName(t, acc);
+            int[] nn = matchInts(t, "今日已发送\\s*(\\d+)\\s*次");
+            String text = nm.length() > 0
+                    ? Lang.tf("「{0}」今天已重试 {1} 次仍无结论，最后一次", nm, nn == null ? 3 : nn[0])
+                    : Lang.tr("今天已重试多次仍无结论，最后一次");
+            return new String[]{"warn", text, "warn", "\u0001D:try|" + acc + "|" + nm};
+        }
+        // 学习到新目标（待确认）
+        if (t.contains("网络层学习") || t.contains("网络层自动学习")) {
+            boolean pend = t.contains("待确认");
+            return new String[]{"plus", pend ? Lang.tr("发现新的签到目标（待你确认）")
+                                              : Lang.tr("发现新的签到目标"), "info",
+                    "\u0001D:learn|" + acc + "|" + t.length()};
+        }
+        // 判不出 / 结果未知
+        if (t.contains("判不出") || t.contains("结果未知")) {
+            String nm = legacyTargetName(t, acc);
+            String text = nm.length() > 0 ? Lang.tf("「{0}」的回复看不懂，待处理", nm)
+                    : Lang.tr("机器人的回复看不懂，待处理");
+            return new String[]{"warn", text, "warn", "\u0001D:unk|" + acc + "|" + nm };
+        }
+        // 未回复 / 超时 / 按钮失效 / 面板过期
+        if (t.contains("未回复") || t.contains("没回复") || t.contains("等不到")
+                || t.contains("超时") || t.contains("按钮失效") || t.contains("面板过期")
+                || t.contains("面板未就绪")) {
+            String nm = legacyTargetName(t, acc);
+            String text;
+            if (t.contains("按钮") || t.contains("面板"))
+                text = nm.length() > 0 ? Lang.tf("「{0}」按钮已失效，稍后重试", nm) : Lang.tr("按钮已失效，稍后重试");
+            else if (t.contains("超时"))
+                text = nm.length() > 0 ? Lang.tf("「{0}」等待超时，稍后重试", nm) : Lang.tr("等待超时，稍后重试");
+            else
+                text = nm.length() > 0 ? Lang.tf("「{0}」机器人没回复，稍后重试", nm) : Lang.tr("机器人没回复，稍后重试");
+            return new String[]{"warn", text, "warn", "\u0001D:wait|" + acc + "|" + nm };
+        }
+        // 失败 / 放弃
+        if ((t.contains("失败") || t.contains("未成功") || t.contains("达上限")
+                || t.contains("重试已用尽") || t.contains("今日放弃"))
+                && !t.contains("失败=0") && !t.contains("失败 0")) {
+            String nm = legacyTargetName(t, acc);
+            String text = nm.length() > 0 ? Lang.tf("「{0}」签到失败", nm) : Lang.tr("签到失败");
+            return new String[]{"x", text, "err", "\u0001D:fail|" + acc + "|" + nm };
+        }
+        if (t.startsWith("[")) return null;
+        // 其余（学习 / 设置 / 补签 / 窗口状态）走既有翻译；译不出就隐藏
+        String[] p = plainLogParts(t);
+        if (p == null) return null;
+        if (p.length > 2 && "ok".equals(p[2]) && String.valueOf(p[1]).contains(Lang.tr("签到成功"))) return null;
+        return p;
+    }
+
+    /** 历史行的噪音判据：方括号机制串、缩进的表格式行、启动横幅等，一律不上易懂档。 */
+    private static boolean isLegacyNoise(String raw) {
+        if (raw == null) return true;
+        if (raw.startsWith("  ") || raw.startsWith("\t")) return true;
+        String s = raw.trim();
+        if (s.length() == 0) return true;
+        if (s.startsWith("[") || s.startsWith("{")) return true;
+        // 宿主符号映射行（✓ UserNameResolver → ncd）：内部资料，不该出现在易懂档
+        if (s.startsWith("\u2713") || s.startsWith("\u2717")) return true;
+        try {
+            if (s.contains("\u2192") && s.matches("[A-Za-z_$][A-Za-z0-9_$.]*\\s*\u2192\\s*[A-Za-z0-9_$]+")) return true;
+        } catch (Throwable ignored) {}
+        if (s.startsWith("===") || s.startsWith("宿主") || s.startsWith("注入:")
+                || s.startsWith("账号:") || s.startsWith("账号跟随") || s.startsWith("使用:")
+                || s.startsWith("主题") || s.startsWith("hook表") || s.startsWith("限频抑制")
+                || s.startsWith("丢弃原因") || s.contains("update类型")) return true;
+        if (s.startsWith("收到管理命令") || s.startsWith("设置更新")
+                || s.contains("svH=") || s.contains("contentH=")) return true;
+        return false;
+    }
+
+    /** 历史行里找目标名：优先消息里的名字，其次长数字 did 查全账号映射。 */
+    private String legacyTargetName(String t, String acc) {
+        try {
+            if (t.contains("\u53d6\u4e0d\u5230")) {
+                int idx = t.lastIndexOf('：');
+                if (idx < 0) idx = t.lastIndexOf(':');
+                if (idx > 0) {
+                    String tail = t.substring(idx + 1).trim();
+                    int sep = tail.indexOf(" · ");
+                    if (sep > 0) {
+                        String nm = tail.substring(0, sep).trim();
+                        if (nm.length() > 0 && nm.length() <= 80 && !nm.matches("\\d+")) return nm;
+                    }
+                }
+            }
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("-?\\d{5,}").matcher(t);
+            while (m.find()) {
+                try {
+                    long did = Long.parseLong(m.group());
+                    String nm = nameForDidIn(acc, did);
+                    if (nm != null && nm.length() > 0) return nm;
+                } catch (Throwable ignored) {}
             }
         } catch (Throwable ignored) {}
-        return plainLogParts(String.valueOf(l.msg));
+        return "";
+    }
+
+    private static int[] matchInts(String s, String re) {
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(re).matcher(s);
+            if (m.find()) {
+                int[] r = new int[m.groupCount()];
+                for (int i = 1; i <= m.groupCount(); i++) r[i - 1] = Integer.parseInt(m.group(i));
+                return r;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private void ensureNameMaps() {
+        long now = System.currentTimeMillis();
+        if (didNameAll != null && now - nameMapAt < 3000L) return;
+        java.util.HashMap<Long, String> dm = new java.util.HashMap<Long, String>();
+        java.util.HashMap<String, String> im = new java.util.HashMap<String, String>();
+        try {
+            for (int slot : accountSlots()) {
+                String pfx = accountPrefix(slot);
+                String al = accountLabel(slot);
+                List<Map<String, Object>> tl = new ArrayList<Map<String, Object>>();
+                loadTargetsInto(pfx, tl);
+                for (Map<String, Object> m : tl) {
+                    String id = entryId(m);
+                    long did = entryDid(m);
+                    String nm = entryDisplayName(m);
+                    if (nm == null || nm.length() == 0) nm = entryTitle(m);
+                    if (nm == null || nm.length() == 0) continue;
+                    if (did != 0L && !dm.containsKey(Long.valueOf(did))) dm.put(Long.valueOf(did), nm);
+                    if (id != null) im.put(al + "|" + id, nm);
+                }
+            }
+        } catch (Throwable ignored) {}
+        didNameAll = dm;
+        idNameAll = im;
+        nameMapAt = now;
+    }
+
+    private String nameForDidIn(String accLabel, long did) {
+        try {
+            ensureNameMaps();
+            String nm = didNameAll.get(Long.valueOf(did));
+            if (nm != null && nm.length() > 0) return nm;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private String nameForIdIn(String accLabel, String id) {
+        try {
+            ensureNameMaps();
+            String key = (accLabel == null ? "" : accLabel) + "|" + id;
+            String nm = idNameAll.get(key);
+            if (nm != null && nm.length() > 0) return nm;
+            for (Map.Entry<String, String> e : idNameAll.entrySet()) {
+                if (e.getKey() != null && e.getKey().endsWith("|" + id)) return e.getValue();
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /** 记录是否今日汇总回填出来的（不是实时事件）。 */
+    private static boolean isBackfillRec(LogRec r) {
+        if (r == null) return false;
+        if (r.kv != null && r.kv.contains("bf=")) return true;
+        return r.msg != null && r.msg.contains("记录回填");
+    }
+
+    /** v2 早期回填（bf3，时间与依据都是估的）—— 已由新版回填取代，显示时忽略。 */
+    private static boolean isStaleBackfill(LogRec r) {
+        return r != null && r.msg != null && r.msg.contains("记录回填")
+                && (r.kv == null || !r.kv.contains("bf="));
+    }
+
+    /** 从 kv（did=/uid=/id=）解析目标显示名；解析不到返回 null。 */
+    private String targetNameOf(String kv, String accLabel) {
+        try {
+            if (kv == null || kv.length() == 0) return null;
+            String acc = accLabel == null ? "" : accLabel;
+            java.util.regex.Matcher am = java.util.regex.Pattern.compile("(?:^|\\s)acc=(\\d+)").matcher(kv);
+            if (am.find()) {
+                try { acc = accountLabel(Integer.parseInt(am.group(1))); } catch (Throwable ignored) {}
+            }
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("(?:did|uid)=(-?\\d+)").matcher(kv);
+            if (m.find()) {
+                String nm = nameForDidIn(acc, Long.parseLong(m.group(1)));
+                if (nm != null) return nm;
+            }
+            java.util.regex.Matcher m2 = java.util.regex.Pattern
+                    .compile("(?:^|\\s)id=(\\S+)").matcher(kv);
+            if (m2.find()) {
+                String nm = nameForIdIn(acc, m2.group(1));
+                if (nm != null && nm.length() > 0) return nm;
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     /** 翻译结果缓存：key = 原始日志文本，value = 结果（空数组表示"译不出/该隐藏"）。 */
@@ -16974,7 +17667,22 @@ public final class TGAutoSignCore {
 
     private String[] plainLogPartsUncached(String m) {
         String s = m.trim();
+        if (s.startsWith("\u2713") || s.startsWith("\u2717")) return null;
+        try {
+            if (s.contains("\u2192") && s.matches("[A-Za-z_$][A-Za-z0-9_$.]*\\s*\u2192\\s*[A-Za-z0-9_$]+")) return null;
+        } catch (Throwable ignored) {}
         if (isInternalLog(s)) return null;
+        // ── 2026-12-31 第二轮：启动/宿主适配类「每次一样」的机制行不上易懂档 ──
+        //
+        // 旧行为：靠「以 [ 开头」这条结构性判据挡内部日志，但启动横幅是
+        //   「宿主符号：…」「宿主适配: …」「注入: …」这类**无方括号**的句子，
+        //   于是被兜底分支翻译成"dots + 清洗后原文"直接显示在易懂档最上方
+        //   （用户截图：一屏全是 versionCode=74211 档）。
+        // 现在按前缀显式拦掉。要排障请看「详细」档。
+        // 可读状态行要先于噪音拦截：它们长得像机器串，但正是用户最想看的几句
+        String[] _st0 = readableStatus(s);
+        if (_st0 != null) return _st0;
+        if (LogSay.isNoiseLine(s)) return null;
         // ── 2026-10-07 兜底规则（易懂模式改造的核心）──
         // 任何以 "[xxx]" 开头、且没被下面明确翻译的日志，一律不上易懂档。
         // 为什么：以前靠"黑名单"逐个挡，每加一条新日志就漏一次（实测用户看到
@@ -17159,6 +17867,263 @@ public final class TGAutoSignCore {
     }
 
     /**
+     * 按条目 id 取显示名（找不到返回 id 本身）。
+     *
+     * <p>用于「签到成功 · 群名」这类事件日志：用户必须看得出是哪个目标，
+     * 但内部 id 不该直接露给用户。
+     */
+    /** 只用 prefs 里的备注名/用户名（不碰宿主反射，启动早期可安全调用）。 */
+    private String safeEntryName(Map<String, Object> m, String id) {
+        try {
+            String t = entryTitle(m);
+            if (t != null && t.length() > 0) return t;
+        } catch (Throwable ignored) {}
+        try {
+            Object u = m == null ? null : m.get("uname");
+            if (u != null) {
+                String un = String.valueOf(u);
+                if (un.length() > 0 && !"null".equals(un)) return un;
+            }
+        } catch (Throwable ignored) {}
+        return id == null ? "" : id;
+    }
+
+    private String nameById(String prefix, String id) {
+        try {
+            List<Map<String, Object>> tl = new ArrayList<Map<String, Object>>();
+            loadTargetsInto(prefix, tl);
+            for (Map<String, Object> m : tl) {
+                if (!id.equals(entryId(m))) continue;
+                String nm = entryDisplayName(m);
+                if (nm == null || nm.length() == 0) nm = entryTitle(m);
+                if (nm != null && nm.length() > 0) return nm;
+            }
+        } catch (Throwable ignored) {}
+        return id;
+    }
+
+    /**
+     * 回填「今天已签」的业务日志（每个目标一条，带名字）。
+     *
+     * <p>只做一次（prefs 记 jmb_signlog_backfilled_YYYY-MM-DD）：
+     * <ul>
+     *   <li>为什么需要：逐条签到记录从 1.7.7 才开始积累，之前的签到在日志里是空白，
+     *       用户打开日志只看到「模块已加载」会以为功能坏了；</li>
+     *   <li>为什么标注「回填」：不能让用户以为这是实时发生的事件；</li>
+     *   <li>时间取当日定时计划时刻（更接近真实），没有计划则取当前时间。</li>
+     * </ul>
+     */
+    private void backfillTodaySignLog() {
+        try {
+            final String day = todayStr();
+            final String dayCompact = day.replace("-", "");
+            final String key = "jmb_signlog_bf4_" + day;
+            if (day.equals(prefs.getString(key, ""))) return;
+            // 只做一次；已有实时 v2 签到成功记录的目标跳过，不重复
+            java.util.Set<String> have = new java.util.HashSet<String>();
+            try {
+                java.util.List<LogLine> all = mergedLog(0L, 4000);
+                for (LogLine ln : all) {
+                    LogRec r = ln.rec;
+                    if (r == null || !LogSay.EV_SIGN_OK.equals(r.evt)) continue;
+                    if (isBackfillRec(r)) continue;
+                    if (!day.equals(msToYmd(r.ts))) continue;
+                    String id = kvField(r.kv, "id");
+                    if (id != null) have.add(recAccLabel(r) + "|" + id);
+                }
+            } catch (Throwable ignored) {}
+            final java.util.Map<String, String> hits = scanLegacyHitWords(dayCompact);
+            java.util.List<LogRec> recs = new java.util.ArrayList<LogRec>();
+            int n = 0;
+            for (int acc : accountSlots()) {
+                n += backfillAccount(acc, day, hits, have, recs);
+            }
+            if (!recs.isEmpty()) {
+                java.util.Collections.sort(recs, new java.util.Comparator<LogRec>() {
+                    @Override public int compare(LogRec a, LogRec b) { return Long.compare(a.ts, b.ts); }
+                });
+                for (LogRec r : recs) LOGS.append(r, true);
+                flushNow();
+            }
+            prefs.edit().putString(key, day).apply();
+            logd("[日志] 今日汇总回填 " + n + " 条（" + accountSlots().length + " 个账号）");
+        } catch (Throwable t) { noteSwallowed("backfillTodaySignLog", t); }
+    }
+
+    /** 从当天 v1 运行日志里提取每个目标的「命中了哪个词」。 */
+    private java.util.Map<String, String> scanLegacyHitWords(String dayCompact) {
+        java.util.HashMap<String, String> out = new java.util.HashMap<String, String>();
+        try {
+            java.io.File dir = logDir();
+            if (dir == null) return out;
+            java.io.File[] fs = dir.listFiles();
+            if (fs == null) return out;
+            String pfx = "run-" + dayCompact;
+            java.util.regex.Pattern pAcc = java.util.regex.Pattern.compile("\\[(账号[^|\\]]+)[\\|\\]]");
+            java.util.regex.Pattern pMark = java.util.regex.Pattern.compile("标记今日已签\\s+(\\S+?)（命中「([^」]+)」");
+            java.util.regex.Pattern pVerd = java.util.regex.Pattern.compile("【回复判定】(\\d+) 命中「([^」]+)」");
+            for (java.io.File f : fs) {
+                if (f == null || !f.isFile()) continue;
+                String nm = f.getName();
+                if (!nm.startsWith(pfx) || !nm.endsWith(".log")) continue;
+                if (f.length() > 8L * 1024L * 1024L) continue;
+                java.io.BufferedReader br = null;
+                try {
+                    br = new java.io.BufferedReader(new java.io.InputStreamReader(
+                            new java.io.FileInputStream(f), "UTF-8"));
+                    String ln;
+                    while ((ln = br.readLine()) != null) {
+                        if (ln.length() < 20) continue;
+                        if (!ln.contains("标记今日已签") && !ln.contains("【回复判定】")) continue;
+                        if (!ln.contains("命中「")) continue;
+                        String acc = "";
+                        java.util.regex.Matcher ma = pAcc.matcher(ln);
+                        if (ma.find()) acc = ma.group(1);
+                        java.util.regex.Matcher mm = pMark.matcher(ln);
+                        if (mm.find()) {
+                            String id = mm.group(1);
+                            String w = mm.group(2);
+                            putHit(out, acc, id, w);
+                            int u = id.indexOf('_');
+                            if (u > 0) putHit(out, acc, id.substring(0, u), w);
+                            continue;
+                        }
+                        java.util.regex.Matcher mv = pVerd.matcher(ln);
+                        if (mv.find()) putHit(out, acc, mv.group(1), mv.group(2));
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (br != null) try { br.close(); } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private static void putHit(java.util.Map<String, String> m, String acc, String key, String word) {
+        if (m == null || key == null || key.length() == 0) return;
+        String k = (acc == null ? "" : acc) + "|" + key;
+        if (!m.containsKey(k)) m.put(k, word);
+    }
+
+    private static String kvField(String kv, String key) {
+        try {
+            if (kv == null || kv.length() == 0) return null;
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("(?:^|\\s)" + java.util.regex.Pattern.quote(key) + "=(\\S+)").matcher(kv);
+            if (m.find()) return m.group(1);
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /** 回填单个账号今日的结果（成功 + 有问题），返回条数。 */
+    private int backfillAccount(int acc, String day, java.util.Map<String, String> hits,
+                                java.util.Set<String> have, java.util.List<LogRec> recs) {
+        try {
+            final String pfx = accountPrefix(acc);
+            final String accLabel = accountLabel(acc);
+            List<Map<String, Object>> tl = new ArrayList<Map<String, Object>>();
+            loadTargetsInto(pfx, tl);
+            if (tl.isEmpty()) return 0;
+            java.util.Map<String, Integer> plan = new java.util.HashMap<String, Integer>();
+            try {
+                for (Map<String, Object> pm : timerPlan(pfx)) {
+                    plan.put(String.valueOf(pm.get("id")), Integer.valueOf(((Number) pm.get("min")).intValue()));
+                }
+            } catch (Throwable ignored) {}
+            final long base = startOfTodayMs();
+            final long now = System.currentTimeMillis();
+            int n = 0, idx = 0;
+            for (Map<String, Object> m : tl) {
+                String id = entryId(m);
+                boolean signedToday = day.equals(prefs.getString(kLast(pfx, id), ""));
+                String nm = safeEntryName(m, id);
+                if (!signedToday) {
+                    int rc = resultCodeOf(pfx, id);
+                    boolean pend = false;
+                    try { pend = isPendingConfirm(pfx, id); } catch (Throwable ignored) {}
+                    int retries = 0;
+                    try { retries = todayStr().equals(prefs.getString(kRetryDay(pfx, id), "")) ? prefs.getInt(kRetry(pfx, id), 0) : 0; } catch (Throwable ignored) {}
+                    if (rc > 0 || pend || retries > 0) {
+                        String why = attentionLabel(pfx, id);
+                        if ((why == null || why.length() == 0) && pend) why = Lang.tr("待确认");
+                        if (why == null || why.length() == 0) why = Lang.tr("结果未确认");
+                        long ts0 = prefs.getLong(pfx + "sent_at_" + id, 0L);
+                        if (ts0 <= 0L || !day.equals(msToYmd(ts0))) ts0 = now;
+                        boolean isFail = rc == SignLogic.R_FAILED;
+                        String evt = isFail ? LogSay.EV_SIGN_FAIL : LogSay.EV_JUDGE_UNKNOWN;
+                        int lv = isFail ? LogRec.LV_ERR : LogRec.LV_WARN;
+                        String msg = isFail ? ("签到失败 · " + nm + "（" + why + "）")
+                                            : ("没签上 · " + nm + "（" + why + "）");
+                        recs.add(new LogRec(ts0, lv, LogRec.CH_BIZ, accLabel, nm, evt,
+                                "id=" + id + " acc=" + acc + " bf=1 rc=" + rc, msg));
+                        n++;
+                    }
+                    continue;
+                }
+                if (have != null && have.contains(accLabel + "|" + id)) continue;
+                long ts = 0L;
+                try { ts = stateStore.signedAtMs(pfx, id); } catch (Throwable ignored) {}
+                if (ts <= 0L || !day.equals(msToYmd(ts))) {
+                    Integer pm = plan.get(id);
+                    ts = pm != null ? base + pm.intValue() * 60000L
+                            : base + 7L * 3600000L + (idx++) * 60000L;
+                }
+                if (ts > now) ts = now;
+                if (ts < base) ts = base;
+                String hit = hits == null ? null : hits.get(accLabel + "|" + id);
+                if (hit == null && hits != null) {
+                    int u = id.indexOf('_');
+                    String idDid = u > 0 ? id.substring(0, u) : id;
+                    hit = hits.get(accLabel + "|" + idDid);
+                    if (hit == null) {
+                        for (Map.Entry<String, String> he : hits.entrySet()) {
+                            String hk = he.getKey();
+                            if (hk != null && (hk.endsWith("|" + id) || hk.endsWith("|" + idDid))) {
+                                hit = he.getValue();
+                                break;
+                            }
+                        }
+                    }
+                }
+                String why;
+                if (hit != null && hit.length() > 0) {
+                    why = Lang.tf("机器人回复命中「{0}」", hit);
+                } else {
+                    String grade = "";
+                    try { grade = SignLogic.gradeLabel(stateStore.evidenceGrade(pfx, id)); } catch (Throwable ignored) {}
+                    if (grade == null || grade.length() == 0) grade = Lang.tr("本地记录");
+                    why = Lang.tf("依据：{0}", grade);
+                }
+                String msg = "签到成功 · " + nm + "（" + why + "）";
+                recs.add(new LogRec(ts, LogRec.LV_OK, LogRec.CH_BIZ, accLabel, nm,
+                        LogSay.EV_SIGN_OK, "id=" + id + " acc=" + acc + " bf=1 why=" + why, msg));
+                n++;
+            }
+            return n;
+        } catch (Throwable t) {
+            noteSwallowed("backfillAccount", t);
+            return 0;
+        }
+    }
+
+    /** 按 did 取显示名；找不到返回 null。 */
+    private String nameByDid(long did) {
+        if (did == 0L) return null;
+        try {
+            List<Map<String, Object>> tl = new ArrayList<Map<String, Object>>();
+            loadTargetsInto(accountPrefix(), tl);
+            for (Map<String, Object> m : tl) {
+                if (entryDid(m) != did) continue;
+                String nm = entryDisplayName(m);
+                if (nm == null || nm.length() == 0) nm = entryTitle(m);
+                if (nm != null && nm.length() > 0) return nm;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /**
      * 把日志文本里出现的目标 did 换成人能看的名字（2026-10-09）。
      *
      * 只在**易懂档翻译**里用，属纯展示层，不参与任何判定。
@@ -17196,6 +18161,56 @@ public final class TGAutoSignCore {
             }
             return out;
         } catch (Throwable t) { return text; }
+    }
+
+    /**
+     * 把「调度状态行」翻译成人话（易懂档专用）。
+     *
+     * <p>只覆盖四类用户真会问的：
+     * <ul>
+     *   <li>现在不在签到时间 → 几点再签；</li>
+     *   <li>刚查过（冷却中）→ 稍后自动再查；</li>
+     *   <li>没网 → 网络恢复自动补；</li>
+     *   <li>开始检查 / 已排时刻表 → 今天会怎么走。</li>
+     * </ul>
+     * 返回 null 表示不是这几类，交给后面的通用规则。
+     */
+    private String[] readableStatus(String s) {
+        try {
+            // 窗口外：排队至 / 跳过 / 执行
+            if (s.contains("窗口外（当前")) {
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("排队至\\s*([0-9]{2}:[0-9]{2})").matcher(s);
+                if (m.find())
+                    return new String[]{"clock", Lang.tf("现在不在签到时间，{0} 再签", m.group(1)),
+                            "info", "\u0001D:offwin"};
+                if (s.contains("冷却中"))
+                    return new String[]{"clock", Lang.tr("刚检查过，稍后会再查一次"),
+                            "info", "\u0001D:offwin"};
+                return new String[]{"clock", Lang.tr("现在不在签到时间，稍后自动执行"),
+                        "info", "\u0001D:offwin"};
+            }
+            if (s.contains("无网络，跳过")) {
+                return new String[]{"warn", Lang.tr("现在没网，联网后会自动补签"),
+                        "warn", "\u0001D:nonet"};
+            }
+            // 进入窗口 / 定时 / 启动：一次巡检的起点
+            if (s.contains("] 账号") && s.contains("目标 ")) {
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("账号(\\S*?)[:：]\\s*目标\\s*(\\d+)\\s*·\\s*已签\\s*(\\d+)").matcher(s);
+                if (m.find())
+                    return new String[]{"pulse",
+                            Lang.tf("开始检查 · {0}：目标 {1}，已签 {2}", m.group(1), m.group(2), m.group(3)),
+                            "info", "\u0001D:round"};
+            }
+            if (s.contains("已生成当日时刻表")) {
+                return new String[]{"clock", Lang.tr("已排好今天的签到时刻"), "info", "\u0001D:sched"};
+            }
+            if (s.contains("定时模式（本账号）")) {
+                return new String[]{"clock", Lang.tr("这个账号按定时时刻表走"), "info", "\u0001D:sched"};
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     /**
@@ -17413,7 +18428,9 @@ public final class TGAutoSignCore {
         if ("ok".equals(sem))   return Theme.termGreen(c);
         if ("warn".equals(sem)) return Theme.termAmber(c);
         if ("err".equals(sem))  return Theme.termPink(c);
-        return Theme.termMuted(c);
+        // 普通信息也用主题色（青），与成功绿/警告黄/错误红形成四色分类；
+        // 原先回落到 termMuted 灰，易懂档看上去「没有颜色分类」。
+        return Theme.termCyan(c);
     }
     /**
      * 今天是否「全部签完」——活跃目标里没有一个还处于未签状态。
@@ -17967,7 +18984,7 @@ public final class TGAutoSignCore {
     /** 用户已确认该目标今天签上了（写 last_，与正常签到成功等价）。 */
     private void pendConfirmAsSigned(String prefix, String id, long did) {   // prefix 已锁定账号
         try {
-            markSigned(prefix, id);              // 会顺带 remove(pendcfm_)
+            markSigned(prefix, id, "你手动确认已签");   // 会顺带 remove(pendcfm_)
             // 2026-10-04 新增：勾一次「确认已签」= 永久学会。
             // 把该目标最近一条未识别回复学成成功词，以后同类回复自动判成功，
             // 用户不必每天重复勾（这是「未识别回复」功能的初衷）。
@@ -25708,8 +26725,7 @@ public final class TGAutoSignCore {
                 String hit = vd.hitWord;
                 if (v == SignLogic.V_SIGNED) {
                     // 2026-10-28 P2：同样带来源 + 原文片段，便于逐案回溯
-                    logevt(LV_OK, LogRec.CH_BIZ, LogSay.EV_SIGN_OK, "did=" + did + " hit=" + hit,
-                           "【回复判定】" + did + " 命中「" + hit + "」→ 计入已签（锚点B）"
+                    logd("【回复判定】" + did + " 命中「" + hit + "」→ 计入已签（锚点B）"
                          + "｜原文: " + clip(text, 60));
                     markSigned(prefix, id, "命中「" + hit + "」");
                     clearPendingConfirm(prefix, id);
@@ -25717,8 +26733,7 @@ public final class TGAutoSignCore {
                     return;
                 }
                 if (v == SignLogic.V_FAILED) {
-                    logevt(LV_WARN, LogRec.CH_BIZ, LogSay.EV_SIGN_FAIL, "did=" + did + " hit=" + hit,
-                           "【回复判定】" + did + " 命中失败词「" + hit + "」→ 判定未成功: " + clip(text, 40));
+                    logd("【回复判定】" + did + " 命中失败词「" + hit + "」→ 判定未成功: " + clip(text, 40));
                     markResultCode(prefix, id, SignLogic.R_FAILED);
                     // 与长消息链（onUpdateProcessed 的失败分支）同口径：
                     // 失败要记连续失败天数、撤销已签、按退避安排重试 ——
@@ -25746,8 +26761,8 @@ public final class TGAutoSignCore {
             // 必须该目标此刻确在"已发出、等结论"窗口内（与其它成功路径同一证据标准）。
             // 不在途 → 落到下面的未识别分支（证据不足不判成功）。
             if (isMedia && KIND_CB.equals(entryKind(m)) && isSentPendingFresh(prefix, id)) {
-                jlog("【回复判定】" + did + " 收到媒体消息（图片/贴纸）+ 有在途请求 → 按钮型目标视为签到成功");
-                markSigned(prefix, id);
+                logd("【回复判定】" + did + " 收到媒体消息（图片/贴纸）+ 有在途请求 → 按钮型目标视为签到成功");
+                markSigned(prefix, id, "按钮型目标收到媒体回复");
                 clearPendingConfirm(prefix, id);
                 return;
             }
@@ -25809,8 +26824,7 @@ public final class TGAutoSignCore {
             // 界面提示「有回复需要你确认」→ 用户被迫去点一遍。
             // 已经签上了就不该再让他为同一个目标的后续噪声做判断。
             if (signedTodayProtected(prefix, id, "回复认不出")) return;
-            logevt(LV_WARN, LogRec.CH_BIZ, LogSay.EV_JUDGE_UNKNOWN, "did=" + did,
-                   "【回复判定】" + did + " 回复认不出，已记录一条（可去「设置 → 回复判定词」补词）："
+            logd("【回复判定】" + did + " 回复认不出，已记录一条（可去「设置 → 回复判定词」补词）："
                  + clip(text, 60));
             try {
                 io.github.wlmosv_png.tgautosign.judge.UnkPool.add(
@@ -26701,8 +27715,7 @@ public final class TGAutoSignCore {
                         //
                         // 2026-09-28：原来只写日志，界面上毫无体现 —— 用户只看到"等待"，
                         // 看不出是这个原因。现在落到归类 judge_off，界面显式标注。
-                        logevt(LV_INFO, LogRec.CH_BIZ, LogSay.EV_JUDGE_OFF, "did=" + did,
-                               "【回复判定】自动判定已关闭，本次回复只记录不判定: " + clip(replyText, 50)
+                        logd("【回复判定】自动判定已关闭，本次回复只记录不判定: " + clip(replyText, 50)
                              + "（如需自动判成败，去 设置 → 判定机器人回复 → 打开「自动判定成功 / 失败」）");
                         for (Map<String, Object> m : judgeTargets) {
                             if (entryDid(m) != did) continue;
@@ -26777,7 +27790,7 @@ public final class TGAutoSignCore {
                                 String lid = entryId(m);
                                 prefs.edit().putInt(kRetry(prefix, lid), 0)
                                      .remove(kRetryAt(prefix, lid)).remove(kRetryDay(prefix, lid)).apply();
-                                markSigned(prefix, lid);
+                                markSigned(prefix, lid, "宽松模式·命中结论词");
                                 clearSendAttempts(prefix, lid);
                                 lz2++;
                             }
@@ -26800,7 +27813,7 @@ public final class TGAutoSignCore {
                             if (lSent <= 0L || lnow - lSent > PENDING_TTL_MS) continue;   // ★ 只有在途
                             prefs.edit().putInt(kRetry(prefix, lid), 0)
                                  .remove(kRetryAt(prefix, lid)).remove(kRetryDay(prefix, lid)).apply();
-                            markSigned(prefix, lid);
+                            markSigned(prefix, lid, "宽松模式·机器人有回复");
                             lz++;
                         }
                         // 用 logw 而非 jlog：jlog 是 INFO 级，受落盘采样影响可能被丢弃，
@@ -27077,7 +28090,7 @@ public final class TGAutoSignCore {
                                 if (okSent <= 0L || System.currentTimeMillis() - okSent > PENDING_TTL_MS) continue;
                                 prefs.edit().putInt(kRetry(prefix, id), 0)
                                      .remove(kRetryAt(prefix, id)).remove(kRetryDay(prefix, id)).apply();
-                                markSigned(prefix, id);
+                                markSigned(prefix, id, "命中判定词");
                                 clearSendAttempts(prefix, id);
                                 marked++;
                             } else {
@@ -27146,7 +28159,7 @@ public final class TGAutoSignCore {
                                     if (asOk) {
                                         prefs.edit().putInt(kRetry(prefix, pid), 0)
                                              .remove(kRetryAt(prefix, pid)).remove(kRetryDay(prefix, pid)).apply();
-                                        markSigned(prefix, pid);
+                                        markSigned(prefix, pid, "兜底放行·进度超时");
                                         clearSendAttempts(prefix, pid);
                                     } else {
                                         int curP = prefs.getInt(kRetry(prefix, pid), 0);
