@@ -28539,6 +28539,15 @@ public final class TGAutoSignCore {
         R.notifySw = swRow(act, "签到结果通知", NOTIFY_ON);
         R.notifySw.setTextSize(Theme.TS_BODY);
         cardN.addView(R.notifySw);
+        TextView notifySub = new TextView(act);
+        notifySub.setTextSize(Theme.TS_CAPTION);
+        notifySub.setTextColor(Theme.txtMuted(act));
+        notifySub.setTypeface(Theme.text());
+        notifySub.setText(Lang.tr("这里说的「通知」= 往你自己的 Telegram「收藏夹」发一条每日摘要，\n"
+                                 + "本模块不弹系统通知、也不需要通知权限。\n"
+                                 + "它是总闸：关掉后下面的「收藏夹摘要」一起失效。"));
+        notifySub.setPadding(dp(4), 0, dp(4), dp(6));
+        cardN.addView(notifySub);
         // 2026-10-17：收藏夹摘要单独控制 —— 想关掉收藏夹里那堆记录、
         // 但保留通知的人（"强迫症受不了"）终于可以各关各的。
         R.savedMsgSw = swRow(act, "收藏夹摘要", SAVED_MSG_ON);
@@ -28549,11 +28558,21 @@ public final class TGAutoSignCore {
         savedTip.setTextColor(Theme.termMuted(act));
         savedTip.setTypeface(Theme.text());
         savedTip.setPadding(dp(4), 0, dp(4), dp(6));
-        savedTip.setText(Lang.tr("关掉后不再往「收藏夹」发每日摘要与失败告警；不影响上面的通知。"));
+        savedTip.setText(Lang.tr("关掉后不再往「收藏夹」发每日摘要，也不再发「连续 3 天失败」的额外告警。\n"
+                              + "它与上面的「签到结果通知」是串联关系：总开关关着时，这里开着也不发。"));
         cardN.addView(savedTip);
         R.notifyFailSw = swRow(act, "只通知失败", NOTIFY_FAIL_ONLY);
         R.notifyFailSw.setTextSize(Theme.TS_BODY);
         cardN.addView(R.notifyFailSw);
+        TextView failSub = new TextView(act);
+        failSub.setTextSize(Theme.TS_CAPTION);
+        failSub.setTextColor(Theme.txtMuted(act));
+        failSub.setTypeface(Theme.text());
+        failSub.setText(Lang.tr("只作用于每日摘要：今天所有目标都签完了才不发；\n"
+                                + "有「未签 / 待确认 / 失败」都会照发（「失败」包含还没签的）。\n"
+                                + "不影响「连续 3 天失败」告警。"));
+        failSub.setPadding(dp(4), 0, dp(4), dp(6));
+        cardN.addView(failSub);
 
         // ── 签到音效（2026-10-25）──
         // 为什么放在"通知"分区：它跟通知是同一件事的两种呈现（看得见 / 听得见）。
@@ -28670,13 +28689,15 @@ public final class TGAutoSignCore {
         extT.setTextColor(Theme.termTxt(act));
         extT.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
         leadIcon(act, extT, "megaphone", Theme.termAmber(act));
-        extT.setText(Lang.tr("外部通知（TG 收不到时兜底）"));
+        extT.setText(Lang.tr("外部通知（手动连通性测试）"));
         cardExt.addView(extT);
         TextView extTip = new TextView(act);
         extTip.setTextSize(Theme.TS_CAPTION);
         extTip.setTextColor(Theme.txtMuted(act));
         extTip.setTypeface(Theme.text());
-        extTip.setText(Lang.tr("说明：TG 进程被杀时收藏夹也收不到，外部通道才能兜底"));
+        extTip.setText(Lang.tr("当前版本不会自动推送：签到结果与每日摘要只进「收藏夹」。\n"
+                                + "这里填的类型与地址只供下面的「发送测试消息」使用，\n"
+                                + "用来验证你自己的 Webhook 通道是否可达。"));
         extTip.setPadding(dp(4), dp(2), dp(4), dp(6));
         cardExt.addView(extTip);
 
@@ -28889,7 +28910,9 @@ public final class TGAutoSignCore {
         gapRow.addView(gapPlus, gp);
         card1.addView(gapRow);
         TextView gapTip = new TextView(act); gapTip.setTextSize(Theme.TS_CAPTION); gapTip.setTextColor(Theme.txtMuted(act)); gapTip.setTypeface(Theme.text());
-        gapTip.setText(Lang.tr("0=按目标数自动均分；如设 30，则相邻目标至少隔 30 分钟"));
+        gapTip.setText(Lang.tr("0=把窗口按目标数均分，各自在本份内随机。\n"
+                             + "设 N：本份内随机范围收窄到 N 分钟（只限制抖动幅度，"
+                             + "不保证相邻目标间隔）。"));
         gapTip.setPadding(dp(4), 0, dp(4), dp(2));
         card1.addView(gapTip);
         R.missBackSw = swRow(act, "错过补签", MISS_BACK);
@@ -28912,7 +28935,8 @@ public final class TGAutoSignCore {
         cuTip.setTypeface(Theme.text());
         cuTip.setText(Lang.tr("开：只要今天还有没签的目标，打开 Telegram 就立刻签到一次，\n"
                             + "   不受时间窗口、目标固定时刻限制（即时模式）。\n"
-                            + "关：只在设定的时间窗口内签到（旧行为）。\n"
+                            + "关：回到定时/窗口逻辑（「定时签到」也关着时，"
+                            + "任何时间上线仍会尝试签）。\n"
                             + "只想拉起 TG 就签、不想管定时/窗口的用户，开这个就行，\n"
                             + "「定时签到」可以关掉，二者互不影响。"));
         cuTip.setPadding(dp(4), 0, dp(4), dp(6));
@@ -29129,7 +29153,8 @@ public final class TGAutoSignCore {
         R.autoLearnSw = swRow(act, "按钮学习", AUTO_LEARN);
         card2.addView(R.autoLearnSw);
         TextView alSub = new TextView(act); alSub.setTextSize(Theme.TS_CAPTION); alSub.setTextColor(Theme.txtMuted(act)); alSub.setTypeface(Theme.text());
-        alSub.setText(Lang.tr("点一下 bot 按钮就自动加到列表"));
+        alSub.setText(Lang.tr("点一下 bot 按钮就学成签到目标。默认还要过一道「按钮学习需确认」"
+                              + "（见本区下方），像签到的按钮会直接加入。"));
         alSub.setPadding(dp(4), 0, dp(4), dp(4));
         card2.addView(alSub);
         R.autoLearnNetSw = swRow(act, "网络学习", AUTO_LEARN_NET);
@@ -29153,7 +29178,9 @@ public final class TGAutoSignCore {
         R.skipNavSw = swRow(act, "忽略导航按钮", LEARN_SKIP_NAV);
         card2.addView(R.skipNavSw);
         TextView navSub = new TextView(act); navSub.setTextSize(Theme.TS_CAPTION); navSub.setTextColor(Theme.txtMuted(act)); navSub.setTypeface(Theme.text());
-        navSub.setText(Lang.tr("「主菜单 / 返回 / 关闭」这类导航按钮不学。只按文案判断，不会误挡签到按钮；关掉即「点什么学什么」"));
+        navSub.setText(Lang.tr("「主菜单 / 返回 / 关闭」这类导航按钮不学：同时比对按钮文案与回调 data"
+                              + "（有些 bot 只给 ub_back_menu 这类 data），只认确定的导航语义、不猜；"
+                              + "关掉即「点什么学什么」"));
         navSub.setPadding(dp(4), 0, dp(4), dp(4));
         card2.addView(navSub);
 
@@ -29163,7 +29190,10 @@ public final class TGAutoSignCore {
         R.btnConfirmSw = swRow(act, "按钮学习需确认", BUTTON_LEARN_CONFIRM);
         card2.addView(R.btnConfirmSw);
         TextView bcSub = new TextView(act); bcSub.setTextSize(Theme.TS_CAPTION); bcSub.setTextColor(Theme.txtMuted(act)); bcSub.setTypeface(Theme.text());
-        bcSub.setText(Lang.tr("开：点按钮后先进「待添加」，你确认了才成为签到目标。\n关：点什么学什么（旧行为）。"));
+        bcSub.setText(Lang.tr("开：点按钮后先进「待添加」，你确认了才成为签到目标。\n"
+                              + "例外（开着也直接加入）：像签到的按钮、命中「必学规则」的、"
+                              + "以及你勾过「以后都自动加入」的 bot。\n"
+                              + "关：点什么学什么（旧行为）。"));
         bcSub.setPadding(dp(4), 0, dp(4), dp(4));
         card2.addView(bcSub);
 
@@ -29272,7 +29302,11 @@ public final class TGAutoSignCore {
         card3.addView(R.looseSw);
         TextView loTip = new TextView(act); loTip.setTextSize(Theme.TS_CAPTION);
         loTip.setTextColor(Theme.txtMuted(act)); loTip.setTypeface(Theme.text());
-        loTip.setText(Lang.tr("开：点什么学什么；判定时**只要机器人有回复就算成功**，\n但命中明确失败词（活动已结束 / 请先关注 / 未绑定 等）仍判失败。\n适合判定词千奇百怪的机器人。关：完全按下面的规则判定。"));
+        loTip.setText(Lang.tr("开（学按钮）：跳过导航过滤与内置启发式，但仍受「按钮学习需确认」"
+                             + "「排除规则」「排除的 bot」约束。\n"
+                             + "开（判结果）：只要机器人回复且「像是签到结果」就算成功，"
+                             + "命中明确失败词（活动已结束 / 请先关注 / 未绑定 等）仍判失败。\n"
+                             + "适合判定词千奇百怪的机器人。关：完全按下面的规则判定。"));
         loTip.setPadding(dp(4), dp(2), dp(4), dp(6));
         card3.addView(loTip);
 
@@ -29345,7 +29379,9 @@ public final class TGAutoSignCore {
         rvTip.setTextColor(Theme.txtMuted(act)); rvTip.setTypeface(Theme.text());
         // 2026-10-30：把它明确写成「总开关」。用户把这里关掉后仍去调下面的档位，
         // 以为「判不出时」是独立功能 —— 实际总闸不开，下面两档都不执行。
-        final String rvBase = Lang.tr("【总开关】开着：按内置词表判断机器人回复是成功还是失败。\n关掉：下面「判不出时」和「使用我的自定义词」都不生效，回复只记录、不判成败（目标需你自己确认）。");
+        final String rvBase = Lang.tr("【总开关】开着：按内置词表判断机器人回复是成功还是失败。\n"
+                + "关掉：上面「判不出结果时怎么办」档位和下面的「使用我的自定义词」都不生效，"
+                + "回复只记录、不判成败（目标需你自己确认）。");
         rvTip.setText(rvBase);
         rvTip.setPadding(dp(4), dp(4), dp(4), dp(2));
         card3.addView(rvTip);
